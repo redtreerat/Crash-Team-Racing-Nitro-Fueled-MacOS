@@ -87,6 +87,16 @@ struct PlaySectionView: View {
                         .glassEffectID("primaryAction", in: heroNamespace)
                     }
 
+                    if !store.envStatus.rosettaInstalled {
+                        Button {
+                            store.installRosetta()
+                        } label: {
+                            Label(store.isInstallingRosetta ? "Installing Rosetta 2…" : "Install Rosetta 2", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(.glass)
+                        .disabled(store.isInstallingRosetta)
+                    }
+
                     if store.envStatus.sacredfireBinaryPath == nil {
                         Button {
                             store.selectedSection = .engine
@@ -130,20 +140,26 @@ struct PlaySectionView: View {
 
             StatusBadgeCard(
                 title: "Vulkan on Metal",
-                detail: store.envStatus.kosmicKrispICDPath != nil
-                    ? "KosmicKrisp Ready (Metal 4)"
-                    : (store.envStatus.moltenVKICDPath != nil ? "MoltenVK Fallback Found" : "ICD Not Installed Yet"),
+                detail: store.envStatus.isBundledKosmicKrisp
+                    ? "KosmicKrisp Built-In (Metal 4)"
+                    : (store.envStatus.kosmicKrispICDPath != nil
+                        ? "KosmicKrisp Ready (Metal 4)"
+                        : (store.envStatus.moltenVKICDPath != nil ? "MoltenVK Fallback Found" : "ICD Not Installed Yet")),
                 icon: "sparkles.tv",
                 isReady: store.envStatus.kosmicKrispICDPath != nil || store.envStatus.moltenVKICDPath != nil
             )
 
             StatusBadgeCard(
                 title: "SacredFire Runtime",
-                detail: store.envStatus.sacredfireBinaryPath != nil
-                    ? URL(fileURLWithPath: store.envStatus.sacredfireBinaryPath ?? "").lastPathComponent
-                    : "Needs x86_64 Compile",
+                detail: store.envStatus.isFullySelfContained
+                    ? "All Dependencies Built-In"
+                    : (store.envStatus.isBundledRuntime && store.envStatus.sacredfireBinaryPath != nil
+                        ? "Bundled (x86_64)"
+                        : (store.envStatus.sacredfireBinaryPath != nil
+                            ? URL(fileURLWithPath: store.envStatus.sacredfireBinaryPath ?? "").lastPathComponent
+                            : "Needs x86_64 Compile")),
                 icon: "gearshape.2.fill",
-                isReady: store.envStatus.sacredfireBinaryPath != nil
+                isReady: store.envStatus.sacredfireBinaryPath != nil && store.envStatus.pythonPath != nil
             )
 
             StatusBadgeCard(

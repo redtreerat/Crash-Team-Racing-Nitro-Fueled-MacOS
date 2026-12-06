@@ -348,46 +348,104 @@ struct MacEngineBuildView: View {
                 }
             }
 
-            Section("Apple Silicon Runtime & Toolchain Diagnostics") {
+            Section("Apple Silicon Runtime & Bundled Dependencies") {
+                LabeledContent(
+                    "Runtime Mode",
+                    value: store.envStatus.isFullySelfContained
+                        ? "Self-Contained App Bundle (All Dependencies Built-In)"
+                        : (store.envStatus.isBundledRuntime ? "Bundled Engine" : "External Source Checkout")
+                )
                 LabeledContent("Host OS", value: "macOS \(store.envStatus.macOSVersionString) (\(store.envStatus.isAppleSilicon ? "Apple Silicon arm64" : "Intel x86_64"))")
-                LabeledContent("Rosetta 2 (x86_64 + AVX)", value: store.envStatus.rosettaInstalled ? "Installed & Ready" : "Missing")
-                LabeledContent("KosmicKrisp Vulkan 1.4 ICD", value: store.envStatus.kosmicKrispICDPath ?? "Not detected yet")
-                LabeledContent("MoltenVK Fallback ICD", value: store.envStatus.moltenVKICDPath ?? "Not detected")
-                LabeledContent("sacredfire Binary", value: store.envStatus.sacredfireBinaryPath ?? "Not built yet")
+                HStack {
+                    Text("Rosetta 2 (x86_64 + AVX)")
+                    Spacer()
+                    if store.envStatus.rosettaInstalled {
+                        Text("Installed & Ready")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button(store.isInstallingRosetta ? "Installing…" : "Install Rosetta 2") {
+                            store.installRosetta()
+                        }
+                        .controlSize(.small)
+                        .disabled(store.isInstallingRosetta)
+                    }
+                }
+                LabeledContent(
+                    "KosmicKrisp Vulkan 1.4 ICD",
+                    value: store.envStatus.isBundledKosmicKrisp
+                        ? "Built Into App (Mesa KosmicKrisp)"
+                        : (store.envStatus.kosmicKrispICDPath ?? "Not detected yet")
+                )
+                if !store.envStatus.isBundledKosmicKrisp {
+                    LabeledContent("MoltenVK Fallback ICD", value: store.envStatus.moltenVKICDPath ?? "Not detected")
+                }
+                LabeledContent(
+                    "sacredfire Runtime (x86_64)",
+                    value: (store.envStatus.isBundledRuntime && store.envStatus.sacredfireBinaryPath != nil)
+                        ? "Built Into App (Relocated x86_64 + SDL3/FFmpeg/Vulkan)"
+                        : (store.envStatus.sacredfireBinaryPath ?? "Not built yet")
+                )
+                LabeledContent(
+                    "Python 3 Runtime",
+                    value: store.envStatus.isBundledPython
+                        ? "Built Into App (\(store.envStatus.pythonVersionString.isEmpty ? "Python 3.12" : store.envStatus.pythonVersionString))"
+                        : (store.envStatus.pythonPath ?? "Not found")
+                )
+                LabeledContent(
+                    "PS4 Symbol Table (aerolib)",
+                    value: store.envStatus.hasBundledAerolib ? "Built Into App (Offline Ready)" : "Fetched on First Launch"
+                )
                 if !store.envStatus.cpuFeaturesReport.isEmpty {
                     LabeledContent("Guest CPU Check", value: store.envStatus.cpuFeaturesReport)
                 }
-                LabeledContent("Python 3", value: store.envStatus.pythonPath ?? "Not found")
-                LabeledContent("CMake / Ninja", value: "\(store.envStatus.cmakePath ?? "missing") / \(store.envStatus.ninjaPath ?? "missing")")
+                if store.envStatus.hasBuildSources {
+                    LabeledContent("CMake / Ninja", value: "\(store.envStatus.cmakePath ?? "missing") / \(store.envStatus.ninjaPath ?? "missing")")
+                }
             }
 
-            Section {
-                HStack(spacing: 12) {
-                    Button {
-                        store.buildMacRuntime(installDepsFirst: false)
-                    } label: {
-                        Label("Build sacredfire (x86_64)", systemImage: "hammer.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(store.isBuildingEngine || store.isGameRunning)
+            if store.envStatus.hasBuildSources {
+                Section {
+                    HStack(spacing: 12) {
+                        Button {
+                            store.buildMacRuntime(installDepsFirst: false)
+                        } label: {
+                            Label("Build sacredfire (x86_64)", systemImage: "hammer.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.isBuildingEngine || store.isGameRunning)
 
-                    Button {
-                        store.buildMacRuntime(installDepsFirst: true)
-                    } label: {
-                        Label("Bootstrap x86_64 Dependencies & KosmicKrisp", systemImage: "arrow.down.circle")
-                    }
-                    .disabled(store.isBuildingEngine || store.isGameRunning)
+                        Button {
+                            store.buildMacRuntime(installDepsFirst: true)
+                        } label: {
+                            Label("Bootstrap x86_64 Dependencies & KosmicKrisp", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(store.isBuildingEngine || store.isGameRunning)
 
-                    Spacer()
+                        Spacer()
 
-                    Button("Re-Probe System") {
-                        Task { await store.probeEnvironment() }
+                        Button("Re-Probe System") {
+                            Task { await store.probeEnvironment() }
+                        }
                     }
+                } header: {
+                    Text("Compile Native macOS x86_64 Runtime")
+                } footer: {
+                    Text("Compiles src/*.c (with compat_mac.h, pthread TCB slot rewriting, SIGBUS page-fault tracking, and elevated PS4 VM base) + gpu/libbbgpu.a against x86_64 SDL3/Vulkan for execution under Rosetta 2 with Mesa KosmicKrisp.")
                 }
-            } header: {
-                Text("Compile Native macOS x86_64 Runtime")
-            } footer: {
-                Text("Compiles src/*.c (with compat_mac.h, pthread TCB slot rewriting, SIGBUS page-fault tracking, and elevated PS4 VM base) + gpu/libbbgpu.a against x86_64 SDL3/Vulkan for execution under Rosetta 2 with Mesa KosmicKrisp.")
+            } else {
+                Section {
+                    HStack {
+                        Text("All runtime binaries, Vulkan drivers, dynamic libraries, and Python 3 are built directly into this app bundle. No Homebrew or Xcode Command Line Tools are required.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Re-Probe System") {
+                            Task { await store.probeEnvironment() }
+                        }
+                    }
+                } header: {
+                    Text("Self-Contained Runtime")
+                }
             }
         }
         .formStyle(.grouped)

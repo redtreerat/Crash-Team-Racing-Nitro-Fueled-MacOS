@@ -37,6 +37,7 @@ final class LauncherStore {
     var isGameRunning: Bool = false
     var isMerging: Bool = false
     var isBuildingEngine: Bool = false
+    var isInstallingRosetta: Bool = false
     var mergeCompletedFiles: Int = 0
     var mergeTotalFiles: Int = 0
     var consoleLines: [String] = []
@@ -187,6 +188,8 @@ final class LauncherStore {
 
     func probeEnvironment() async {
         let engineRoot = engineRootURL
+        let bundleRootPath = Bundle.main.bundleURL.standardizedFileURL.path
+        let bundledResourceURL = Bundle.main.resourceURL
         let result = await Task.detached(priority: .utility) { () -> (MacEnvironmentStatus, [SettingChoice]) in
             var status = MacEnvironmentStatus()
             let osVer = ProcessInfo.processInfo.operatingSystemVersion
@@ -206,6 +209,10 @@ final class LauncherStore {
             #endif
 
             let fm = FileManager.default
+            let engineStdPath = engineRoot.standardizedFileURL.path
+            status.isBundledRuntime = engineStdPath.hasPrefix(bundleRootPath + "/") || engineStdPath == bundleRootPath
+            status.hasBuildSources = fm.fileExists(atPath: engineRoot.appendingPathComponent("build.sh").path)
+            status.hasBundledAerolib = fm.fileExists(atPath: engineRoot.appendingPathComponent("out/aerolib.inl").path)
 
             // Locate sacredfire binary
             let binaryCandidates = [
@@ -221,12 +228,13 @@ final class LauncherStore {
             if let binPath = status.sacredfireBinaryPath, status.rosettaInstalled {
                 let cpuRes = Self.runCommandSync(
                     executable: "/usr/bin/arch",
-                    arguments: ["-x86_64", binPath, "--cpu-features"]
+                    arguments: ["-x86_64", binPath, "--cpu-features"],
+                    environmentOverrides: status.supportsAVXUnderRosetta ? ["BB_SKIP_CPU_CHECK": "1"] : [:]
                 )
                 status.cpuFeaturesReport = cpuRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
-            // Locate KosmicKrisp & MoltenVK ICD manifests
+            // Locate KosmicKrisp & MoltenVK ICD manifests (bundled paths checked first)
             let icdSearchDirs = [
                 engineRoot.appendingPathComponent("bin").path,
                 engineRoot.appendingPathComponent("out/icd").path,
@@ -246,6 +254,7 @@ final class LauncherStore {
                     let lower = entry.lowercased()
                     if status.kosmicKrispICDPath == nil && lower.contains("kosmickrisp") {
                         status.kosmicKrispICDPath = full
+                        status.isBundledKosmicKrisp = URL(fileURLWithPath: full).standardizedFileURL.path.hasPrefix(bundleRootPath + "/")
                     }
                     if status.moltenVKICDPath == nil && lower.contains("moltenvk") {
                         status.moltenVKICDPath = full
@@ -253,11 +262,45 @@ final class LauncherStore {
                 }
             }
 
-            // Locate tools (Python 3, CMake, Ninja)
-            status.pythonPath = Self.findExecutable(
-                named: "python3",
-                extraDirs: ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"]
-            )
+            // Locate Python 3 — prefer the standalone Python 3 runtime built into the app bundle
+            var bundledPythonCandidates = [
+                engineRoot.appendingPathComponent("python/bin/python3"),
+                engineRoot.appendingPathComponent("out/python/bin/python3"),
+            ]
+            if let bundledRes = bundledResourceURL {
+                bundledPythonCandidates.append(
+                    bundledRes.appendingPathComponent("CTR-NitroFueled-PC/python/bin/python3")
+                )
+            }
+            for pyCandidate in bundledPythonCandidates where fm.isExecutableFile(atPath: pyCandidate.path) {
+                let stdPath = pyCandidate.standardizedFileURL.path
+                status.pythonPath = stdPath
+                status.isBundledPython = stdPath.hasPrefix(bundleRootPath + "/")
+                break
+            }
+
+            if status.pythonPath == nil {
+                // Only accept /usr/bin/python3 if Xcode / CLT is actually installed (otherwise it is an xcrun stub)
+                let cltInstalled = Self.runCommandSync(executable: "/usr/bin/xcode-select", arguments: ["-p"]).exitCode == 0
+                var pythonDirs = ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"]
+                if cltInstalled {
+                    pythonDirs.append("/usr/bin")
+                }
+                status.pythonPath = Self.findExecutable(named: "python3", extraDirs: pythonDirs)
+            }
+
+            if let pyPath = status.pythonPath {
+                let verRes = Self.runCommandSync(
+                    executable: pyPath,
+                    arguments: ["-B", "--version"],
+                    environmentOverrides: ["PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"]
+                )
+                if verRes.exitCode == 0 {
+                    status.pythonVersionString = verRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+
+            // Locate optional developer build tools (CMake, Ninja)
             status.cmakePath = Self.findExecutable(
                 named: "cmake",
                 extraDirs: ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/CMake.app/Contents/bin"]
@@ -276,9 +319,15 @@ final class LauncherStore {
             ]
             if let capBin = capCandidates.first(where: { fm.isExecutableFile(atPath: $0.path) }),
                status.rosettaInstalled {
+                var capEnv: [String: String] = [:]
+                if let kkICD = status.kosmicKrispICDPath {
+                    capEnv["VK_DRIVER_FILES"] = kkICD
+                    capEnv["VK_ICD_FILENAMES"] = kkICD
+                }
                 let padOut = Self.runCommandSync(
                     executable: "/usr/bin/arch",
-                    arguments: ["-x86_64", capBin.path, "--gamepads"]
+                    arguments: ["-x86_64", capBin.path, "--gamepads"],
+                    environmentOverrides: capEnv
                 )
                 for line in padOut.output.components(separatedBy: .newlines) {
                     let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
@@ -518,11 +567,18 @@ final class LauncherStore {
         let checkScript = engineRootURL.appendingPathComponent("scripts/game_check.py").path
         let folder = gameDirPath
         let preExtracted = isPreExtractedInstall
+        var checkEnv: [String: String] = [
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        ]
+        if preExtracted {
+            checkEnv["BB_SKIP_GAME_CHECK"] = "1"
+        }
         let result = await Task.detached(priority: .utility) {
             Self.runCommandSync(
                 executable: python,
-                arguments: ["-X", "utf8", checkScript, folder],
-                environmentOverrides: preExtracted ? ["BB_SKIP_GAME_CHECK": "1"] : [:]
+                arguments: ["-B", "-X", "utf8", checkScript, folder],
+                environmentOverrides: checkEnv
             )
         }.value
 
@@ -654,10 +710,34 @@ final class LauncherStore {
         }
     }
 
+    func installRosetta() {
+        guard !isInstallingRosetta, !isBuildingEngine, !isGameRunning else { return }
+        isInstallingRosetta = true
+        selectedSection = .logs
+        consoleLines.removeAll()
+        appendLog("=== Installing Apple Rosetta 2 (softwareupdate --install-rosetta --agree-to-license) ===")
+
+        Task {
+            let code = await runStreamingProcess(
+                executable: "/usr/sbin/softwareupdate",
+                arguments: ["--install-rosetta", "--agree-to-license"],
+                currentDirectory: dataRootURL,
+                environmentOverrides: [:]
+            )
+            isInstallingRosetta = false
+            await probeEnvironment()
+            if code == 0 && envStatus.rosettaInstalled {
+                postNotice("Rosetta 2 installed and ready!")
+            } else {
+                postNotice("Rosetta 2 installation exited with code \(code). Check Console Log for details.", isError: true)
+            }
+        }
+    }
+
     // MARK: - Launch & Stop CTR Nitro-Fueled
 
     var canLaunchGame: Bool {
-        !isGameRunning && !isMerging && !isBuildingEngine
+        !isGameRunning && !isMerging && !isBuildingEngine && !isInstallingRosetta
             && gameInfo.kind == .complete
             && !gameInfo.isSplitPkgLayout
             && envStatus.rosettaInstalled
@@ -670,7 +750,7 @@ final class LauncherStore {
             if envStatus.sacredfireBinaryPath == nil {
                 postNotice("sacredfire binary is not built yet — open 'Mac Port & Build' to compile it.", isError: true)
             } else if !envStatus.rosettaInstalled {
-                postNotice("Rosetta 2 is required. Run: softwareupdate --install-rosetta --agree-to-license", isError: true)
+                postNotice("Rosetta 2 is required. Click 'Install Rosetta 2' or run: softwareupdate --install-rosetta --agree-to-license", isError: true)
             }
             return
         }
@@ -702,8 +782,14 @@ final class LauncherStore {
             "BB_GRAPHICS_DRIVER": driverChoice.rawValue,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
         ]
 
+        let bundledAerolib = engineRootURL.appendingPathComponent("out/aerolib.inl")
+        if FileManager.default.fileExists(atPath: bundledAerolib.path) {
+            env["BB_AEROLIB"] = bundledAerolib.path
+        }
         if let binPath = envStatus.sacredfireBinaryPath {
             env["BB_PROBE"] = binPath
         }
@@ -746,18 +832,21 @@ final class LauncherStore {
         Task {
             let exitCode = await runStreamingProcess(
                 executable: pythonPath,
-                arguments: ["-X", "utf8", runPy],
+                arguments: ["-B", "-X", "utf8", runPy],
                 currentDirectory: rootURL,
                 environmentOverrides: env
             )
             isGameRunning = false
             if exitCode == 0 {
                 lastStatusLine = "Game exited cleanly."
+            } else if exitCode == 15 || exitCode == 130 || exitCode == 143 || exitCode == 241 || exitCode == 254 {
+                lastStatusLine = "Game stopped."
+            } else if exitCode == 137 || exitCode == 247 {
+                lastStatusLine = "Game was force-quit (SIGKILL)."
+                postNotice("CTR Nitro-Fueled was force-quit (SIGKILL). Inspect Console Log if it stopped responding.", isError: true)
             } else {
                 lastStatusLine = "Game exited with status \(exitCode)."
-                if exitCode != 0 && exitCode != 15 && exitCode != 130 {
-                    postNotice("CTR Nitro-Fueled exited with code \(exitCode). Inspect Console Log for details.", isError: true)
-                }
+                postNotice("CTR Nitro-Fueled exited with code \(exitCode). Inspect Console Log for details.", isError: true)
             }
             reloadSaves()
         }
@@ -1196,6 +1285,62 @@ final class LauncherStore {
         }
     }
 
+    /// Strips Xcode/debugger/Metal-validation instrumentation from inherited environment variables
+    /// so launching from Xcode matches a standalone `.app` run and doesn't inject debug dylibs or
+    /// `MTL_DEBUG_LAYER=1` into the x86_64 Rosetta 2 `sacredfire` runtime.
+    nonisolated private static func sanitizedChildEnvironment(
+        overrides: [String: String] = [:]
+    ) -> [String: String] {
+        let strippedExactKeys: Set<String> = [
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "DYLD_FALLBACK_FRAMEWORK_PATH",
+            "DYLD_IMAGE_SUFFIX",
+            "DYLD_PRINT_LIBRARIES",
+            "MTL_DEBUG_LAYER",
+            "MTL_SHADER_VALIDATION",
+            "MTL_CAPTURE_ENABLED",
+            "METAL_DEVICE_WRAPPER_TYPE",
+            "METAL_DEBUG_ERROR_MODE",
+            "MallocNanoZone",
+            "MallocScribble",
+            "MallocGuardEdges",
+            "MallocStackLogging",
+            "MallocStackLoggingNoCompact",
+            "NSUnbufferedIO",
+            "SQLITE_ENABLE_THREAD_ASSERTIONS",
+            "SWIFTUI_VIEW_DEBUG",
+            "IDE_DISABLED_OS_ACTIVITY_DT_MODE",
+            "XCODE_RUNNING_FOR_PREVIEWS",
+            "__XCODE_BUILT_PRODUCTS_DIR_PATHS",
+        ]
+        let strippedPrefixes = [
+            "MTL_DEBUG_",
+            "METAL_DEBUG_",
+            "OS_LOG_DT_",
+            "__XPC_DYLD_",
+            "IDE_",
+        ]
+
+        var env = ProcessInfo.processInfo.environment.filter { key, _ in
+            if strippedExactKeys.contains(key) { return false }
+            for prefix in strippedPrefixes where key.hasPrefix(prefix) {
+                return false
+            }
+            return true
+        }
+        for (k, v) in overrides {
+            if v.isEmpty {
+                env.removeValue(forKey: k)
+            } else {
+                env[k] = v
+            }
+        }
+        return env
+    }
+
     private func runStreamingProcess(
         executable: String,
         arguments: [String],
@@ -1206,16 +1351,7 @@ final class LauncherStore {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = currentDirectory
-
-        var env = ProcessInfo.processInfo.environment
-        for (k, v) in environmentOverrides {
-            if v.isEmpty {
-                env.removeValue(forKey: k)
-            } else {
-                env[k] = v
-            }
-        }
-        process.environment = env
+        process.environment = Self.sanitizedChildEnvironment(overrides: environmentOverrides)
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -1224,7 +1360,10 @@ final class LauncherStore {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             let chunk = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
             let lines = chunk.components(separatedBy: "\n")
             Task { @MainActor [weak self] in
@@ -1282,13 +1421,7 @@ final class LauncherStore {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
-        if !environmentOverrides.isEmpty {
-            var env = ProcessInfo.processInfo.environment
-            for (k, v) in environmentOverrides {
-                env[k] = v
-            }
-            proc.environment = env
-        }
+        proc.environment = sanitizedChildEnvironment(overrides: environmentOverrides)
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe

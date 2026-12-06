@@ -123,7 +123,22 @@ else
     echo "[OK] KosmicKrisp driver already installed in $PWD/out/icd/."
 fi
 
-# 7. Check for Vulkan ICDs (KosmicKrisp / MoltenVK)
+# 7. Cache offline PS4 NID symbol table (aerolib.inl) for bundling into the .app
+if [[ ! -s "$PWD/out/aerolib.inl" ]]; then
+    mkdir -p "$PWD/out"
+    if [[ -s "$HOME/Library/Application Support/CTR-NitroFueled-Mac/out/aerolib.inl" ]]; then
+        cp -f "$HOME/Library/Application Support/CTR-NitroFueled-Mac/out/aerolib.inl" "$PWD/out/aerolib.inl"
+        echo "[OK] Cached aerolib.inl from Application Support into $PWD/out/aerolib.inl."
+    elif curl -fSL "https://raw.githubusercontent.com/shadps4-emu/shadPS4/main/src/core/aerolib/aerolib.inl" -o "$PWD/out/aerolib.inl"; then
+        echo "[OK] Downloaded aerolib.inl into $PWD/out/aerolib.inl."
+    else
+        echo "[WARN] Could not download aerolib.inl; runtime will fall back to compiled symbol table."
+    fi
+else
+    echo "[OK] Offline aerolib.inl already cached in $PWD/out/aerolib.inl."
+fi
+
+# 8. Check for Vulkan ICDs (KosmicKrisp / MoltenVK)
 echo "Checking Vulkan ICD manifests..."
 ICD_FOUND=0
 for dir in "$PWD/bin" "$PWD/out/icd" /usr/local/share/vulkan/icd.d /opt/homebrew/share/vulkan/icd.d /usr/local/etc/vulkan/icd.d /opt/homebrew/etc/vulkan/icd.d /Library/Vulkan/icd.d "$HOME/.local/share/vulkan/icd.d"; do
@@ -141,4 +156,4 @@ if (( ! ICD_FOUND )); then
     echo "[INFO] No Vulkan ICD manifest detected yet. Install molten-vk via Homebrew or place your KosmicKrisp ICD JSON in /usr/local/share/vulkan/icd.d/."
 fi
 
-echo "=== Bootstrap Complete! You can now click 'Build sacredfire (x86_64)' ==="
+echo "=== Bootstrap Complete! You can now build the app in Xcode (all dependencies bundle automatically) ==="

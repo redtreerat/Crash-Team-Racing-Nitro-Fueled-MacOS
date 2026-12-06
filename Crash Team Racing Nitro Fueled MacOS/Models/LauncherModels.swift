@@ -309,11 +309,17 @@ nonisolated struct MacEnvironmentStatus: Sendable {
     var macOSVersionString: String = ""
     var macOSMajorVersion: Int = 27
     var rosettaInstalled: Bool = false
+    var isBundledRuntime: Bool = false
+    var isBundledPython: Bool = false
+    var isBundledKosmicKrisp: Bool = false
+    var hasBundledAerolib: Bool = false
+    var hasBuildSources: Bool = false
     var sacredfireBinaryPath: String?
     var cpuFeaturesReport: String = ""
     var kosmicKrispICDPath: String?
     var moltenVKICDPath: String?
     var pythonPath: String?
+    var pythonVersionString: String = ""
     var cmakePath: String?
     var ninjaPath: String?
 
@@ -323,6 +329,14 @@ nonisolated struct MacEnvironmentStatus: Sendable {
 
     var supportsMetal4KosmicKrisp: Bool {
         isAppleSilicon && macOSMajorVersion >= 26
+    }
+
+    var isFullySelfContained: Bool {
+        isBundledRuntime
+            && isBundledPython
+            && isBundledKosmicKrisp
+            && hasBundledAerolib
+            && sacredfireBinaryPath != nil
     }
 }
 

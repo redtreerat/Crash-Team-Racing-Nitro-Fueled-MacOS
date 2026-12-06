@@ -90,9 +90,10 @@ def say(message):
 
 
 def run_python(script, *args, capture=False, check=True):
+    # -B: never write __pycache__ into read-only/signed .app bundles.
     # -X utf8: the embeddable Python of the portable package ignores PYTHONUTF8, and the scripts
     # print the game's title (with its trademark sign) to a pipe.
-    command = [sys.executable, '-X', 'utf8', str(PORT / script), *map(str, args)]
+    command = [sys.executable, '-B', '-X', 'utf8', str(PORT / script), *map(str, args)]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=None if capture else subprocess.STDOUT, text=True,
                             encoding='utf-8', errors='replace', creationflags=no_console())
@@ -258,6 +259,9 @@ def main():
         args = args[2:]
     os.chdir(PORT)  # as run.sh: relative paths are from the port
     env = os.environ
+    if IS_MACOS:
+        env.setdefault('PYTHONDONTWRITEBYTECODE', '1')
+        env.setdefault('PYTHONNOUSERSITE', '1')
     data = Path(env.get('BB_DATA_DIR', PORT))
     out = data / 'out'
     out.mkdir(parents=True, exist_ok=True)
@@ -337,14 +341,14 @@ def main():
             fail(f'{game} has the PS4 PKG Tool layout (Image0 and Sc0): prepare it in the launcher first.')
         fail(f'No eboot.bin in {game} (set BB_GAME_DIR to your {TITLE_ID} folder).')
     # The game check compares the executable image with the supported one (CTR NF 1.21).
-    check = subprocess.run([sys.executable, '-X', 'utf8', str(PORT / 'scripts' / 'game_check.py'), str(game)],
+    check = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(PORT / 'scripts' / 'game_check.py'), str(game)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, encoding='utf-8', errors='replace', creationflags=no_console())
     if check.returncode:
         fail(check.stdout.strip() or 'Game check failed.', 2)
     env['BB_GAME_PROFILE'] = check.stdout.strip() or 'ctr'
     # The game's own title ID and version: the European edition (CUSA14876) has its own patches.
-    info = subprocess.run([sys.executable, '-X', 'utf8', str(PORT / 'scripts' / 'game_check.py'), '--info',
+    info = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(PORT / 'scripts' / 'game_check.py'), '--info',
                            str(game)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                           encoding='utf-8', errors='replace', creationflags=no_console()).stdout.split()
     title_id, app_version = (info + [TITLE_ID, APP_VERSION][len(info):])[:2]
@@ -382,8 +386,12 @@ def main():
             emit(result.stdout)
             if result.returncode == 0:
                 isa_args = ['--isa-rewrite', str(out / 'isa-rewrite.bin')]
-        # Symbol names for the eboot's host-side imports (shadPS4's aerolib list, fetched once).
-        run_python('tools/gen_import_names.py', '--out', out)
+        # Symbol names for the eboot's host-side imports (shadPS4's aerolib list, bundled or fetched once).
+        aerolib_args = []
+        bundled_aerolib = PORT / 'out' / 'aerolib.inl'
+        if not (out / 'aerolib.inl').is_file() and bundled_aerolib.is_file():
+            aerolib_args = ['--aerolib', str(bundled_aerolib)]
+        run_python('tools/gen_import_names.py', '--out', out, *aerolib_args)
         # DLC (optional): the player's add-on packages in dlc\ (BB_DLC_DIR), reported installed.
         run_python('scripts/content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'),
                    '--dlc-dir', env.get('BB_DLC_DIR', data / 'dlc'))

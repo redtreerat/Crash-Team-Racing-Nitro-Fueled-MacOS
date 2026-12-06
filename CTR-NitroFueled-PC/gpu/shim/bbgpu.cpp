@@ -285,6 +285,28 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     }
     g_window = window;
     g_window_ready = true;
+    // Run Vulkan presenter & shader-cache warmup off Thread 0 so Cocoa/SDL events keep pumping.
+    // Otherwise compiling cached Metal shaders on a cold cache freezes the fullscreen window and
+    // triggers macOS "Application Not Responding" (requiring Force Quit / SIGKILL).
+    std::atomic<bool> gpu_init_done{false};
+    std::thread gpu_init_thread([&gpu_init_done] {
+        Common::SetCurrentThreadName("bb:gpu-init");
+        Core::Loader::SymbolsResolver resolver;
+        // GnmDriver creates the presenter that the VideoOut present thread uses.
+        Libraries::GnmDriver::RegisterLib(&resolver);
+        Libraries::VideoOut::RegisterLib(&resolver);
+        gpu_init_done.store(true, std::memory_order_release);
+    });
+    while (!gpu_init_done.load(std::memory_order_acquire)) {
+        if (!window->PollEvents()) {
+            LOG_INFO(Frontend, "Window closed by user during GPU initialization");
+            std::fflush(stdout);
+            std::_Exit(0);
+        }
+        SDL_Delay(2);
+    }
+    gpu_init_thread.join();
+    return 0;
 #else
     g_window_thread = std::thread([title, width, height, icon] {
         Common::SetCurrentThreadName("bb:window");
@@ -310,12 +332,12 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         std::unique_lock lock{g_window_mutex};
         g_window_cv.wait(lock, [] { return g_window_ready; });
     }
-#endif
     Core::Loader::SymbolsResolver resolver;
     // GnmDriver creates the presenter that the VideoOut present thread uses.
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
     return 0;
+#endif
 }
 
 extern "C" void bbgpu_run_window_loop(void) {
