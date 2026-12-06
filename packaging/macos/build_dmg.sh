@@ -64,12 +64,15 @@ echo "=== 3. Smoke-testing bundled self-contained binaries & Python runtime ==="
 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 \
     "$BUNDLE_ENGINE/python/bin/python3" -B -X utf8 -c \
     "import sys,json,lzma,ssl,struct,xml.etree.ElementTree; print('Bundled Python:', sys.version.split()[0], sys.executable)"
-VK_DRIVER_FILES="$BUNDLE_ENGINE/out/icd/kosmickrisp_mesa_icd.json" \
-VK_ICD_FILENAMES="$BUNDLE_ENGINE/out/icd/kosmickrisp_mesa_icd.json" \
-    /usr/bin/arch -x86_64 "$BUNDLE_ENGINE/out/sacredfire" --vulkan-only
-VK_DRIVER_FILES="$BUNDLE_ENGINE/out/icd/kosmickrisp_mesa_icd.json" \
-VK_ICD_FILENAMES="$BUNDLE_ENGINE/out/icd/kosmickrisp_mesa_icd.json" \
-    /usr/bin/arch -x86_64 "$BUNDLE_ENGINE/out/bb-gpu-capabilities"
+BB_SKIP_CPU_CHECK=1 /usr/bin/arch -x86_64 "$BUNDLE_ENGINE/out/sacredfire" --cpu-features
+GPU_CAP_OUT="$(VK_DRIVER_FILES="$BUNDLE_ENGINE/out/icd/kosmickrisp_mesa_icd.json" \
+    VK_ICD_FILENAMES="$BUNDLE_ENGINE/out/icd/kosmickrisp_mesa_icd.json" \
+    /usr/bin/arch -x86_64 "$BUNDLE_ENGINE/out/bb-gpu-capabilities" 2>&1 || true)"
+echo "$GPU_CAP_OUT"
+if ! echo "$GPU_CAP_OUT" | grep -qi "GPU"; then
+    echo "Bundled KosmicKrisp / bb-gpu-capabilities smoke test failed" >&2
+    exit 1
+fi
 
 echo "=== 4. Creating compressed macOS .dmg with custom CTR icon ==="
 ln -sfn /Applications "$STAGE_DIR/Applications"

@@ -115,9 +115,17 @@ struct PlaySectionView: View {
 
                     Spacer()
 
-                    Text(store.lastStatusLine)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        if store.isGameRunning {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text(store.lastStatusLine)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }

@@ -95,7 +95,15 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     // created); the environment is read again here in case it does not.
     const bool fullscreen = (fullscreen_env && fullscreen_env[0] == '1') ||
                             BbSettings::Get().fullscreen.load(std::memory_order_relaxed);
+#ifdef __APPLE__
+    // Keep the window hidden (and out of macOS fullscreen space) until Vulkan & shader cache
+    // warmup complete, then Reveal() brings it up right before rendering starts.
+    deferred_fullscreen = fullscreen;
+    shown = false;
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+#else
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, fullscreen);
+#endif
     base_title = title;
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
@@ -266,9 +274,29 @@ void WindowSDL::UpdateTextTitle() {
     BbOverlay::SetTextPrompt(text_active, text_prompt, text);
 }
 
+void WindowSDL::Reveal() {
+    if (!window || shown) {
+        return;
+    }
+    shown = true;
+    SDL_ShowWindow(window);
+    if (deferred_fullscreen) {
+        if (!SDL_SetWindowFullscreen(window, true)) {
+            LOG_ERROR(Frontend, "Failed to enter fullscreen on reveal: {}", SDL_GetError());
+        }
+    }
+    SDL_RaiseWindow(window);
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    if (w > 0 && h > 0) {
+        width = w;
+        height = h;
+    }
+}
+
 bool WindowSDL::PollEvents() {
     // SacredFire: the menu's fullscreen switch applies here, on the window thread.
-    {
+    if (shown) {
         // A failure is logged once per requested state, not on every poll.
         static int failed_for = -1;
         const bool want = BbSettings::Get().fullscreen.load(std::memory_order_relaxed);

@@ -30,6 +30,8 @@ public:
     bool IsOpen() const { return is_open.load(std::memory_order_relaxed); }
     /// Processes pending window events. Returns false once the user closed the window.
     bool PollEvents();
+    /// Shows the window (and enters fullscreen if configured) once GPU initialization completes.
+    void Reveal();
     /// Keyboard text entry for the system IME dialog; typed text shows in the title bar.
     /// sacredfire: the window icon from a PNG file (the game's sce_sys/icon0.png); 8-bit RGB/RGBA.
     void SetIcon(const char* png_path);
@@ -48,6 +50,8 @@ private:
     void UpdateCursor();
     u64 last_mouse_motion_ms{}; ///< SDL_GetTicks of the last mouse motion (UpdateCursor)
     bool cursor_hidden{};
+    bool deferred_fullscreen{};
+    bool shown{true};
     SDL_Window* window{};
     WindowSystemInfo window_info{};
 };

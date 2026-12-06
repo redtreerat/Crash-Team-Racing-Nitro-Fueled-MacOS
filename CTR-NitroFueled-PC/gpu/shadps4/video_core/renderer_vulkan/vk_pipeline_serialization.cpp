@@ -1,3 +1,8 @@
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -376,13 +381,30 @@ void PipelineCache::WarmUp() {
     u32 num_pipelines{};
     u32 num_total_pipelines{};
     u32 num_damaged{};
+    const auto warmup_start = std::chrono::steady_clock::now();
 
+    struct WarmupJob {
+        bool is_compute{};
+        ComputePipelineKey compute_key{};
+        ComputePipeline::SerializationSupport compute_sdata{};
+        GraphicsPipelineKey graphics_key{};
+        GraphicsPipeline::SerializationSupport graphics_sdata{};
+        std::array<const Shader::Info*, MaxShaderStages> infos{};
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+        std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+        std::unique_ptr<ComputePipeline> compute_pipeline{};
+        std::unique_ptr<GraphicsPipeline> graphics_pipeline{};
+    };
+
+    std::vector<WarmupJob> jobs;
+    const u32 expected_pipelines =
+        Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey);
+    jobs.reserve(expected_pipelines);
+
+    // Phase 1: Deserialize keys & create VkShaderModules serially (fast, populates program_cache).
     Storage::DataBase::Instance().ForEachBlob(
         Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
             ++num_total_pipelines;
-            // bbport: a damaged entry (cut short by a crash or a power loss, or rejected by the
-            // driver) used to stop the game at every start until the cache was deleted by hand
-            // (issues #28, #38, #39). It is counted here and the cache is rebuilt below.
             try {
                 Serialization::Archive ar{std::move(data)};
                 Serialization::Reader pldata{ar};
@@ -396,16 +418,55 @@ void PipelineCache::WarmUp() {
                 u32 is_compute{};
                 pldata.Read(is_compute);
 
-                bool result{};
-                if (is_compute) {
-                    result = LoadComputePipeline(ar);
+                WarmupJob job{};
+                job.is_compute = is_compute != 0;
+                bool ok = true;
+                if (job.is_compute) {
+                    job.compute_key.Deserialize(ar);
+                    job.compute_sdata.Deserialize(ar);
+                    std::vector<u8> meta_blob;
+                    Storage::DataBase::Instance().Load(
+                        Storage::BlobType::ShaderMeta,
+                        fmt::format("{:#018x}", job.compute_key.value), meta_blob);
+                    if (meta_blob.empty()) {
+                        ok = false;
+                    } else {
+                        Serialization::Archive meta_ar{std::move(meta_blob)};
+                        ok = LoadPipelineStage(meta_ar, 0);
+                    }
                 } else {
-                    result = LoadGraphicsPipeline(ar);
+                    job.graphics_key.Deserialize(ar);
+                    job.graphics_sdata.Deserialize(ar);
+                    for (int stage_idx = 0; stage_idx < MaxShaderStages; ++stage_idx) {
+                        const auto& hash = job.graphics_key.stage_hashes[stage_idx];
+                        if (!hash) {
+                            continue;
+                        }
+                        std::vector<u8> meta_blob;
+                        Storage::DataBase::Instance().Load(
+                            Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", hash),
+                            meta_blob);
+                        if (meta_blob.empty()) {
+                            ok = false;
+                            break;
+                        }
+                        Serialization::Archive meta_ar{std::move(meta_blob)};
+                        if (!LoadPipelineStage(meta_ar, stage_idx)) {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
 
-                if (result) {
-                    ++num_pipelines;
+                if (ok) {
+                    job.infos = sel.infos;
+                    job.modules = sel.modules;
+                    job.fetch_shader = sel.fetch_shader;
+                    jobs.push_back(std::move(job));
                 }
+                sel.infos.fill(nullptr);
+                sel.modules.fill(nullptr);
+                sel.fetch_shader.reset();
             } catch (const std::exception& e) {
                 if (num_damaged++ == 0) {
                     LOG_WARNING(Render, "Pipeline cache: damaged entry ({})", e.what());
@@ -415,6 +476,97 @@ void PipelineCache::WarmUp() {
                 sel.fetch_shader.reset();
             }
         });
+
+    // Phase 2: Compile Vulkan/Metal pipelines in parallel across worker threads so cold caches
+    // utilize Metal's MTLCompilerService worker pool instead of blocking sequentially.
+    if (num_damaged == 0 && !jobs.empty()) {
+        const u32 hw = std::max(1u, std::thread::hardware_concurrency());
+        const u32 worker_count =
+            std::min<u32>(static_cast<u32>(jobs.size()), std::clamp(hw > 2 ? hw / 2 : 2u, 2u, 8u));
+        std::printf("GPU: warming shader cache (0/%zu pipelines on %u threads)...\n",
+                    jobs.size(), worker_count);
+
+        std::atomic<size_t> next_index{0};
+        std::atomic<u32> completed{0};
+        std::atomic<u32> parallel_damaged{0};
+        std::mutex progress_mutex;
+        auto last_progress_print = std::chrono::steady_clock::now();
+
+        auto worker = [&] {
+            std::array<Shader::RuntimeInfo, MaxShaderStages> empty_runtime_infos{};
+            while (true) {
+                const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= jobs.size()) {
+                    break;
+                }
+                auto& job = jobs[idx];
+                try {
+                    if (job.is_compute) {
+                        job.compute_pipeline = std::make_unique<ComputePipeline>(
+                            instance, scheduler, desc_heap, profile, *pipeline_cache,
+                            job.compute_key, *job.infos[0], job.modules[0], job.compute_sdata,
+                            true);
+                    } else {
+                        std::optional<const Shader::Gcn::FetchShaderData> fetch_opt;
+                        if (job.fetch_shader.has_value()) {
+                            fetch_opt.emplace(*job.fetch_shader);
+                        }
+                        job.graphics_pipeline = std::make_unique<GraphicsPipeline>(
+                            instance, scheduler, desc_heap, profile, job.graphics_key,
+                            *pipeline_cache, job.infos, empty_runtime_infos, std::move(fetch_opt),
+                            job.modules, job.graphics_sdata, true);
+                    }
+                } catch (const std::exception& e) {
+                    if (parallel_damaged.fetch_add(1, std::memory_order_relaxed) == 0) {
+                        LOG_WARNING(Render, "Pipeline cache: damaged entry ({})", e.what());
+                    }
+                }
+                const u32 done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+                const auto now = std::chrono::steady_clock::now();
+                std::unique_lock lock{progress_mutex, std::try_to_lock};
+                if (lock.owns_lock() &&
+                    (now - last_progress_print) >= std::chrono::milliseconds(350)) {
+                    last_progress_print = now;
+                    std::printf("GPU: warming shader cache (%u/%zu pipelines)...\n", done,
+                                jobs.size());
+                }
+            }
+        };
+
+        std::vector<std::thread> threads;
+        threads.reserve(worker_count);
+        for (u32 t = 0; t < worker_count; ++t) {
+            threads.emplace_back(worker);
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+
+        num_damaged += parallel_damaged.load(std::memory_order_relaxed);
+
+        // Phase 3: Register compiled pipelines into the cache maps on the owning thread.
+        if (num_damaged == 0) {
+            for (auto& job : jobs) {
+                if (job.is_compute && job.compute_pipeline) {
+                    const auto [it, is_new] = compute_pipelines.try_emplace(job.compute_key);
+                    if (is_new) {
+                        it.value() = std::move(job.compute_pipeline);
+                        ++num_pipelines;
+                    }
+                } else if (!job.is_compute && job.graphics_pipeline) {
+                    const auto [it, is_new] = graphics_pipelines.try_emplace(job.graphics_key);
+                    if (is_new) {
+                        it.value() = std::move(job.graphics_pipeline);
+                        ++num_pipelines;
+                    }
+                }
+            }
+            const double secs =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - warmup_start)
+                    .count();
+            std::printf("GPU: shader cache ready (%u pipelines in %.1fs)\n", num_pipelines, secs);
+        }
+    }
 
     if (num_damaged) {
         // Nothing preloaded is trusted: modules of a damaged entry may sit in programs that later

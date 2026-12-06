@@ -306,6 +306,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         SDL_Delay(2);
     }
     gpu_init_thread.join();
+    window->Reveal();
     return 0;
 #else
     g_window_thread = std::thread([title, width, height, icon] {
