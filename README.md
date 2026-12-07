@@ -29,7 +29,6 @@ Based on [CTR-NitroFueled-PC](https://github.com/GetLostIn/CTR-NitroFueled-PC) (
 ## Requirements
 
 - **Apple Silicon Mac** (M1–M5) running **macOS 26 (Tahoe) or later** (native `arm64` only — Intel Macs and Rosetta 2 are unsupported)
-- **Xcode** (to build and run the SwiftUI launcher) and native `arm64` **Homebrew** in `/opt/homebrew`
 - A legitimate decrypted PS4 dump of **Crash Team Racing Nitro-Fueled** (`CUSA13795` or `CUSA14876`, update `01.21`)
 
 ## Quick Start
