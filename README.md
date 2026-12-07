@@ -6,50 +6,63 @@
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-A **100% native Apple Silicon (`arm64`)** macOS port and SwiftUI launcher for **Crash Team Racing Nitro-Fueled** (`CUSA13795` / `CUSA14876`, v01.21) with **zero Rosetta 2** — powered by a custom `Zydis`-to-`ARM64` `MAP_JIT` CPU backend and Mesa KosmicKrisp Vulkan 1.4-on-Metal, plus **RyuNET / OCTR online multiplayer**.
+A **100% native Apple Silicon (`arm64`)** self-contained macOS app and SwiftUI launcher for **Crash Team Racing Nitro-Fueled** (`CUSA13795` / `CUSA14876`, v01.21) with **zero Rosetta 2** and **all dependencies built in** — powered by a custom `Zydis`-to-`ARM64` `MAP_JIT` CPU backend and bundled Mesa KosmicKrisp Vulkan 1.4-on-Metal, plus **RyuNET / OCTR online multiplayer**.
 
 Based on [CTR-NitroFueled-PC](https://github.com/GetLostIn/CTR-NitroFueled-PC) (SacredFire / bbport) and [OCTR-NitroFueled-PC](https://github.com/Ryu7w7/OCTR-NitroFueled-PC) (RyuNET).
 
 ## Current Status: Playable (Native Apple Silicon — Zero Rosetta 2)
 
-**Crash Team Racing Nitro-Fueled runs natively on Apple Silicon Macs with zero Rosetta 2!**
+**Crash Team Racing Nitro-Fueled runs natively on Apple Silicon Macs with zero Rosetta 2 and zero external dependencies to install!**
 
-- **Verified On**: Apple M5 Pro, macOS 27.0.1, Native Apple Silicon (`arm64` `MAP_JIT`), Mesa KosmicKrisp Vulkan 1.4.363 (`VK_EXT_robustness2` over Metal 4)
+- **Verified On**: Apple M5 Pro, macOS 27.0.1, Native Apple Silicon (`arm64` `MAP_JIT`), bundled Mesa KosmicKrisp Vulkan 1.4.363 (`VK_EXT_robustness2` over Metal 4)
 - **Working**:
+  - Self-contained `.app` bundle with all native `arm64` dependencies built in (Mesa KosmicKrisp Vulkan 1.4, SDL3, FFmpeg, Zydis, standalone Python 3.12, and all dylibs) — no Homebrew, Xcode, or Rosetta 2 required
   - Native `arm64` dynamic recompiler (`src/jit_arm64.c`) executing PS4 x86-64 `eboot.bin` with zero Rosetta 2
-  - Live Vulkan 1.4 rendering (1080p+ / 60 FPS unlock patch / FSR 3) via native `arm64` Mesa KosmicKrisp
+  - Live Vulkan 1.4 rendering (1080p+ / 60 FPS unlock patch / FSR 3) via bundled native `arm64` Mesa KosmicKrisp
   - **RyuNET Online Multiplayer** (Matchmaking, Private Rooms, Pit Stop, Friends, UDP NAT relay tunnel)
   - CoreAudio / FMOD audio & ATRAC9 decoding
   - Bink video playback (intros / cutscenes)
   - Keyboard and SDL3 gamepad input (with native macOS Cocoa/IOKit hotplug)
-  - One-click dependency bootstrap, build, and launch from the SwiftUI macOS Launcher
   - **RecompLauncher support**: ships `recomplauncher.json`, headless `--prepare` / `--play` CLI mode, and portable `*-macos-arm64.zip` release packaging
-- **Note on MoltenVK**: MoltenVK does not implement `VK_EXT_robustness2` (`robustBufferAccess2` / `nullDescriptor`), which `shadPS4`'s Vulkan 1.4 renderer requires. Native `arm64` **Mesa KosmicKrisp** (`brew install mesa`, macOS 26+ on Apple Silicon with Metal 4) is bundled and selected by default.
+- **Note on MoltenVK**: MoltenVK does not implement `VK_EXT_robustness2` (`robustBufferAccess2` / `nullDescriptor`), which `shadPS4`'s Vulkan 1.4 renderer requires. Native `arm64` **Mesa KosmicKrisp** (macOS 26+ on Apple Silicon with Metal 4) is bundled inside the app and selected automatically.
 
 ## Requirements
 
-- **Apple Silicon Mac** (M1–M5) running **macOS 26 (Tahoe) or later** (native `arm64` only — Intel Macs and Rosetta 2 are unsupported)
+- **Apple Silicon Mac** (M1–M5) running **macOS 26 (Tahoe) or later** (native `arm64` only — Intel Macs and Rosetta 2 are not used or supported)
 - A legitimate decrypted PS4 dump of **Crash Team Racing Nitro-Fueled** (`CUSA13795` or `CUSA14876`, update `01.21`)
+- *(No Homebrew, Xcode, Python, or Rosetta 2 installation required — all runtime dependencies are bundled inside the `.app`)*
 
 ## Quick Start
 
-1. Open `Crash Team Racing Nitro Fueled MacOS.xcodeproj` in Xcode and run the app (⌘R).
-2. Go to the **Mac Port & Build** tab and click:
-   1. **Bootstrap arm64 Deps** (installs native `arm64` Homebrew packages including `mesa`, `sdl3`, `zydis`, `ffmpeg`, `fmt`, `boost`, third-party submodules, and headers).
-   2. **Build Native arm64 Runtime** (compiles `out/arm64/libbbgpu.dylib`, `out/arm64/bb-gpu-capabilities`, and `out/arm64/sacredfire`).
-3. Go to the **Play** tab, select your decrypted CTR Nitro-Fueled game folder, and click **Play**.
-4. *(Optional)* Open the **Online (RyuNET)** tab, enter a unique nickname, enable Online Multiplayer, and race online.
+1. Download the latest **`Crash-Team-Racing-Nitro-Fueled-macOS.dmg`** from [Releases](https://github.com/redtreerat/Crash-Team-Racing-Nitro-Fueled-MacOS/releases) (or install directly through [RecompLauncher](https://recomplauncher.com)).
+2. Open the `.dmg` and drag **Crash Team Racing Nitro-Fueled.app** into your **Applications** folder.
+   - Everything needed to run the game (native `arm64` runtime, Mesa KosmicKrisp Vulkan 1.4 driver, SDL3, FFmpeg, and standalone Python 3.12) is already built into the app — no Rosetta 2 or external dependency setup is required.
+3. Launch **Crash Team Racing Nitro-Fueled.app**.
+   - If macOS Gatekeeper blocks the first launch of an ad-hoc signed app, right-click the app and choose **Open**, or run:
+     ```bash
+     xattr -cr "/Applications/Crash Team Racing Nitro-Fueled.app"
+     ```
+4. In the **Play** tab, select your decrypted CTR Nitro-Fueled game folder (`CUSA13795` / `CUSA14876`, v01.21) and click **Play**.
+5. *(Optional)* Open the **Online (RyuNET)** tab, enter a unique nickname, enable Online Multiplayer, and race online.
 
-To build self-contained release packages (`dist/Crash-Team-Racing-Nitro-Fueled-macos-arm64.zip` and `.dmg`), run:
+## Building from Source (Developers)
 
-```bash
-./packaging/macos/build_dmg.sh
-```
+If you want to modify and compile the native `arm64` engine or SwiftUI launcher yourself, you will need **Xcode** and native `arm64` **Homebrew** (`/opt/homebrew`):
+
+1. Open `Crash Team Racing Nitro Fueled MacOS.xcodeproj` in Xcode and run the app (⌘R), or build the native `arm64` engine directly:
+   ```bash
+   ./CTR-NitroFueled-PC/tools/setup_mac_deps.sh
+   ./CTR-NitroFueled-PC/build.sh
+   ```
+2. To build self-contained release packages (`dist/Crash-Team-Racing-Nitro-Fueled-macOS.dmg` and `dist/Crash-Team-Racing-Nitro-Fueled-macos-arm64.zip`), run:
+   ```bash
+   ./packaging/macos/build_dmg.sh
+   ```
 
 ## Architecture & Highlights
 
 - **Native SwiftUI macOS Launcher (`Crash Team Racing Nitro Fueled MacOS`)**:
-  - One-click **arm64 Setup**, **Engine Build**, and **Launch** workflow.
+  - Self-contained drag-and-drop `.app` with bundled native `arm64` runtime and dependencies.
   - Complete GUI for **Online (RyuNET)**, **Display & Graphics** (Resolution, Aspect Ratio 16:9 / 21:9 / 32:9, Upscaling / FSR3, Frame Generation, 60 FPS / 120 FPS patches), **Controls & Gamepads**, **Mods & Patches**, and **DLC & Save Management**.
 - **Native Apple Silicon `arm64` Runtime (`CTR-NitroFueled-PC/src/`)**:
   - Custom `Zydis`-to-`ARM64` `MAP_JIT` dynamic recompiler (`src/jit_arm64.c`) with block chaining, fast HLE thunks, and ARM64 SRT walker (`gpu/`).
