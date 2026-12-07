@@ -55,6 +55,7 @@ struct GraphicsPipelineKey {
         AmdGpu::ClipSpace clip_space : 1;
         AmdGpu::ProvokingVtxLast provoking_vtx_last : 1;
         u32 depth_clip_enable : 1;
+        u32 emulate_gs : 1;
     };
 
     GraphicsPipelineKey() {
@@ -91,8 +92,33 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading, vk::DescriptorSetLayout esgs_set1_layout = {},
+                     vk::ShaderModule passthrough_vs = {});
     ~GraphicsPipeline();
+
+    [[nodiscard]] bool IsEmulatedGs() const noexcept {
+        return key.emulate_gs != 0;
+    }
+
+    [[nodiscard]] vk::Pipeline EsHandle() const noexcept {
+        return *es_pipeline;
+    }
+
+    [[nodiscard]] vk::Pipeline GsComputeHandle() const noexcept {
+        return *gs_compute_pipeline;
+    }
+
+    [[nodiscard]] const Shader::HwGeometryRuntimeInfo& GetGsRuntimeInfo() const noexcept {
+        return gs_rt_info;
+    }
+
+    [[nodiscard]] u32 GsMaxOutPrims() const noexcept {
+        return gs_max_out_prims;
+    }
+
+    [[nodiscard]] u32 GsNumAttrs() const noexcept {
+        return gs_num_attrs;
+    }
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
         return fetch_shader;
@@ -118,6 +144,11 @@ private:
 private:
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
+    vk::UniquePipeline es_pipeline;
+    vk::UniquePipeline gs_compute_pipeline;
+    Shader::HwGeometryRuntimeInfo gs_rt_info{};
+    u32 gs_max_out_prims{};
+    u32 gs_num_attrs{};
 };
 
 struct ClipDistanceShaderKey {

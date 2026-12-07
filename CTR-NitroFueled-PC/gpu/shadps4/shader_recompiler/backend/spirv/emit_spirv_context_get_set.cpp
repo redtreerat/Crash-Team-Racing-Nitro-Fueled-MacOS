@@ -81,6 +81,22 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
 }
 
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
+    if (ctx.IsEmulatedGs() && (attr == IR::Attribute::Position0 || IR::IsParam(attr))) {
+        const u32 slot = attr == IR::Attribute::Position0
+                             ? 0u
+                             : (1u + u32(attr) - u32(IR::Attribute::Param0));
+        const Id es_slot = ctx.OpLoad(
+            ctx.U32[1], ctx.OpAccessChain(ctx.private_u32, ctx.gs_es_slots, ctx.ConstU32(index)));
+        const Id p0 = ctx.OpLoad(
+            ctx.U32[4], ctx.OpAccessChain(ctx.esgs_params_ptr, ctx.esgs_params_buf,
+                                          ctx.u32_zero_value, ctx.u32_zero_value));
+        const Id es_stride = ctx.OpCompositeExtract(ctx.U32[1], p0, 2u);
+        const Id flat_idx = ctx.OpIAdd(ctx.U32[1], ctx.OpIMul(ctx.U32[1], es_slot, es_stride),
+                                       ctx.ConstU32(slot * 4u + comp));
+        return ctx.OpLoad(ctx.F32[1],
+                          ctx.OpAccessChain(ctx.esgs_es_out_ptr, ctx.esgs_es_out,
+                                            ctx.u32_zero_value, flat_idx));
+    }
     if (IR::IsParam(attr)) {
         const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
         const auto& param{ctx.input_params.at(param_index)};
@@ -242,8 +258,14 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     case IR::Attribute::RenderTargetIndex:
         return ctx.OpLoad(ctx.U32[1], ctx.output_layer);
     case IR::Attribute::PrimitiveId:
+        if (ctx.IsEmulatedGs()) {
+            return ctx.OpLoad(ctx.U32[1], ctx.gs_prim_id);
+        }
         return ctx.OpLoad(ctx.U32[1], ctx.primitive_id);
     case IR::Attribute::InvocationId:
+        if (ctx.IsEmulatedGs()) {
+            return ctx.OpLoad(ctx.U32[1], ctx.gs_invoc_id);
+        }
         ASSERT(ctx.info.sw_stage == SwStage::Geometry ||
                ctx.info.sw_stage == SwStage::TessellationControl);
         return ctx.OpLoad(ctx.U32[1], ctx.invocation_id);
@@ -275,6 +297,33 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
 }
 
 void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 element) {
+    if (ctx.IsEmulatedEs()) {
+        if (attr == IR::Attribute::Position0 || IR::IsParam(attr)) {
+            const u32 slot = attr == IR::Attribute::Position0
+                                 ? 0u
+                                 : (1u + u32(attr) - u32(IR::Attribute::Param0));
+            const Id flat_idx =
+                ctx.OpIAdd(ctx.U32[1], ctx.es_out_base, ctx.ConstU32(slot * 4u + element));
+            ctx.OpStore(ctx.OpAccessChain(ctx.esgs_es_out_ptr, ctx.esgs_es_out, ctx.u32_zero_value,
+                                          flat_idx),
+                        value);
+        }
+        return;
+    }
+    if (ctx.IsEmulatedGs()) {
+        if (attr == IR::Attribute::Position0 || IR::IsParam(attr)) {
+            const u32 slot = attr == IR::Attribute::Position0
+                                 ? 0u
+                                 : (1u + u32(attr) - u32(IR::Attribute::Param0));
+            const u32 flat_off = slot * 4u + element;
+            if (flat_off < ctx.EmulatedGsStrideFloats()) {
+                ctx.OpStore(
+                    ctx.OpAccessChain(ctx.private_f32, ctx.gs_cur_vert, ctx.ConstU32(flat_off)),
+                    value);
+            }
+        }
+        return;
+    }
     const auto op_store = [&](Id pointer) {
         const auto [component_type, is_integer] = OutputAttrComponentType(ctx, attr);
         if (is_integer) {

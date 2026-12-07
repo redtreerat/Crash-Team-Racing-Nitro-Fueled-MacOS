@@ -29,10 +29,22 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushDat
     const auto bind_point =
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
+    BindResourcesForStage(bind_point, stage_flags, true, set_writes, push_data, image_infos,
+                          buffer_infos);
+}
+
+void Pipeline::BindResourcesForStage(vk::PipelineBindPoint bind_point,
+                                     vk::ShaderStageFlags stage_flags, bool push_pc,
+                                     DescriptorWrites& set_writes,
+                                     const Shader::PushData& push_data,
+                                     std::span<const vk::DescriptorImageInfo> image_infos,
+                                     std::span<const vk::DescriptorBufferInfo> buffer_infos) const {
     const vk::PipelineLayout layout = *pipeline_layout;
-    scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
-        cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
-    });
+    if (push_pc) {
+        scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+        });
+    }
 
     // Bind descriptor set.
     if (set_writes.empty()) {

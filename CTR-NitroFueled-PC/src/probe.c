@@ -5,12 +5,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
+#endif
 #include "runtime.h"
+#include "cpu_check.h"
 #include "gpu/bbgpu.h"
+#if !BB_GUEST_CPU_JIT
 #include "isa_rewrite.h"
-#if !defined(__x86_64__) || !defined(__GNUC__)
-#error This prototype requires x86-64 GCC or Clang (including MinGW).
+#endif
+#if (!defined(__x86_64__) && !defined(__aarch64__) && !defined(__arm64__)) || !defined(__GNUC__)
+#error This prototype requires x86-64 or ARM64 GCC/Clang.
 #endif
 #ifdef _WIN32
 #include <windows.h>
@@ -46,8 +51,12 @@ static uint64_t module_count;
 static int entered_game;
 static int gpu_enabled;
 static unsigned cpu_missing_sets; /* CPU_SET_* the host lacks; the guest code needs them rewritten */
+#if !BB_GUEST_CPU_JIT
 static IsaTable *isa_table; /* rewritten sites (--isa-rewrite); the fault handlers and the report read it */
 static void isa_report_hook(void) { isa_rewrite_report(isa_table, stdout); }
+#else
+static void jit_report_hook(void) { guest_cpu_report(stdout); }
+#endif
 int vulkan_smoke(void);
 
 static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
@@ -101,7 +110,11 @@ static void protect(void *p, size_t size, unsigned flags) {
     if (!VirtualProtect(p, size, mode, &old)) fail("VirtualProtect failed");
     FlushInstructionCache(GetCurrentProcess(), p, size);
 #else
-    int mode = ((flags & 4) ? PROT_READ : 0) | ((flags & 2) ? PROT_WRITE : 0) | ((flags & 1) ? PROT_EXEC : 0);
+    int mode = ((flags & 4) ? PROT_READ : 0) | ((flags & 2) ? PROT_WRITE : 0)
+#if !BB_GUEST_CPU_JIT
+               | ((flags & 1) ? PROT_EXEC : 0)
+#endif
+        ;
     if (mprotect(p, size, mode)) fail("mprotect failed");
 #endif
 }
@@ -140,9 +153,16 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     if (id >= import_count) fail("bad import trap index");
     printf("STOP: first unsupported PS4 import: %s (index %u)\n", names[id], id);
     printf("API: %s\n", runtime_import_name(names[id]));
+#if BB_GUEST_CPU_JIT
+    GuestCpuState *jcpu = guest_cpu_current();
+    uintptr_t raw_ret = (jcpu && jcpu->gpr[GUEST_RSP]) ? *(const uintptr_t *)(uintptr_t)jcpu->gpr[GUEST_RSP] : 0;
+    uintptr_t caller = raw_ret >= (uintptr_t)image ? raw_ret - (uintptr_t)image : raw_ret;
+    printf("Caller return offset: 0x%" PRIxPTR "; first argument: 0x%" PRIxPTR "\n", caller, argument);
+#else
     printf("Caller return offset: 0x%" PRIxPTR "; first argument: 0x%" PRIxPTR "\n",
            (uintptr_t)__builtin_return_address(0) - (uintptr_t)image, argument);
     uintptr_t caller=(uintptr_t)__builtin_return_address(0)-(uintptr_t)image;
+#endif
     for (uint64_t m=0;m<module_count;++m)
         if (caller>=modules[m].base && caller-modules[m].base<modules[m].size)
             printf("Caller in linked module %" PRIu64 " (%s): +0x%" PRIxPTR "\n",m,m==0 ? "libc.prx" : "system module",caller-modules[m].base);
@@ -152,7 +172,7 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     fflush(NULL);
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }
-#ifndef _WIN32
+#if !defined(_WIN32) && !BB_GUEST_CPU_JIT
 /* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
 void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
 #ifdef __APPLE__
@@ -318,7 +338,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
 }
 static LONG WINAPI unhandled_fault(EXCEPTION_POINTERS *info) { return fatal_exception(info); }
 #endif
-#if defined(_WIN32) || defined(__APPLE__)
+#if (defined(_WIN32) || defined(__APPLE__)) && !BB_GUEST_CPU_JIT
 /* Guest code reads its TCB with `mov rax, gs:[0]` (link_*.py rewrote fs:[0]); on Windows and macOS
  * the displacement becomes the TEB/pthread TLS slot that holds the guest TCB (runtime_thread.c). */
 uint32_t runtime_thread_tcb_offset(void);
@@ -336,6 +356,7 @@ static uint64_t patch_tcb_loads(const Segment *segments, uint64_t count) {
 }
 #endif
 #ifndef _WIN32
+#if !BB_GUEST_CPU_JIT
 #ifdef __APPLE__
 static void isa_context_regs_mac(ucontext_t *uc, IsaRegs *regs, int to_context) {
     __uint64_t *g[16]={
@@ -356,7 +377,9 @@ static void isa_context_regs_mac(ucontext_t *uc, IsaRegs *regs, int to_context) 
 static const int isa_gregs[16]={REG_RAX,REG_RCX,REG_RDX,REG_RBX,REG_RSP,REG_RBP,REG_RSI,REG_RDI,
                                 REG_R8,REG_R9,REG_R10,REG_R11,REG_R12,REG_R13,REG_R14,REG_R15};
 #endif
+#endif /* !BB_GUEST_CPU_JIT */
 static void fault(int sig, siginfo_t *info, void *context) {
+#if !BB_GUEST_CPU_JIT
     if (sig == SIGTRAP && isa_table) {
         /* An int3 ISA site (RIP is past the CC byte); any other trap ends in the report below. */
         IsaRegs regs;
@@ -381,6 +404,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
         }
 #endif
     }
+#endif /* !BB_GUEST_CPU_JIT */
     /* GPU page tracking (write-protected guest pages) is resolved first.
      * Note: on macOS / Rosetta 2, writing to a PROT_READ page raises SIGBUS, not SIGSEGV. */
     if (gpu_enabled && (sig == SIGSEGV || sig == SIGBUS) && bbgpu_handle_fault(context, info->si_addr)) return;
@@ -397,17 +421,31 @@ static void fault(int sig, siginfo_t *info, void *context) {
     /* The process is terminating: dladdr/snprintf are acceptable here. */
     ucontext_t *uc = context;
 #ifdef __APPLE__
+#if defined(__aarch64__) || defined(__arm64__)
+    uintptr_t rip = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+#else
     uintptr_t rip = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+#endif
 #else
     uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
 #endif
     char line[512];
     Dl_info where;
+#if !BB_GUEST_CPU_JIT
     int site = isa_table ? isa_rewrite_site_of_stub(isa_table, rip) : -1;
     char emulating[64] = "";
     if (site >= 0)
         snprintf(emulating, sizeof(emulating), " While emulating site 0x%" PRIx64 " (%s)",
                  isa_table->sites[site].offset, isa_kind_name(isa_table->sites[site].kind));
+#else
+    int site = -1;
+    char emulating[64] = "";
+    GuestCpuState *jcpu = guest_cpu_current();
+    if (jcpu && jcpu->rip) {
+        snprintf(emulating, sizeof(emulating), " [guest RIP=0x%" PRIx64 " image+0x%" PRIx64 "]",
+                 jcpu->rip, image ? (jcpu->rip - (uint64_t)(uintptr_t)image) : 0ULL);
+    }
+#endif
     if (site >= 0 || rip - (uintptr_t)image < 0x10000000)
         snprintf(line, sizeof(line), "Guest fault (signal %d) at guest offset 0x%lx, address %p%s\n",
                  sig, (unsigned long)(rip - (uintptr_t)image), info->si_addr, emulating);
@@ -417,6 +455,9 @@ static void fault(int sig, siginfo_t *info, void *context) {
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+#if BB_GUEST_CPU_JIT && defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    guest_cpu_dump_fault(rip, (const uint64_t *)uc->uc_mcontext->__ss.__x, info->si_addr);
+#endif
     if (gpu_enabled) bbgpu_dump_guest_writes(context);
     /* Outside the image and any shared object (generated code, a freed mapping): the mapping
      * from /proc/self/maps, and the thread. */
@@ -449,7 +490,11 @@ static void fault(int sig, siginfo_t *info, void *context) {
             snprintf(line, sizeof(line), "  #%d %p\n", i, frames[i]);
         ssize_t written_=write(2, line, strlen(line)); (void)written_;
     }
+#if !BB_GUEST_CPU_JIT
     if (isa_table) { isa_rewrite_report(isa_table, stderr); fflush(stderr); }
+#else
+    guest_cpu_report(stderr); fflush(stderr);
+#endif
     _exit(128 + sig);
 }
 #endif
@@ -464,11 +509,19 @@ static void write_hex(char *out, uint64_t v) {
 static void dump_frames(ucontext_t *uc) {
     char line[] = "  tid=0000000000000000 rip=0000000000000000 image-relative=0000000000000000 host-relative=0000000000000000\n";
 #ifdef __APPLE__
+#if defined(__aarch64__) || defined(__arm64__)
+    uintptr_t rip=(uintptr_t)uc->uc_mcontext->__ss.__pc, rbp=(uintptr_t)uc->uc_mcontext->__ss.__fp;
+    uint64_t tid=0;
+    pthread_threadid_np(NULL, &tid);
+    char arg[]="  tid=0000000000000000 x0 =0000000000000000\n";
+    write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext->__ss.__x[0]);
+#else
     uintptr_t rip=(uintptr_t)uc->uc_mcontext->__ss.__rip, rbp=(uintptr_t)uc->uc_mcontext->__ss.__rbp;
     uint64_t tid=0;
     pthread_threadid_np(NULL, &tid);
     char arg[]="  tid=0000000000000000 rdi=0000000000000000\n";
     write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext->__ss.__rdi);
+#endif
 #else
     uintptr_t rip=(uintptr_t)uc->uc_mcontext.gregs[REG_RIP], rbp=(uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
     uint64_t tid=(uint64_t)gettid();
@@ -648,6 +701,15 @@ static void *mac_guest_main_thread(void *arg) {
         runtime_set_main_tls(image + b->main_tls[0], b->main_tls[1], b->main_tls[2], b->main_tls[3]);
         runtime_thread_attach_main();
         runtime_set_procparam(image + b->procparam);
+#if BB_GUEST_CPU_JIT
+        uintptr_t stack_top = (uintptr_t)(b->stack + 8 * 1024 * 1024 - 256);
+        for (uint64_t m = 0; m < module_count; ++m) {
+            printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 " (ARM64 JIT); native bindings=%" PRIu64 "\n", m, modules[m].init, b->nb);
+            int result = (int)guest_cpu_call((uintptr_t)(image + modules[m].init), 0, 0, 0, 0, stack_top);
+            printf("Module %" PRIu64 " initializer returned %d\n", m, result);
+            if (result) fail("module initializer failed");
+        }
+#else
         for (uint64_t m = 0; m < module_count; ++m) {
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n", m, modules[m].init, b->nb);
             typedef int (ABI *ModuleInit)(uint64_t, void *, void *);
@@ -655,11 +717,30 @@ static void *mac_guest_main_thread(void *arg) {
             printf("Module %" PRIu64 " initializer returned %d\n", m, result);
             if (result) fail("module initializer failed");
         }
+#endif
     }
+#if BB_GUEST_CPU_JIT
+    printf("Entering original x86-64 code via native ARM64 JIT at guest offset 0x%" PRIx64 "\n", b->entry);
+    entered_game = 1;
+    /* Place entry params and argv[0] string in low-40-bit memory at top of guest stack mapping. */
+    char *argv0_low = (char *)(b->stack + 8 * 1024 * 1024 - 64);
+    memcpy(argv0_low, "/app0/eboot.bin", 16);
+    struct { uint64_t argc; const char *argv[2]; } *params_low =
+        (void *)(b->stack + 8 * 1024 * 1024 - 128);
+    params_low->argc = 1;
+    params_low->argv[0] = argv0_low;
+    params_low->argv[1] = NULL;
+    uintptr_t exit_thunk = guest_cpu_register_host_fn((void *)guest_exit, "guest_exit");
+    guest_cpu_call((uintptr_t)(image + b->entry),
+                   (uint64_t)(uintptr_t)params_low,
+                   (uint64_t)exit_thunk, 0, 0,
+                   (uintptr_t)(b->stack + 8 * 1024 * 1024 - 256));
+#else
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", b->entry);
     entered_game = 1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
     enter_on_stack(image + b->entry, &params, (void *)guest_exit, b->stack + 8 * 1024 * 1024 - 64);
+#endif
     fail("entry unexpectedly returned");
     return NULL;
 }
@@ -756,7 +837,10 @@ int main(int argc, char **argv) {
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
         char title[16]="";
-        if (sfo_value(sfo,"TITLE_ID",title,sizeof(title),NULL)) runtime_trophy_configure(title);
+        if (sfo_value(sfo,"TITLE_ID",title,sizeof(title),NULL)) {
+            runtime_trophy_configure(title);
+            runtime_np_set_title(title);
+        }
     }
     bbgpu_register_kernel();
 #ifdef _WIN32
@@ -793,7 +877,11 @@ int main(int argc, char **argv) {
     import_count = read64(f);
     uint64_t capabilities = memcmp(magic, "BBPROBE1", 8) ? read64(f) : 0;
     if (capabilities & ~UINT64_C(1)) fail("unknown runtime capabilities");
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
     runtime_start(strict_imports ? 0 : capabilities);
+    runtime_party_server_init();
     if (!size || size > 512*1024*1024 || entry >= size || !ns || ns > 64 || nr > 1000000 || import_count > 100000)
         fail("boot file limits exceeded");
     int multi=!memcmp(magic,"BBPROBE5",8);
@@ -885,19 +973,31 @@ int main(int argc, char **argv) {
             if (!executable) fail("native function is not executable");
         }
     }
+#if !BB_GUEST_CPU_JIT
     isa_table = isa_sets && isa_file ? isa_table_load(isa_file) : NULL;
     if (!isa_table && cpu_missing_sets) { printf("STOP: this CPU lacks %s and no rewrite table matches the image\n", missing); return 20; }
     /* The stubs follow the image in the same low mapping (rel32 jmps reach them). */
     size_t stub_area = isa_table ? round_page(isa_stub_area_size(isa_table)) : 0;
+#else
+    (void)isa_sets; (void)isa_file;
+    size_t stub_area = 0;
+#endif
     image = allocate(round_page(size) + stub_area);
+#if !BB_GUEST_CPU_JIT
     unsigned char *stubs = image + round_page(size);
+#endif
     image_size = size;
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+#if !BB_GUEST_CPU_JIT
     if (isa_table && isa_table_matches(isa_table, image, size)) {
         printf("STOP: this CPU lacks %s and no rewrite table matches the image\n", missing);
         return 20;
     }
+#else
+    if (guest_cpu_init((uintptr_t)image, (size_t)size) != 0) fail("ARM64 JIT initialization failed");
+    runtime_set_report_hook(jit_report_hook);
+#endif
     if (!cpu_only) {
         char title[128]="PS4 game", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
@@ -914,9 +1014,12 @@ int main(int argc, char **argv) {
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
     }
+#if !BB_GUEST_CPU_JIT
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
+#endif
     unsigned char *data_traps = allocate((import_count + 1) * page_size);
     protect(data_traps, (import_count + 1) * page_size, 0);
+#if !BB_GUEST_CPU_JIT
     for (uint64_t i = 0; i < import_count; ++i) {
         unsigned char *t = traps + i * 32;
         /* SysV: mov edi, index; movabs rax, handler; jmp rax. No fake return values. */
@@ -927,10 +1030,45 @@ int main(int argc, char **argv) {
         t[8] = 0x48; t[9] = 0xb8; memcpy(t + 10, &handler, 8);
         t[18] = 0xff; t[19] = 0xe0;
     }
+#else
+    uintptr_t *import_thunks = calloc(import_count ? import_count : 1, sizeof(*import_thunks));
+    if (!import_thunks) fail("allocation failed");
+#endif
     /* SacredFire (--list-imports): how each import was bound: 1 runtime, 2 native module, 3 trap. */
     unsigned char *outcome = calloc(import_count ? import_count : 1, 1);
     if (!outcome) fail("allocation failed");
     for (uint64_t i = 0; i < nr; ++i) {
+#if BB_GUEST_CPU_JIT
+        uintptr_t value = relocs[i].kind == 2 ? (uintptr_t)(data_traps + page_size * relocs[i].value + relocs[i].addend)
+                        : relocs[i].kind == 1 ? 0
+                        : (uintptr_t)image + relocs[i].value;
+        if (relocs[i].kind) {
+            uint64_t idx = relocs[i].value;
+            uintptr_t resolved = runtime_resolve(names[idx], relocs[i].kind == 2);
+            if (resolved) {
+                if (relocs[i].kind == 1) {
+                    if (!import_thunks[idx])
+                        import_thunks[idx] = guest_cpu_register_host_fn((void *)resolved, names[idx]);
+                    value = import_thunks[idx];
+                } else {
+                    value = resolved + relocs[i].addend;
+                }
+                outcome[idx] = 1;
+            } else if (native_libc && bindings[idx]) {
+                uint64_t address=bindings[idx];
+                if (binding_kinds[idx]!=relocs[i].kind || !mapped(segments,ns,address,relocs[i].addend+1)) fail("native export kind/range mismatch");
+                value=(uintptr_t)image+address+relocs[i].addend;
+                outcome[idx] = 2;
+            } else {
+                if (relocs[i].kind == 1) {
+                    if (!import_thunks[idx])
+                        import_thunks[idx] = guest_cpu_register_unresolved((uint32_t)idx, names[idx], unresolved);
+                    value = import_thunks[idx];
+                }
+                outcome[idx] = 3;
+            }
+        }
+#else
         uintptr_t value = relocs[i].kind == 2 ? (uintptr_t)(data_traps + page_size * relocs[i].value + relocs[i].addend)
                         : relocs[i].kind == 1 ? (uintptr_t)(traps + 32 * relocs[i].value)
                         : (uintptr_t)image + relocs[i].value;
@@ -944,6 +1082,7 @@ int main(int argc, char **argv) {
                 outcome[relocs[i].value] = 2;
             } else outcome[relocs[i].value] = 3;
         }
+#endif
         memcpy(image + relocs[i].target, &value, 8);
     }
     if (list_imports) {
@@ -958,10 +1097,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
-#if defined(_WIN32) || defined(__APPLE__)
+#if (defined(_WIN32) || defined(__APPLE__)) && !BB_GUEST_CPU_JIT
     printf("Guest TCB loads redirected to the TEB/pthread TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
     if (!cpu_only) bbgpu_patch_image(image, size);
+#if !BB_GUEST_CPU_JIT
     if (isa_table) {
         IsaReport r = isa_rewrite_apply(isa_table, image, stubs, isa_sets);
         if (r.unsupported_needed) {
@@ -976,6 +1116,7 @@ int main(int argc, char **argv) {
         protect(stubs, stub_area, 5);
     }
     protect(traps, round_page((import_count + 1) * 32), 5);
+#endif
     protect(image, round_page(size), 0);
     int executable_entry = 0;
     for (uint64_t i = 0; i < ns; ++i) {

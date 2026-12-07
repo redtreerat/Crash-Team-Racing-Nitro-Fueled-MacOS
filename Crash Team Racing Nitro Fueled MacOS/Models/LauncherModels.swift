@@ -4,6 +4,7 @@ import Foundation
 
 enum LauncherSection: String, CaseIterable, Identifiable {
     case play = "Play"
+    case online = "Online (RyuNET)"
     case graphics = "Display & Graphics"
     case patches = "Effects & Patches"
     case controls = "Controls"
@@ -17,6 +18,7 @@ enum LauncherSection: String, CaseIterable, Identifiable {
     var symbolName: String {
         switch self {
         case .play: return "flag.checkered.2.crossed"
+        case .online: return "globe"
         case .graphics: return "sparkles.tv"
         case .patches: return "slider.horizontal.3"
         case .controls: return "gamecontroller.fill"
@@ -24,6 +26,86 @@ enum LauncherSection: String, CaseIterable, Identifiable {
         case .dlc: return "shippingbox.fill"
         case .engine: return "cpu.fill"
         case .logs: return "terminal.fill"
+        }
+    }
+}
+
+// MARK: - RyuNET Online Multiplayer
+
+enum OnlineInventoryMode: String, CaseIterable, Identifiable, Sendable {
+    case server = "server"
+    case save = "save"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .server: return "Server (RyuNET Pit Stop & Wumpa Coins)"
+        case .save: return "Local Save (Offline Unlocks)"
+        }
+    }
+}
+
+nonisolated enum OnlineNicknameValidator {
+    static let defaultServer = "octr.ryu7w7.xyz"
+    static let defaultHTTPPort = "8080"
+    static let reservedNames: Set<String> = ["ryupc", "ryunet", "player", "jugador", "guest"]
+
+    struct ValidationResult: Sendable {
+        let isValid: Bool
+        let message: String
+    }
+
+    static func validate(_ raw: String) -> ValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return ValidationResult(isValid: false, message: "Choose a unique nickname (3–16 characters) before playing online.")
+        }
+        if trimmed.count < 3 || trimmed.count > 16 {
+            return ValidationResult(isValid: false, message: "Nickname must be between 3 and 16 characters.")
+        }
+        let allowed = trimmed.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar == "_" || scalar == "-"
+        }
+        if !allowed {
+            return ValidationResult(isValid: false, message: "Use only ASCII letters, digits, '_' or '-'.")
+        }
+        if reservedNames.contains(trimmed.lowercased()) {
+            return ValidationResult(isValid: false, message: "'\(trimmed)' is a reserved placeholder name — pick your own unique nickname.")
+        }
+        return ValidationResult(isValid: true, message: "Valid RyuNET nickname.")
+    }
+}
+
+enum OnlineNicknameAvailability: Equatable, Sendable {
+    case unchecked
+    case checking
+    case free(host: String)
+    case yours(host: String, linked: Bool, discord: String, keySwitched: Bool)
+    case taken(host: String, linked: Bool, discordAvailable: Bool, steamAvailable: Bool)
+    case reserved(host: String)
+    case invalid(host: String)
+    case banned(host: String, reason: String)
+    case unreachable(host: String, error: String)
+
+    var blocksOnlineLaunch: Bool {
+        switch self {
+        case .taken, .reserved, .invalid, .banned:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isHealthy: Bool {
+        switch self {
+        case .free, .yours:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -306,29 +388,33 @@ nonisolated struct GameFolderInfo: Sendable, Equatable {
 
 nonisolated struct MacEnvironmentStatus: Sendable {
     var isAppleSilicon: Bool = true
+    var isRunningUnderRosetta: Bool = false
     var macOSVersionString: String = ""
     var macOSMajorVersion: Int = 27
-    var rosettaInstalled: Bool = false
     var isBundledRuntime: Bool = false
     var isBundledPython: Bool = false
     var isBundledKosmicKrisp: Bool = false
     var hasBundledAerolib: Bool = false
     var hasBuildSources: Bool = false
-    var sacredfireBinaryPath: String?
-    var cpuFeaturesReport: String = ""
-    var kosmicKrispICDPath: String?
+    var arm64SacredfireBinaryPath: String?
+    var arm64CpuFeaturesReport: String = ""
+    var arm64KosmicKrispICDPath: String?
     var moltenVKICDPath: String?
     var pythonPath: String?
     var pythonVersionString: String = ""
     var cmakePath: String?
     var ninjaPath: String?
 
-    var supportsAVXUnderRosetta: Bool {
-        !isAppleSilicon || macOSMajorVersion >= 15
+    var hasNativeArm64Runtime: Bool {
+        arm64SacredfireBinaryPath != nil
+    }
+
+    var isSupportedNativeHost: Bool {
+        isAppleSilicon && !isRunningUnderRosetta
     }
 
     var supportsMetal4KosmicKrisp: Bool {
-        isAppleSilicon && macOSMajorVersion >= 26
+        isSupportedNativeHost && macOSMajorVersion >= 26
     }
 
     var isFullySelfContained: Bool {
@@ -336,7 +422,7 @@ nonisolated struct MacEnvironmentStatus: Sendable {
             && isBundledPython
             && isBundledKosmicKrisp
             && hasBundledAerolib
-            && sacredfireBinaryPath != nil
+            && arm64SacredfireBinaryPath != nil
     }
 }
 

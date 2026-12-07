@@ -265,6 +265,38 @@ public:
     [[nodiscard]] bool FragmentMotion() const {
         return sw_stage == SwStage::Fragment && runtime_info.hw.fs.motion_vectors;
     }
+    [[nodiscard]] bool IsEmulatedEs() const noexcept {
+        return hw_stage == HwStage::Export && runtime_info.hw.es.emulate_gs;
+    }
+    [[nodiscard]] bool IsEmulatedGs() const noexcept {
+        return hw_stage == HwStage::Geometry && runtime_info.hw.gs.emulate_gs;
+    }
+    [[nodiscard]] u32 EmulatedGsStrideFloats() const noexcept {
+        return (1u + info.gs_copy_data.num_attrs) * 4u;
+    }
+    Id esgs_es_out{};
+    Id esgs_es_out_ptr{};
+    Id esgs_gs_out{};
+    Id esgs_gs_out_ptr{};
+    Id esgs_index_buf{};
+    Id esgs_index_buf_ptr{};
+    Id esgs_params_buf{};
+    Id esgs_params_ptr{};
+    Id es_out_base{};
+    Id global_invocation_id{};
+    Id private_u32{};
+    Id private_f32{};
+    Id gs_es_slots{};
+    Id gs_prim_id{};
+    Id gs_invoc_id{};
+    Id gs_out_prim_idx{};
+    Id gs_out_tri_count{};
+    Id gs_strip_len{};
+    Id gs_cur_vert{};
+    Id gs_ring0{};
+    Id gs_ring1{};
+    Id gs_emit_vertex_fn{};
+    Id gs_epilogue_fn{};
     Id base_vertex{};
     Id base_instance{};
     Id frag_coord{};
@@ -422,6 +454,10 @@ private:
 
     BufferSpv DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
                            BufferType buffer_type, Id data_type);
+    std::pair<Id, Id> DefineEsGsSsbo(u32 set, u32 binding_idx, Id elem_type, u32 elem_stride,
+                                     bool readonly, std::string_view name);
+    Id DefineEmulatedGsEmitVertex();
+    Id DefineEmulatedGsEpilogue();
 
     Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view name);
     Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view name);

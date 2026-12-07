@@ -25,7 +25,15 @@
 #include <sys/resource.h>
 #endif
 #include <sys/time.h>
+#if defined(__aarch64__) || defined(__arm64__)
+static inline uint64_t __rdtsc(void) {
+    uint64_t v;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+#else
 #include <x86intrin.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define PAGE 16384
 #ifndef CLOCK_REALTIME_COARSE
@@ -277,7 +285,7 @@ static ABI int32_t thread_once(int32_t *once,void (ABI *routine)(void)) {
         int32_t state=__atomic_load_n(once,__ATOMIC_ACQUIRE);
         if (state==1) return 0;
         if (state==0 && __atomic_compare_exchange_n(once,&state,2,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
-            routine();
+            guest_call_0((void *)routine);
             __atomic_store_n(once,1,__ATOMIC_RELEASE);
             return 0;
         }
@@ -321,7 +329,7 @@ void runtime_thread_keys_cleanup(void) {
             void *value=key_values[i];
             if (!value || !keys[i].used || !keys[i].destructor) continue;
             key_values[i]=NULL; any=1;
-            keys[i].destructor(value);
+            guest_call_1((void *)keys[i].destructor, (uint64_t)(uintptr_t)value);
         }
         if (!any) break;
     }
@@ -346,7 +354,7 @@ static ABI int32_t set_thread_atexit_report(ThreadHook f) { thread_atexit_report
 static ABI void rtld_atexit_increment(uint64_t *counter) { if (counter) __atomic_fetch_add(counter,1,__ATOMIC_SEQ_CST); }
 static ABI void rtld_atexit_decrement(uint64_t *counter) { if (counter) __atomic_fetch_sub(counter,1,__ATOMIC_SEQ_CST); }
 void runtime_kernel_thread_exit(void) {
-    if (thread_dtors) { ++thread_dtor_runs; thread_dtors(); }
+    if (thread_dtors) { ++thread_dtor_runs; guest_call_0((void *)thread_dtors); }
 }
 /* __pthread_cxa_finalize(dso): run the __cxa_atexit handlers registered for a module (libc's
  * module_stop). The runtime owns the handler list (runtime_finalize). */

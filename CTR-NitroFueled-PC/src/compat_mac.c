@@ -16,8 +16,15 @@
 /* ---- Low-40-bit (< 63 GiB) guest-visible heap allocator ----
  * Uses [0x0c00000000, 0x0fc0000000) (48 GiB .. 63 GiB), disjoint from runtime_low_map's
  * [0x0800000000, 0x0c00000000) and below XNU's [0x0fc0000000, 0x7000000000) carveout. */
+#if defined(__aarch64__) || defined(__arm64__)
+/* Native Apple Silicon arm64: XNU reserves below 0x80_0000_0000 (512 GiB) for GPU/shared-cache
+ * carveouts; [0x84_0000_0000, 0x88_0000_0000) (528..544 GiB) is wide open and < 1 TiB (40-bit). */
+#define MAC_HEAP_MIN UINT64_C(0x8400000000)
+#define MAC_HEAP_MAX UINT64_C(0x8800000000)
+#else
 #define MAC_HEAP_MIN UINT64_C(0x0c00000000)
 #define MAC_HEAP_MAX UINT64_C(0x0fc0000000)
+#endif
 #define MAC_CHUNK_SIZE (UINT64_C(16) << 20)
 #define MAC_HEADER_MAGIC UINT64_C(0x5ac7ed40b170c0de)
 #define MAC_SIZE_CLASSES 9

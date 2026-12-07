@@ -34,6 +34,137 @@ MINGW*|MSYS*)
     exit 0
     ;;
 esac
+
+# macOS builds are native Apple Silicon (arm64) ONLY — zero Rosetta 2 / x86_64
+if [[ $(uname -s) == Darwin ]]; then
+    if [[ ${BB_ARCH:-arm64} != arm64 ]]; then
+        echo 'error: macOS builds are native Apple Silicon (arm64) only. Rosetta 2 / x86_64 is not supported.' >&2
+        exit 1
+    fi
+    if [[ $(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0) != 1 && $(uname -m) != arm64* ]]; then
+        echo 'error: Apple Silicon (arm64) is required to build on macOS. Intel / Rosetta 2 is not supported.' >&2
+        exit 1
+    fi
+    if [[ $(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || echo 0) == 1 ]]; then
+        exec /usr/bin/arch -arm64 /bin/bash "$0" "$@"
+    fi
+    export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    mkdir -p out/arm64 out/arm64/vma-include pgo
+    if [[ ! -f out/arm64/vma-include/vk_mem_alloc.h ]]; then
+        if [[ -f out/deps/prefix/include/vk_mem_alloc.h ]]; then
+            cp out/deps/prefix/include/vk_mem_alloc.h out/arm64/vma-include/vk_mem_alloc.h
+        else
+            bash tools/deps.sh
+            cp out/deps/prefix/include/vk_mem_alloc.h out/arm64/vma-include/vk_mem_alloc.h
+        fi
+    fi
+    export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig"
+    for tool in pkg-config cmake ninja; do
+        command -v "$tool" >/dev/null || { echo "Need arm64 $tool in /opt/homebrew/bin (brew install $tool)." >&2; exit 1; }
+    done
+    if ! pkg-config --exists vulkan sdl3; then
+        echo 'Need arm64 vulkan-loader and sdl3 in /opt/homebrew (brew install vulkan-loader vulkan-headers sdl3 mesa zydis robin-map).' >&2
+        exit 1
+    fi
+    if [[ ! -f /opt/homebrew/include/Zydis/Zydis.h ]]; then
+        echo 'Need arm64 zydis in /opt/homebrew (brew install zydis).' >&2
+        exit 1
+    fi
+    if [[ ! -f gpu/third_party/fsr-vulkan/CMakeLists.txt || ! -f gpu/third_party/imgui/imgui.h ]]; then
+        git submodule update --init --recursive 2>/dev/null || bash tools/setup_mac_deps.sh
+    fi
+    find gpu/third_party/fsr-vulkan -name '*.rej' -o -name '*.orig' -delete 2>/dev/null || true
+    if ! grep -q "colorHudless" gpu/third_party/fsr-vulkan/include/ffx_vk_fsr3_3_1_5_bridge.h 2>/dev/null; then
+        for patch_file in gpu/patches/fsr-vulkan/*.patch; do
+            patch -d gpu/third_party/fsr-vulkan -p1 --batch --forward -s < "$PWD/$patch_file" || true
+        done
+    fi
+    VMA_NO_SPACE="/tmp/ctr-nf-arm64-vma"
+    ln -sfn "$PWD/out/arm64/vma-include" "$VMA_NO_SPACE"
+    arm64_lto="${BB_LTO:-ON}"
+    arm64_lto_flag=""
+    if [[ "$arm64_lto" == "ON" ]]; then
+        arm64_lto_flag="-flto=thin"
+    fi
+    cmake -S gpu -B out/arm64/gpu -G Ninja \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DCMAKE_PREFIX_PATH="/opt/homebrew" \
+        -DCMAKE_IGNORE_PREFIX_PATH="/usr/local" \
+        -DBB_PGO=off -DBB_LTO=OFF \
+        -DBoost_NO_BOOST_CMAKE=ON -DBoost_INCLUDE_DIR=/opt/homebrew/include \
+        -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O3 -g -DNDEBUG" \
+        -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O3 -g -DNDEBUG" \
+        -DCMAKE_CXX_FLAGS="-mcpu=apple-m1 $arm64_lto_flag -I$VMA_NO_SPACE -I/opt/homebrew/include" \
+        -DCMAKE_C_FLAGS="-mcpu=apple-m1 $arm64_lto_flag -I$VMA_NO_SPACE -I/opt/homebrew/include" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$arm64_lto_flag -Wl,-headerpad_max_install_names" \
+        -DCMAKE_EXE_LINKER_FLAGS="$arm64_lto_flag" >/dev/null
+    echo "GPU library (native arm64): -O3 -mcpu=apple-m1, ThinLTO $arm64_lto"
+    if ! ninja -C out/arm64/gpu bbgpu > out/arm64/gpu-build.log 2>&1; then
+        grep -v '^\[' out/arm64/gpu-build.log | tail -40 >&2
+        echo 'Native arm64 GPU library build failed (full log: out/arm64/gpu-build.log)' >&2; exit 1
+    fi
+    CC=${CC:-cc}
+    read -r -a includes <<< "$(pkg-config --cflags vulkan sdl3)"
+    read -r -a libraries <<< "$(pkg-config --libs vulkan sdl3)"
+    arm64_opt=(-O3 -mcpu=apple-m1)
+    cflags=(-arch arm64 -D_XOPEN_SOURCE=700 -D_DARWIN_C_SOURCE=1 -Wno-unknown-warning-option -Wno-unused-but-set-global -Wno-format -Wno-unused-function)
+    gpu=(-Lout/arm64/gpu -lbbgpu -Wl,-headerpad_max_install_names -Wl,-rpath,@executable_path/gpu -Wl,-rpath,"$PWD/out/arm64/gpu" -Wl,-rpath,/opt/homebrew/lib -Wl,-export_dynamic)
+    jit_libs=(-L/opt/homebrew/lib -lZydis -lZycore)
+    runtime=(src/runtime*.c src/compat_mac.c out/arm64/jit_arm64.o)
+    "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror -arch arm64 -D_DARWIN_C_SOURCE=1 -I/opt/homebrew/include -Isrc -c src/jit_arm64.c -o out/arm64/jit_arm64.o
+    atrac9=(third_party/LibAtrac9/C/src/*.c)
+    if [[ ! -f out/arm64/libatrac9.a || build.sh -nt out/arm64/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/arm64/libatrac9.a -name '*.c') ]]; then
+        rm -rf out/arm64/atrac9 && mkdir -p out/arm64/atrac9
+        for source in "${atrac9[@]}"; do "$CC" -std=c99 "${arm64_opt[@]}" -g -w -arch arm64 -c "$source" -o "out/arm64/atrac9/$(basename "${source%.c}").o"; done
+        ar rcs out/arm64/libatrac9.a out/arm64/atrac9/*.o
+    fi
+    "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -I/opt/homebrew/include "${includes[@]}" -I. -Isrc \
+        src/probe.c "${runtime[@]}" src/cpu_check.c src/vulkan_smoke.c out/arm64/libatrac9.a -lm \
+        "${gpu[@]}" "${jit_libs[@]}" "${libraries[@]}" -o out/arm64/sacredfire
+    echo "Built $PWD/out/arm64/sacredfire (native arm64, zero Rosetta 2)"
+    version=$(git describe --tags --match 'v*' --always 2>/dev/null || echo unknown)
+    git update-index -q --refresh 2>/dev/null || true
+    if ! git diff-index --quiet --ignore-submodules=dirty HEAD -- 2>/dev/null; then version="$version-dirty"; fi
+    version="$version-macos-arm64"
+    printf '%s\n' "$version" > out/arm64/VERSION
+    echo "Version: $version (out/arm64/VERSION)"
+    "$CC" -std=c11 "${arm64_opt[@]}" -Wall -Wextra -Werror "${cflags[@]}" -Wl,-headerpad_max_install_names "${includes[@]}" tools/gpu_capabilities.c "${libraries[@]}" -o out/arm64/bb-gpu-capabilities
+    if [[ ${1:-} == --test ]]; then
+        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror -arch arm64 -D_DARWIN_C_SOURCE=1 -pthread -I/opt/homebrew/include -Isrc \
+            tests/test_jit_arm64.c out/arm64/jit_arm64.o "${jit_libs[@]}" -Wl,-rpath,/opt/homebrew/lib -lm -o out/arm64/test-jit-arm64
+        out/arm64/test-jit-arm64
+        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c "${libraries[@]}" -o out/arm64/pad-test
+        out/arm64/pad-test
+        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -I/opt/homebrew/include -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/arm64/libatrac9.a -lm "${gpu[@]}" "${jit_libs[@]}" "${libraries[@]}" -o out/arm64/runtime-test
+        out/arm64/runtime-test
+        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -Isrc tests/test_file_mods.c -o out/arm64/file-mods-test
+        out/arm64/file-mods-test
+        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -I/opt/homebrew/include -I. -Isrc tests/test_sema.c "${runtime[@]}" out/arm64/libatrac9.a -lm "${gpu[@]}" "${jit_libs[@]}" "${libraries[@]}" -o out/arm64/sema-test
+        out/arm64/sema-test
+        "$CC" -std=c11 -D_GNU_SOURCE "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -I. -Isrc tests/test_content.c src/runtime_content.c -o out/arm64/content-test
+        out/arm64/content-test
+        if [[ -f tests/test_patches.c && -f src/runtime_patches.c ]]; then
+            "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -I. -Isrc tests/test_patches.c src/runtime_patches.c -o out/arm64/patches-test
+            out/arm64/patches-test
+        fi
+        if [[ -f tests/test_ultrawide.py ]]; then python3 tests/test_ultrawide.py; fi
+        ninja -C out/arm64/gpu motion-history-test motion-shader-test ui-composition-test scene-resolution-test taa-shader-test camera-motion-test settings-test
+        out/arm64/gpu/motion-history-test
+        out/arm64/gpu/motion-shader-test
+        out/arm64/gpu/ui-composition-test
+        if [[ -z ${VK_DRIVER_FILES:-} && -f /opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json ]]; then
+            export VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+            export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+        fi
+        out/arm64/gpu/scene-resolution-test
+        out/arm64/gpu/taa-shader-test
+        out/arm64/gpu/camera-motion-test
+        out/arm64/gpu/settings-test
+    fi
+    exit 0
+fi
+
 export PATH="$PWD/out/deps/prefix/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 # SacredFire: header-only and local libraries in out/deps/prefix; use a space-free symlink on
 # macOS so pkg-config and CMake's FindPkgConfig never split paths containing spaces.
@@ -78,7 +209,7 @@ if [[ -z ${CC:-} ]]; then
         done
     fi
 fi
-if [[ -z ${CC:-} ]]; then echo 'Install GCC/Clang or set CC.' >&2; exit 1; fi
+if [[ -z $CC ]]; then echo 'Install GCC/Clang or set CC.' >&2; exit 1; fi
 # Dependencies come from pkg-config (Vulkan loader/headers, SDL3). On NixOS the
 # environment is provided by shell.nix; re-enter it automatically if needed.
 if ! { command -v pkg-config >/dev/null && pkg-config --exists vulkan sdl3 && command -v cmake >/dev/null && command -v ninja >/dev/null; }; then

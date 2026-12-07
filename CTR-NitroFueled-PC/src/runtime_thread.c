@@ -113,6 +113,7 @@ static void set_gs(void *base) {
         fprintf(stderr,"STOP: pthread_setspecific failed\n");
         exit(21);
     }
+    guest_cpu_set_tcb(base);
 }
 #define tls_block_alloc(size) compat_low_aligned_alloc(64, size)
 #define thread_calloc(n, s) compat_low_calloc(n, s)
@@ -332,7 +333,7 @@ static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);
-    if (!exit_setjmp(t)) t->result=t->entry(t->argument);
+    if (!exit_setjmp(t)) t->result=(void *)(uintptr_t)guest_call_1((void *)t->entry, (uint64_t)(uintptr_t)t->argument);
     runtime_kernel_thread_exit();
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);

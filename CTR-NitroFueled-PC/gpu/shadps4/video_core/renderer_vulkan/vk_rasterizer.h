@@ -320,7 +320,7 @@ private:
     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
-    void UpdatePrimitiveState(bool is_indexed) const;
+    void UpdatePrimitiveState(bool is_indexed, const GraphicsPipeline* pipeline = nullptr) const;
     void UpdateRasterizationState() const;
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
@@ -329,6 +329,8 @@ private:
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                     bool is_indexed, u32 index_offset);
+    void DrawEmulatedGs(const GraphicsPipeline* pipeline, const RenderState& state,
+                        bool is_indexed, u32 index_offset);
     static bool DrawPipeWanted();
     bool UseDrawPipe() const;
     bool OnStageA() const;
@@ -454,6 +456,9 @@ private:
     bool ctr_gbuffer_draw = false; ///< SacredFire: CTR's G-buffer pass (vk_ctr_fsr3)
     std::unique_ptr<CtrFsr3> ctr_fsr3;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
+    std::unique_ptr<VideoCore::Buffer> esgs_es_buf;
+    std::unique_ptr<VideoCore::Buffer> esgs_gs_buf;
+    std::unique_ptr<VideoCore::Buffer> esgs_dummy_idx_buf;
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
     const bool host_markers_enabled;

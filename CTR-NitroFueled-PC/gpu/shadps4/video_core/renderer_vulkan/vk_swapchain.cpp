@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#endif
 #include <limits>
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -84,6 +88,38 @@ void Swapchain::Create(u32 width_, u32 height_) {
         .oldSwapchain = old_swapchain,
     };
 
+#ifdef __APPLE__
+    struct SwapchainCreateCtx {
+        vk::Device device;
+        const vk::SwapchainCreateInfoKHR* info;
+        vk::SwapchainKHR old_sc;
+        vk::Result result;
+        vk::SwapchainKHR chain;
+    };
+    SwapchainCreateCtx sc_ctx{
+        instance.GetDevice(), &swapchain_info, old_swapchain,
+        vk::Result::eErrorInitializationFailed, nullptr
+    };
+    auto create_fn = [](void* raw) {
+        auto* c = static_cast<SwapchainCreateCtx*>(raw);
+        auto [res, sc] = c->device.createSwapchainKHR(*c->info);
+        c->result = res;
+        c->chain = sc;
+        if (c->old_sc) {
+            c->device.destroySwapchainKHR(c->old_sc);
+        }
+    };
+    if (!pthread_main_np()) {
+        dispatch_sync_f(dispatch_get_main_queue(), &sc_ctx, create_fn);
+    } else {
+        create_fn(&sc_ctx);
+    }
+    const vk::Result swapchain_result = sc_ctx.result;
+    const vk::SwapchainKHR chain = sc_ctx.chain;
+    ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
+               vk::to_string(swapchain_result));
+    swapchain = chain;
+#else
     auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
     ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                vk::to_string(swapchain_result));
@@ -91,9 +127,11 @@ void Swapchain::Create(u32 width_, u32 height_) {
     if (old_swapchain) {
         instance.GetDevice().destroySwapchainKHR(old_swapchain);
     }
+#endif
 
     SetupImages();
     RefreshSemaphores();
+    frame_index = 0;
 }
 
 void Swapchain::Recreate(u32 width_, u32 height_) {
@@ -117,6 +155,20 @@ void Swapchain::SetHDR(bool hdr) {
     Recreate(width, height);
     ImGui::Core::OnSurfaceFormatChange(needs_hdr ? SURFACE_FORMAT_HDR.format
                                                  : surface_format.format);
+}
+
+void Swapchain::WaitForFrameSlot() {
+#ifdef __APPLE__
+    if (frame_index < present_complete_fences.size() && present_complete_pending[frame_index]) {
+        const auto wait_res = instance.GetDevice().waitForFences(
+            present_complete_fences[frame_index], vk::True, std::numeric_limits<u64>::max());
+        if (wait_res != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "Swapchain present fence wait returned {}",
+                        vk::to_string(wait_res));
+        }
+        present_complete_pending[frame_index] = false;
+    }
+#endif
 }
 
 bool Swapchain::AcquireNextImage() {
@@ -160,6 +212,18 @@ bool Swapchain::Present() {
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
                    vk::to_string(result));
     }
+
+#ifdef __APPLE__
+    if (!needs_recreation && frame_index < present_complete_fences.size()) {
+        vk::Device device = instance.GetDevice();
+        if (device.resetFences(present_complete_fences[frame_index]) == vk::Result::eSuccess) {
+            if (instance.GetPresentQueue().submit(
+                    0, nullptr, present_complete_fences[frame_index]) == vk::Result::eSuccess) {
+                present_complete_pending[frame_index] = true;
+            }
+        }
+    }
+#endif
 
     frame_index = (frame_index + 1) % image_count;
 
@@ -286,7 +350,24 @@ void Swapchain::Destroy() {
     images_view.clear();
 
     if (swapchain) {
+#ifdef __APPLE__
+        struct DestroyCtx {
+            vk::Device device;
+            vk::SwapchainKHR sc;
+        } d_ctx{device, swapchain};
+        auto destroy_fn = [](void* raw) {
+            auto* c = static_cast<DestroyCtx*>(raw);
+            c->device.destroySwapchainKHR(c->sc);
+        };
+        if (!pthread_main_np()) {
+            dispatch_sync_f(dispatch_get_main_queue(), &d_ctx, destroy_fn);
+        } else {
+            destroy_fn(&d_ctx);
+        }
+#else
         device.destroySwapchainKHR(swapchain);
+#endif
+        swapchain = nullptr;
     }
 
     for (const auto& sem : image_acquired) {
@@ -295,6 +376,13 @@ void Swapchain::Destroy() {
     for (const auto& sem : present_ready) {
         device.destroySemaphore(sem);
     }
+#ifdef __APPLE__
+    for (const auto& fence : present_complete_fences) {
+        device.destroyFence(fence);
+    }
+    present_complete_fences.clear();
+    present_complete_pending.clear();
+#endif
 
     image_acquired.clear();
     present_ready.clear();
@@ -323,6 +411,17 @@ void Swapchain::RefreshSemaphores() {
         SetObjectName(device, image_acquired[i], "Swapchain Semaphore: image_acquired {}", i);
         SetObjectName(device, present_ready[i], "Swapchain Semaphore: present_ready {}", i);
     }
+#ifdef __APPLE__
+    present_complete_fences.resize(image_count);
+    present_complete_pending.assign(image_count, false);
+    for (u32 i = 0; i < image_count; ++i) {
+        auto [fence_result, fence] = device.createFence({});
+        ASSERT_MSG(fence_result == vk::Result::eSuccess,
+                   "Failed to create present complete fence: {}", vk::to_string(fence_result));
+        present_complete_fences[i] = fence;
+        SetObjectName(device, present_complete_fences[i], "Swapchain Fence: present_complete {}", i);
+    }
+#endif
 }
 
 void Swapchain::SetupImages() {

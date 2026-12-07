@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import Observation
@@ -37,7 +38,6 @@ final class LauncherStore {
     var isGameRunning: Bool = false
     var isMerging: Bool = false
     var isBuildingEngine: Bool = false
-    var isInstallingRosetta: Bool = false
     var mergeCompletedFiles: Int = 0
     var mergeTotalFiles: Int = 0
     var consoleLines: [String] = []
@@ -49,27 +49,57 @@ final class LauncherStore {
     var saveBackups: [SaveBackupEntry] = []
     var dlcPackages: [DlcPackageEntry] = []
 
+    // Online (RyuNET)
+    var isTestingOnline: Bool = false
+    var onlineTestOK: Bool?
+    var onlineTestStatus: String = ""
+    var onlineNickAvailability: OnlineNicknameAvailability = .unchecked
+    var isCheckingOnlineNick: Bool = false
+    var isDeviceLoginRunning: Bool = false
+    var deviceLoginCode: String = ""
+    var deviceLoginURL: String = ""
+    var deviceLoginStatus: String = ""
+    var deviceLoginError: Bool = false
+
     private var activeProcess: Process?
     private var activeProcessGroupID: pid_t = 0
+    private var nickCheckTask: Task<Void, Never>?
+    private var deviceLoginTask: Task<Void, Never>?
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        let defaultDataRoot = appSupport.appendingPathComponent("CTR-NitroFueled-Mac", isDirectory: true)
-        self.dataRootURL = defaultDataRoot
+    init(dataRootOverride: URL? = nil) {
+        let resolvedDataRoot = Self.resolveDefaultDataRoot(override: dataRootOverride)
+        self.dataRootURL = resolvedDataRoot
         self.engineRootURL = Self.discoverDefaultEngineRoot()
 
-        try? FileManager.default.createDirectory(at: defaultDataRoot, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: defaultDataRoot.appendingPathComponent("dlc"), withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: defaultDataRoot.appendingPathComponent("backups"), withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: defaultDataRoot.appendingPathComponent("user"), withIntermediateDirectories: true)
+        Self.ensureDataDirectories(at: resolvedDataRoot)
 
         loadConfigurations()
     }
 
     // MARK: - Path Discovery & Configuration Persistence
 
-    private static func discoverDefaultEngineRoot() -> URL {
+    nonisolated static func resolveDefaultDataRoot(override: URL? = nil) -> URL {
+        if let override {
+            return override
+        }
+        if let envData = ProcessInfo.processInfo.environment["RECOMPLAUNCHER_DATA"],
+           !envData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return URL(fileURLWithPath: envData, isDirectory: true)
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return appSupport.appendingPathComponent("CTR-NitroFueled-Mac", isDirectory: true)
+    }
+
+    nonisolated static func ensureDataDirectories(at root: URL) {
+        let fm = FileManager.default
+        for subdir in ["", "dlc", "mods", "backups", "user", "user/savedata", "out"] {
+            let target = subdir.isEmpty ? root : root.appendingPathComponent(subdir, isDirectory: true)
+            try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        }
+    }
+
+    nonisolated static func discoverDefaultEngineRoot() -> URL {
         let fm = FileManager.default
         if let bundled = Bundle.main.resourceURL?.appendingPathComponent("CTR-NitroFueled-PC"),
            fm.fileExists(atPath: bundled.appendingPathComponent("run.py").path) {
@@ -93,12 +123,32 @@ final class LauncherStore {
     var launcherIniURL: URL { dataRootURL.appendingPathComponent("launcher.ini") }
     var patchesJsonURL: URL { dataRootURL.appendingPathComponent("patches.json") }
 
+    /// Returns true if the Mach-O binary at `path` is a native 64-bit Apple Silicon (arm64) image.
+    nonisolated static func isArm64MachO(atPath path: String) -> Bool {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 8), header.count == 8 else { return false }
+        let magic = header.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+        let cpuType = header.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
+        return magic == 0xfeedfacf && cpuType == 0x0100000c
+    }
+
+    /// Returns true if the current process is executing under Rosetta 2 translation.
+    nonisolated static func isProcessTranslatedUnderRosetta() -> Bool {
+        var translated: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) == 0 {
+            return translated == 1
+        }
+        return false
+    }
+
     func loadConfigurations() {
         launcherIni.load(from: launcherIniURL)
 
         let hasBundledEngine = Bundle.main.resourceURL
-            .map { $0.appendingPathComponent("CTR-NitroFueled-PC/out/sacredfire").path }
-            .map { FileManager.default.isExecutableFile(atPath: $0) } ?? false
+            .map { $0.appendingPathComponent("CTR-NitroFueled-PC/out/arm64/sacredfire").path }
+            .map { FileManager.default.isExecutableFile(atPath: $0) && Self.isArm64MachO(atPath: $0) } ?? false
 
         let savedEngine = launcherIni.string("engine_root")
         if !hasBundledEngine,
@@ -135,6 +185,9 @@ final class LauncherStore {
         isPreExtractedInstall = launcherIni.bool("pre_extracted_install", default: false)
 
         refreshAllState()
+        if isOnlineEnabled && onlineNicknameValidation.isValid {
+            checkOnlineNicknameAvailability()
+        }
     }
 
     func saveGameIni() {
@@ -184,7 +237,7 @@ final class LauncherStore {
         activeTitleID == CTRConstants.europeTitleID
     }
 
-    // MARK: - Environment & KosmicKrisp / Rosetta Probe
+    // MARK: - Environment & Native Apple Silicon Probe
 
     func probeEnvironment() async {
         let engineRoot = engineRootURL
@@ -198,71 +251,64 @@ final class LauncherStore {
 
             #if arch(arm64)
             status.isAppleSilicon = true
-            let rosettaCheck = Self.runCommandSync(
-                executable: "/usr/bin/arch",
-                arguments: ["-x86_64", "/usr/bin/true"]
-            )
-            status.rosettaInstalled = (rosettaCheck.exitCode == 0)
+            status.isRunningUnderRosetta = Self.isProcessTranslatedUnderRosetta()
             #else
             status.isAppleSilicon = false
-            status.rosettaInstalled = true
+            status.isRunningUnderRosetta = Self.isProcessTranslatedUnderRosetta()
             #endif
 
             let fm = FileManager.default
             let engineStdPath = engineRoot.standardizedFileURL.path
             status.isBundledRuntime = engineStdPath.hasPrefix(bundleRootPath + "/") || engineStdPath == bundleRootPath
             status.hasBuildSources = fm.fileExists(atPath: engineRoot.appendingPathComponent("build.sh").path)
-            status.hasBundledAerolib = fm.fileExists(atPath: engineRoot.appendingPathComponent("out/aerolib.inl").path)
+            status.hasBundledAerolib = fm.fileExists(atPath: engineRoot.appendingPathComponent("out/arm64/aerolib.inl").path)
+                || fm.fileExists(atPath: engineRoot.appendingPathComponent("out/aerolib.inl").path)
 
-            // Locate sacredfire binary
-            let binaryCandidates = [
-                engineRoot.appendingPathComponent("bin/sacredfire"),
-                engineRoot.appendingPathComponent("out/sacredfire"),
-                engineRoot.appendingPathComponent("out/gpu-mac/sacredfire"),
+            // Locate native Apple Silicon (arm64-only, zero Rosetta 2) sacredfire binary
+            let arm64BinaryCandidates = [
+                engineRoot.appendingPathComponent("out/arm64/sacredfire"),
+                engineRoot.appendingPathComponent("bin/arm64/sacredfire"),
+                engineRoot.appendingPathComponent("bin/sacredfire-arm64"),
             ]
-            for candidate in binaryCandidates where fm.isExecutableFile(atPath: candidate.path) {
-                status.sacredfireBinaryPath = candidate.path
+            for candidate in arm64BinaryCandidates
+            where fm.isExecutableFile(atPath: candidate.path) && Self.isArm64MachO(atPath: candidate.path) {
+                status.arm64SacredfireBinaryPath = candidate.path
+                break
+            }
+            if let arm64BinPath = status.arm64SacredfireBinaryPath, status.isSupportedNativeHost {
+                let cpuRes = Self.runCommandSync(
+                    executable: arm64BinPath,
+                    arguments: ["--cpu-features"]
+                )
+                status.arm64CpuFeaturesReport = cpuRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            // Locate native arm64 KosmicKrisp & MoltenVK ICD manifests (zero x86_64 / /usr/local paths)
+            let arm64ICDCandidates = [
+                engineRoot.appendingPathComponent("out/arm64/icd/kosmickrisp_mesa_icd.aarch64.json").path,
+                engineRoot.appendingPathComponent("out/arm64/icd/kosmickrisp_mesa_icd.json").path,
+                engineRoot.appendingPathComponent("bin/kosmickrisp_mesa_icd.aarch64.json").path,
+                "/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+                "/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.json",
+                "/opt/homebrew/etc/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+            ]
+            for icdPath in arm64ICDCandidates where fm.fileExists(atPath: icdPath) {
+                status.arm64KosmicKrispICDPath = icdPath
+                status.isBundledKosmicKrisp = URL(fileURLWithPath: icdPath).standardizedFileURL.path.hasPrefix(bundleRootPath + "/")
                 break
             }
 
-            if let binPath = status.sacredfireBinaryPath, status.rosettaInstalled {
-                let cpuRes = Self.runCommandSync(
-                    executable: "/usr/bin/arch",
-                    arguments: ["-x86_64", binPath, "--cpu-features"],
-                    environmentOverrides: status.supportsAVXUnderRosetta ? ["BB_SKIP_CPU_CHECK": "1"] : [:]
-                )
-                status.cpuFeaturesReport = cpuRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-
-            // Locate KosmicKrisp & MoltenVK ICD manifests (bundled paths checked first)
-            let icdSearchDirs = [
-                engineRoot.appendingPathComponent("bin").path,
-                engineRoot.appendingPathComponent("out/icd").path,
-                engineRoot.appendingPathComponent("out/deps/prefix/share/vulkan/icd.d").path,
-                engineRoot.appendingPathComponent("out/deps/prefix/etc/vulkan/icd.d").path,
-                "/usr/local/share/vulkan/icd.d",
-                "/usr/local/etc/vulkan/icd.d",
-                "/opt/homebrew/share/vulkan/icd.d",
-                "/opt/homebrew/etc/vulkan/icd.d",
-                "/Library/Vulkan/icd.d",
-                "\(NSHomeDirectory())/.local/share/vulkan/icd.d",
+            let arm64MoltenVKCandidates = [
+                engineRoot.appendingPathComponent("out/arm64/icd/MoltenVK_icd.json").path,
+                "/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json",
+                "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
             ]
-            for dir in icdSearchDirs {
-                guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-                for entry in entries where entry.hasSuffix(".json") {
-                    let full = "\(dir)/\(entry)"
-                    let lower = entry.lowercased()
-                    if status.kosmicKrispICDPath == nil && lower.contains("kosmickrisp") {
-                        status.kosmicKrispICDPath = full
-                        status.isBundledKosmicKrisp = URL(fileURLWithPath: full).standardizedFileURL.path.hasPrefix(bundleRootPath + "/")
-                    }
-                    if status.moltenVKICDPath == nil && lower.contains("moltenvk") {
-                        status.moltenVKICDPath = full
-                    }
-                }
+            for icdPath in arm64MoltenVKCandidates where fm.fileExists(atPath: icdPath) {
+                status.moltenVKICDPath = icdPath
+                break
             }
 
-            // Locate Python 3 — prefer the standalone Python 3 runtime built into the app bundle
+            // Locate Python 3 — prefer the standalone arm64 Python 3 runtime built into the app bundle
             var bundledPythonCandidates = [
                 engineRoot.appendingPathComponent("python/bin/python3"),
                 engineRoot.appendingPathComponent("out/python/bin/python3"),
@@ -282,7 +328,7 @@ final class LauncherStore {
             if status.pythonPath == nil {
                 // Only accept /usr/bin/python3 if Xcode / CLT is actually installed (otherwise it is an xcrun stub)
                 let cltInstalled = Self.runCommandSync(executable: "/usr/bin/xcode-select", arguments: ["-p"]).exitCode == 0
-                var pythonDirs = ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"]
+                var pythonDirs = ["/opt/homebrew/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"]
                 if cltInstalled {
                     pythonDirs.append("/usr/bin")
                 }
@@ -300,33 +346,32 @@ final class LauncherStore {
                 }
             }
 
-            // Locate optional developer build tools (CMake, Ninja)
+            // Locate optional developer build tools (arm64 Homebrew CMake, Ninja)
             status.cmakePath = Self.findExecutable(
                 named: "cmake",
-                extraDirs: ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/CMake.app/Contents/bin"]
+                extraDirs: ["/opt/homebrew/bin", "/Applications/CMake.app/Contents/bin"]
             )
             status.ninjaPath = Self.findExecutable(
                 named: "ninja",
-                extraDirs: ["/usr/local/bin", "/opt/homebrew/bin"]
+                extraDirs: ["/opt/homebrew/bin"]
             )
 
-            // Probe gamepads if bb-gpu-capabilities is built
+            // Probe gamepads natively with arm64 bb-gpu-capabilities (zero Rosetta 2)
             var pads: [SettingChoice] = []
-            let capCandidates = [
-                engineRoot.appendingPathComponent("bin/bb-gpu-capabilities"),
-                engineRoot.appendingPathComponent("out/bb-gpu-capabilities"),
-                engineRoot.appendingPathComponent("out/gpu-mac/bb-gpu-capabilities"),
+            let arm64CapCandidates = [
+                engineRoot.appendingPathComponent("out/arm64/bb-gpu-capabilities"),
+                engineRoot.appendingPathComponent("bin/arm64/bb-gpu-capabilities"),
             ]
-            if let capBin = capCandidates.first(where: { fm.isExecutableFile(atPath: $0.path) }),
-               status.rosettaInstalled {
+            if status.isSupportedNativeHost,
+               let arm64CapBin = arm64CapCandidates.first(where: { fm.isExecutableFile(atPath: $0.path) && Self.isArm64MachO(atPath: $0.path) }) {
                 var capEnv: [String: String] = [:]
-                if let kkICD = status.kosmicKrispICDPath {
+                if let kkICD = status.arm64KosmicKrispICDPath {
                     capEnv["VK_DRIVER_FILES"] = kkICD
                     capEnv["VK_ICD_FILENAMES"] = kkICD
                 }
                 let padOut = Self.runCommandSync(
-                    executable: "/usr/bin/arch",
-                    arguments: ["-x86_64", capBin.path, "--gamepads"],
+                    executable: arm64CapBin.path,
+                    arguments: ["--gamepads"],
                     environmentOverrides: capEnv
                 )
                 for line in padOut.output.components(separatedBy: .newlines) {
@@ -678,58 +723,42 @@ final class LauncherStore {
         }
     }
 
-    // MARK: - Build Mac x86_64 Runtime (Rosetta 2 + KosmicKrisp)
+    // MARK: - Build Native Apple Silicon Runtime (arm64 JIT — No Rosetta 2)
 
     func buildMacRuntime(installDepsFirst: Bool = false) {
         guard !isBuildingEngine, !isGameRunning else { return }
+        guard envStatus.isSupportedNativeHost else {
+            postNotice("Apple Silicon (native arm64 without Rosetta 2) is required to build and run.", isError: true)
+            return
+        }
         isBuildingEngine = true
         selectedSection = .logs
         consoleLines.removeAll()
         let scriptName = installDepsFirst ? "tools/setup_mac_deps.sh" : "build.sh"
-        appendLog("=== Running \(scriptName) in \(engineRootURL.path) ===")
+        appendLog("=== Running \(scriptName) [native Apple Silicon arm64] in \(engineRootURL.path) ===")
 
         let scriptURL = engineRootURL.appendingPathComponent(scriptName)
         let rootURL = engineRootURL
+        let buildEnv: [String: String] = [
+            "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "BB_ARCH": "arm64",
+        ]
 
         Task {
             let code = await runStreamingProcess(
                 executable: "/bin/bash",
                 arguments: [scriptURL.path],
                 currentDirectory: rootURL,
-                environmentOverrides: [
-                    "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-                ]
+                environmentOverrides: buildEnv
             )
             isBuildingEngine = false
             await probeEnvironment()
             if code == 0 {
-                postNotice(installDepsFirst ? "macOS x86_64 dependencies bootstrapped!" : "macOS x86_64 runtime build succeeded!")
+                postNotice(installDepsFirst
+                    ? "Native Apple Silicon (arm64) dependencies bootstrapped!"
+                    : "Native Apple Silicon (arm64) runtime built successfully!")
             } else {
                 postNotice("\(scriptName) exited with code \(code). Check Console Log for details.", isError: true)
-            }
-        }
-    }
-
-    func installRosetta() {
-        guard !isInstallingRosetta, !isBuildingEngine, !isGameRunning else { return }
-        isInstallingRosetta = true
-        selectedSection = .logs
-        consoleLines.removeAll()
-        appendLog("=== Installing Apple Rosetta 2 (softwareupdate --install-rosetta --agree-to-license) ===")
-
-        Task {
-            let code = await runStreamingProcess(
-                executable: "/usr/sbin/softwareupdate",
-                arguments: ["--install-rosetta", "--agree-to-license"],
-                currentDirectory: dataRootURL,
-                environmentOverrides: [:]
-            )
-            isInstallingRosetta = false
-            await probeEnvironment()
-            if code == 0 && envStatus.rosettaInstalled {
-                postNotice("Rosetta 2 installed and ready!")
-            } else {
-                postNotice("Rosetta 2 installation exited with code \(code). Check Console Log for details.", isError: true)
             }
         }
     }
@@ -737,42 +766,74 @@ final class LauncherStore {
     // MARK: - Launch & Stop CTR Nitro-Fueled
 
     var canLaunchGame: Bool {
-        !isGameRunning && !isMerging && !isBuildingEngine && !isInstallingRosetta
+        return !isGameRunning && !isMerging && !isBuildingEngine
+            && envStatus.isSupportedNativeHost
+            && envStatus.arm64SacredfireBinaryPath != nil
             && gameInfo.kind == .complete
             && !gameInfo.isSplitPkgLayout
-            && envStatus.rosettaInstalled
             && envStatus.pythonPath != nil
-            && envStatus.sacredfireBinaryPath != nil
     }
 
     func launchGame(clearShaderCache: Bool = false) {
-        guard canLaunchGame, let pythonPath = envStatus.pythonPath else {
-            if envStatus.sacredfireBinaryPath == nil {
-                postNotice("sacredfire binary is not built yet — open 'Mac Port & Build' to compile it.", isError: true)
-            } else if !envStatus.rosettaInstalled {
-                postNotice("Rosetta 2 is required. Click 'Install Rosetta 2' or run: softwareupdate --install-rosetta --agree-to-license", isError: true)
+        guard envStatus.isSupportedNativeHost else {
+            postNotice("Native Apple Silicon (arm64) without Rosetta 2 is required to run CTR Nitro-Fueled.", isError: true)
+            return
+        }
+        guard canLaunchGame, let pythonPath = envStatus.pythonPath, let arm64BinPath = envStatus.arm64SacredfireBinaryPath else {
+            if envStatus.arm64SacredfireBinaryPath == nil {
+                postNotice("Native arm64 sacredfire binary is not built yet — open 'Mac Port & Build' and click 'Build Native arm64 Runtime'.", isError: true)
             }
             return
         }
 
         saveGameIni()
         saveLauncherIni()
+
+        if isOnlineEnabled {
+            let check = onlineNicknameValidation
+            if !check.isValid {
+                selectedSection = .online
+                postNotice("Online mode requires a valid nickname: \(check.message)", isError: true)
+                return
+            }
+            if onlineNickAvailability.blocksOnlineLaunch {
+                selectedSection = .online
+                switch onlineNickAvailability {
+                case .taken(let host, let linked, _, _):
+                    let hint = linked
+                        ? "Use 'Sign in / Recover Account' or import your original ryunet_online.key, or pick another nickname."
+                        : "Choose a different nickname, or import your original ryunet_online.key if you own this nickname on another PC."
+                    postNotice("Nickname '\(effectiveOnlineNickname)' is already taken by another key on \(host). \(hint)", isError: true)
+                case .banned(let host, let reason):
+                    postNotice("RyuNET server \(host) refused this account/Mac: \(reason)", isError: true)
+                case .reserved(let host), .invalid(let host):
+                    postNotice("RyuNET server \(host) does not accept the nickname '\(effectiveOnlineNickname)'. Choose another nickname.", isError: true)
+                default:
+                    postNotice("Cannot launch online with the current nickname.", isError: true)
+                }
+                return
+            }
+        }
+
         clearNotice()
         consoleLines.removeAll()
         isGameRunning = true
-        lastStatusLine = "Launching CTR Nitro-Fueled..."
+        lastStatusLine = "Launching CTR Nitro-Fueled (Native Apple Silicon arm64 JIT)..."
 
         let renderRes = gameIni.string("render_res", default: "1080")
         let driverChoice = GraphicsDriverChoice(rawValue: launcherIni.string("graphics_driver", default: "auto")) ?? .automatic
 
         var env: [String: String] = [
-            "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "BB_ARCH": "arm64",
             "BB_GAME_DIR": gameDirPath,
             "BB_DATA_DIR": dataRootURL.path,
             "BB_USER_DIR": dataRootURL.appendingPathComponent("user").path,
             "BB_CONFIG": gameIniURL.path,
             "BB_PATCHES_CONFIG": patchesJsonURL.path,
             "BB_DLC_DIR": dataRootURL.appendingPathComponent("dlc").path,
+            "BB_MODS_DIR": dataRootURL.appendingPathComponent("mods").path,
+            "BB_MODS_CONFIG": dataRootURL.appendingPathComponent("mods.json").path,
             "BB_NEO": renderRes != "1080" ? "1" : "0",
             "BB_LANGUAGE": effectiveGameLanguageCode(),
             "BB_PRESENT_MODE": launcherIni.string("present_mode", default: "Mailbox"),
@@ -780,18 +841,27 @@ final class LauncherStore {
             "BB_DLC": launcherIni.bool("dlc", default: true) ? "1" : "0",
             "BB_DLC_DISABLED": launcherIni.string("dlc_disabled"),
             "BB_GRAPHICS_DRIVER": driverChoice.rawValue,
+            "BB_PAD_DEADZONE": String(min(126, max(0, Int((launcherIni.double("pad_deadzone", default: 0.12) * 127.0).rounded())))),
+            "BB_PAD_DEADZONE_OUTER": String(min(127, max(1, Int((launcherIni.double("pad_deadzone_outer", default: 0.95) * 127.0).rounded())))),
+            "BB_PAD_CENTER_CAL": launcherIni.bool("pad_center_cal", default: true) ? "1" : "0",
+            "BB_PROBE": arm64BinPath,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONNOUSERSITE": "1",
         ]
 
-        let bundledAerolib = engineRootURL.appendingPathComponent("out/aerolib.inl")
-        if FileManager.default.fileExists(atPath: bundledAerolib.path) {
-            env["BB_AEROLIB"] = bundledAerolib.path
+        if gameIni.string("fullscreen").isEmpty,
+           ProcessInfo.processInfo.environment["RECOMPLAUNCHER_MODE"]?.lowercased() == "bigpicture" {
+            env["BB_FULLSCREEN"] = "1"
         }
-        if let binPath = envStatus.sacredfireBinaryPath {
-            env["BB_PROBE"] = binPath
+
+        let aerolibCandidates = [
+            engineRootURL.appendingPathComponent("out/arm64/aerolib.inl"),
+            engineRootURL.appendingPathComponent("out/aerolib.inl"),
+        ]
+        if let bundledAerolib = aerolibCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            env["BB_AEROLIB"] = bundledAerolib.path
         }
         let gamepad = launcherIni.string("gamepad")
         if !gamepad.isEmpty {
@@ -807,19 +877,22 @@ final class LauncherStore {
             env["BB_SKIP_GAME_CHECK"] = "1"
         }
 
-        // Select KosmicKrisp (Metal 4 Vulkan 1.4) or MoltenVK ICD explicitly when discovered
+        // Select native arm64 KosmicKrisp (Metal 4 Vulkan 1.4) or arm64 MoltenVK ICD
+        let selectedKKICD = envStatus.arm64KosmicKrispICDPath
+        let selectedMVKICD = envStatus.moltenVKICDPath
+
         switch driverChoice {
         case .automatic, .kosmicKrisp:
-            if envStatus.supportsMetal4KosmicKrisp, let kkICD = envStatus.kosmicKrispICDPath {
+            if envStatus.supportsMetal4KosmicKrisp, let kkICD = selectedKKICD {
                 env["VK_DRIVER_FILES"] = kkICD
                 env["VK_ICD_FILENAMES"] = kkICD
-            } else if let mvkICD = envStatus.moltenVKICDPath {
+            } else if let mvkICD = selectedMVKICD {
                 env["VK_DRIVER_FILES"] = mvkICD
                 env["VK_ICD_FILENAMES"] = mvkICD
                 env["MVK_FORCE_RETAIN"] = "1"
             }
         case .moltenVK:
-            if let mvkICD = envStatus.moltenVKICDPath {
+            if let mvkICD = selectedMVKICD {
                 env["VK_DRIVER_FILES"] = mvkICD
                 env["VK_ICD_FILENAMES"] = mvkICD
                 env["MVK_FORCE_RETAIN"] = "1"
@@ -905,17 +978,600 @@ final class LauncherStore {
         return isEuropeanEdition ? "18" : "1"
     }
 
+    // MARK: - RyuNET Online Multiplayer
+
+    var isOnlineEnabled: Bool {
+        gameIni.bool("online", default: false)
+    }
+
+    var effectiveOnlineNickname: String {
+        let name = gameIni.string("online_name").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        return gameIni.string("online_id").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var onlineNicknameValidation: OnlineNicknameValidator.ValidationResult {
+        OnlineNicknameValidator.validate(effectiveOnlineNickname)
+    }
+
+    var effectiveOnlineServer: String {
+        let raw = gameIni.string("online_server").trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? OnlineNicknameValidator.defaultServer : raw
+    }
+
+    var effectiveOnlineHTTPPort: String {
+        let raw = gameIni.string("online_http_port").trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? OnlineNicknameValidator.defaultHTTPPort : raw
+    }
+
+    var onlineKeyURL: URL {
+        dataRootURL.appendingPathComponent("ryunet_online.key")
+    }
+
+    var onlineKeyExists: Bool {
+        FileManager.default.fileExists(atPath: onlineKeyURL.path)
+    }
+
+    func revealOnlineKeyInFinder() {
+        if onlineKeyExists {
+            NSWorkspace.shared.activateFileViewerSelecting([onlineKeyURL])
+        } else {
+            NSWorkspace.shared.open(dataRootURL)
+        }
+    }
+
+    func importOnlineKey() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Existing RyuNET Account Key (ryunet_online.key)"
+        panel.message = "Select your 64-character hex ryunet_online.key file from another PC or installation."
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+
+        guard let raw = try? String(contentsOf: picked, encoding: .utf8) else {
+            postNotice("Could not read '\(picked.lastPathComponent)'.", isError: true)
+            return
+        }
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.isValidHexKey(cleaned) else {
+            postNotice("Invalid RyuNET key file: expected a 64-character hexadecimal key (ryunet_online.key).", isError: true)
+            return
+        }
+
+        // Preserve any previous key in ryunet_online_keys.txt before replacing ryunet_online.key
+        if let existing = Self.readKeyFile(at: onlineKeyURL) {
+            Self.rememberOnlineKey(existing, in: dataRootURL)
+        }
+        guard Self.writeOnlineKey(cleaned, in: dataRootURL) else {
+            postNotice("Could not save ryunet_online.key in \(dataRootURL.path).", isError: true)
+            return
+        }
+        postNotice("Imported ryunet_online.key — verifying nickname ownership with \(effectiveOnlineServer)...")
+        checkOnlineNicknameAvailability()
+    }
+
+    func checkOnlineNicknameAvailability(debounced: Bool = false) {
+        nickCheckTask?.cancel()
+        let nick = effectiveOnlineNickname
+        let validation = OnlineNicknameValidator.validate(nick)
+        guard validation.isValid else {
+            isCheckingOnlineNick = false
+            onlineNickAvailability = .unchecked
+            return
+        }
+
+        let rawHost = effectiveOnlineServer
+        let port = effectiveOnlineHTTPPort
+        let dataRoot = dataRootURL
+
+        isCheckingOnlineNick = true
+        onlineNickAvailability = .checking
+
+        nickCheckTask = Task {
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(450))
+                if Task.isCancelled { return }
+            }
+            let result = await Self.probeRyuNetNickname(
+                nick: nick,
+                rawHost: rawHost,
+                port: port,
+                dataRoot: dataRoot
+            )
+            if Task.isCancelled { return }
+            isCheckingOnlineNick = false
+            onlineNickAvailability = result
+        }
+    }
+
+    func startRyuNetDeviceLogin() {
+        guard !isDeviceLoginRunning else { return }
+        deviceLoginTask?.cancel()
+        isDeviceLoginRunning = true
+        deviceLoginError = false
+        deviceLoginCode = ""
+        deviceLoginURL = ""
+        deviceLoginStatus = "Contacting \(effectiveOnlineServer) to start web sign-in..."
+
+        let rawHost = effectiveOnlineServer
+        let port = effectiveOnlineHTTPPort
+        let dataRoot = dataRootURL
+
+        deviceLoginTask = Task {
+            let keyHex = Self.ensureOrReadOnlineKey(in: dataRoot)
+            guard !keyHex.isEmpty else {
+                isDeviceLoginRunning = false
+                deviceLoginError = true
+                deviceLoginStatus = "Could not create or read ryunet_online.key."
+                return
+            }
+
+            let startResp = await Self.ryuNetJSONRequest(
+                rawHost: rawHost,
+                port: port,
+                path: "/ryunet/device/start",
+                method: "POST",
+                formBody: "",
+                keyHex: keyHex,
+                registerKey: true
+            )
+            if Task.isCancelled { return }
+
+            guard let obj = startResp.json,
+                  let code = obj["code"] as? String, !code.isEmpty,
+                  let urlStr = obj["url"] as? String, urlStr.hasPrefix("http"),
+                  let url = URL(string: urlStr) else {
+                let serverErr = (startResp.json?["error"] as? String) ?? ""
+                isDeviceLoginRunning = false
+                deviceLoginError = true
+                if serverErr.hasPrefix("banned") {
+                    deviceLoginStatus = "This Mac cannot sign in on \(rawHost)."
+                } else if startResp.json == nil {
+                    deviceLoginStatus = "Could not reach \(rawHost): \(startResp.error ?? "no answer")."
+                } else {
+                    deviceLoginStatus = "This server does not support web account sign-in yet — enter a free nickname above."
+                }
+                return
+            }
+
+            deviceLoginCode = code
+            deviceLoginURL = urlStr
+            deviceLoginStatus = "Opened RyuNET sign-in in your browser (code: \(code)). Authorize your account to link or recover your nickname on this Mac..."
+            NSWorkspace.shared.open(url)
+
+            let encodedCode = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? code
+            let pollPath = "/ryunet/device/poll?code=\(encodedCode)"
+
+            for _ in 0..<200 {
+                try? await Task.sleep(for: .seconds(3))
+                if Task.isCancelled { return }
+
+                let pollResp = await Self.ryuNetJSONRequest(
+                    rawHost: rawHost,
+                    port: port,
+                    path: pollPath,
+                    method: "POST",
+                    formBody: "",
+                    keyHex: keyHex,
+                    registerKey: true
+                )
+                if Task.isCancelled { return }
+
+                let status = (pollResp.json?["status"] as? String) ?? ""
+                if status == "approved" {
+                    let recoveredNick = ((pollResp.json?["nick"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    isDeviceLoginRunning = false
+                    deviceLoginError = false
+                    deviceLoginCode = ""
+                    deviceLoginURL = ""
+                    if !recoveredNick.isEmpty {
+                        gameIni.set("online_name", recoveredNick)
+                        gameIni.erase("online_id")
+                        saveGameIni()
+                        deviceLoginStatus = "Signed in — this Mac now plays as '\(recoveredNick)'."
+                        postNotice("RyuNET account linked: this Mac now plays as '\(recoveredNick)'.")
+                    } else {
+                        deviceLoginStatus = "Signed in on \(rawHost)."
+                    }
+                    checkOnlineNicknameAvailability()
+                    return
+                }
+                if status == "expired" {
+                    break
+                }
+            }
+
+            if !Task.isCancelled {
+                isDeviceLoginRunning = false
+                deviceLoginError = true
+                deviceLoginCode = ""
+                deviceLoginURL = ""
+                deviceLoginStatus = "Sign-in code expired — click 'Sign in / Recover Account' to try again."
+            }
+        }
+    }
+
+    func cancelRyuNetDeviceLogin() {
+        deviceLoginTask?.cancel()
+        deviceLoginTask = nil
+        isDeviceLoginRunning = false
+        deviceLoginCode = ""
+        deviceLoginURL = ""
+        deviceLoginError = false
+        deviceLoginStatus = "Sign-in cancelled."
+    }
+
+    func testRyuNetConnection() {
+        guard !isTestingOnline else { return }
+        isTestingOnline = true
+        onlineTestOK = nil
+        onlineTestStatus = "Contacting \(effectiveOnlineServer)..."
+
+        let rawHost = effectiveOnlineServer
+        let port = effectiveOnlineHTTPPort
+
+        Task {
+            let (ok, message) = await Self.probeRyuNetServer(rawHost: rawHost, port: port)
+            isTestingOnline = false
+            onlineTestOK = ok
+            onlineTestStatus = message
+            if ok && onlineNicknameValidation.isValid {
+                checkOnlineNicknameAvailability()
+            }
+        }
+    }
+
+    // MARK: - RyuNET Cryptographic Proof & Key Helpers
+
+    private nonisolated static func isValidHexKey(_ s: String) -> Bool {
+        s.count == 64 && s.unicodeScalars.allSatisfy {
+            ($0.value >= 0x30 && $0.value <= 0x39) || ($0.value >= 0x61 && $0.value <= 0x66)
+        }
+    }
+
+    private nonisolated static func readKeyFile(at url: URL) -> String? {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let k = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return isValidHexKey(k) ? k : nil
+    }
+
+    private nonisolated static func knownOnlineKeys(in dataRoot: URL) -> [String] {
+        let url = dataRoot.appendingPathComponent("ryunet_online_keys.txt")
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        var out: [String] = []
+        for token in raw.components(separatedBy: .whitespacesAndNewlines) {
+            let k = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if isValidHexKey(k) && !out.contains(k) {
+                out.append(k)
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func rememberOnlineKey(_ key: String, in dataRoot: URL) {
+        guard isValidHexKey(key) else { return }
+        var keys = knownOnlineKeys(in: dataRoot)
+        if keys.contains(key) { return }
+        keys.append(key)
+        let url = dataRoot.appendingPathComponent("ryunet_online_keys.txt")
+        try? (keys.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    @discardableResult
+    private nonisolated static func writeOnlineKey(_ key: String, in dataRoot: URL) -> Bool {
+        guard isValidHexKey(key) else { return false }
+        let url = dataRoot.appendingPathComponent("ryunet_online.key")
+        do {
+            try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+            try (key + "\n").write(to: url, atomically: true, encoding: .utf8)
+            rememberOnlineKey(key, in: dataRoot)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private nonisolated static func ensureOrReadOnlineKey(in dataRoot: URL) -> String {
+        let url = dataRoot.appendingPathComponent("ryunet_online.key")
+        if let existing = readKeyFile(at: url) {
+            rememberOnlineKey(existing, in: dataRoot)
+            return existing
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return ""
+        }
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        return writeOnlineKey(hex, in: dataRoot) ? hex : ""
+    }
+
+    private nonisolated static func hexToBytes(_ hex: String) -> [UInt8]? {
+        guard hex.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(hex.count / 2)
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let b = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            bytes.append(b)
+            idx = next
+        }
+        return bytes
+    }
+
+    private nonisolated static func cleanHostAndPort(rawHost: String, port: String) -> (host: String, port: String) {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let schemeRange = host.range(of: "://") {
+            host = String(host[schemeRange.upperBound...])
+        }
+        if let slash = host.firstIndex(of: "/") {
+            host = String(host[..<slash])
+        }
+        var effectivePort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        if effectivePort.isEmpty { effectivePort = OnlineNicknameValidator.defaultHTTPPort }
+        if !host.hasPrefix("["), let colon = host.firstIndex(of: ":") {
+            let p = String(host[host.index(after: colon)...])
+            if !p.isEmpty && p.allSatisfy(\.isNumber) {
+                host = String(host[..<colon])
+                effectivePort = p
+            }
+        }
+        return (host.isEmpty ? OnlineNicknameValidator.defaultServer : host, effectivePort)
+    }
+
+    private nonisolated static func deriveRyuNetKeyHash(keyHex: String, host: String) -> String? {
+        guard let keyBytes = hexToBytes(keyHex) else { return nil }
+        let symKey = SymmetricKey(data: Data(keyBytes))
+        let hostData = Data(host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().utf8)
+        let skeyMac = HMAC<SHA256>.authenticationCode(for: hostData, using: symKey)
+        let skeyHex = skeyMac.map { String(format: "%02x", $0) }.joined()
+        let khashDigest = SHA256.hash(data: Data(skeyHex.utf8))
+        return khashDigest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func ryuNetProofHeader(
+        keyHash: String,
+        method: String,
+        target: String,
+        clockOffset: Int64
+    ) -> String {
+        let ts = Int64(Date().timeIntervalSince1970) + clockOffset
+        var nonceBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes)
+        let nonce = nonceBytes.map { String(format: "%02x", $0) }.joined()
+        let message = "\(ts)\n\(nonce)\n\(method)\n\(target)"
+        let symKey = SymmetricKey(data: Data(keyHash.utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: symKey)
+        let macHex = mac.map { String(format: "%02x", $0) }.joined()
+        return "1.\(ts).\(nonce).\(macHex)"
+    }
+
+    private nonisolated static func randomClockToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 8)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func ryuNetJSONRequest(
+        rawHost: String,
+        port: String,
+        path: String,
+        method: String = "GET",
+        formBody: String? = nil,
+        keyHex: String? = nil,
+        registerKey: Bool = false
+    ) async -> (json: [String: Any]?, statusCode: Int, error: String?) {
+        let (host, httpPort) = cleanHostAndPort(rawHost: rawHost, port: port)
+        let isIP = host.allSatisfy { $0.isNumber || $0 == "." || $0 == ":" }
+        var candidates: [String] = []
+        if !isIP {
+            candidates.append("https://\(host)\(path)")
+        }
+        candidates.append("http://\(host):\(httpPort)\(path)")
+
+        let khash = keyHex.flatMap { deriveRyuNetKeyHash(keyHex: $0, host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var clockOffset: Int64 = 0
+        var lastError = "Server unreachable"
+
+        for urlString in candidates {
+            guard let url = URL(string: urlString) else { continue }
+            for attempt in 1...2 {
+                var req = URLRequest(url: url)
+                req.httpMethod = method
+                req.setValue("SacredFire launcher", forHTTPHeaderField: "User-Agent")
+                req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                let clockToken = randomClockToken()
+                req.setValue(clockToken, forHTTPHeaderField: "X-RyuNET-Clock")
+                if let khash {
+                    let proof = ryuNetProofHeader(keyHash: khash, method: method, target: path, clockOffset: clockOffset)
+                    req.setValue(proof, forHTTPHeaderField: "X-RyuNET-Proof")
+                    if registerKey {
+                        req.setValue(khash, forHTTPHeaderField: "X-RyuNET-Key-Hash")
+                    }
+                }
+                if let formBody {
+                    req.httpBody = Data(formBody.utf8)
+                    req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                }
+
+                do {
+                    let (data, response) = try await session.data(for: req)
+                    guard let http = response as? HTTPURLResponse else { continue }
+
+                    // Sync server clock offset if X-RyuNET-Time echoes our token
+                    if let stamp = http.value(forHTTPHeaderField: "X-RyuNET-Time") {
+                        let parts = stamp.split(separator: " ")
+                        if parts.count == 2,
+                           parts[1] == clockToken,
+                           let serverSec = Int64(parts[0]) {
+                            let newOffset = serverSec - Int64(Date().timeIntervalSince1970)
+                            if abs(newOffset - clockOffset) > 240 && attempt == 1 {
+                                clockOffset = newOffset
+                                continue
+                            }
+                        }
+                    }
+
+                    let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    if !contentType.contains("json") {
+                        lastError = "HTTP \(http.statusCode) (non-JSON)"
+                        break
+                    }
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        return (obj, http.statusCode, nil)
+                    }
+                    lastError = "Invalid JSON response"
+                    break
+                } catch {
+                    lastError = error.localizedDescription
+                    break
+                }
+            }
+        }
+        return (nil, 0, lastError)
+    }
+
+    private nonisolated static func probeRyuNetNickname(
+        nick: String,
+        rawHost: String,
+        port: String,
+        dataRoot: URL
+    ) async -> OnlineNicknameAvailability {
+        let (host, _) = cleanHostAndPort(rawHost: rawHost, port: port)
+        let encoded = nick.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? nick
+        let path = "/ryunet/nick?name=\(encoded)"
+        let ownKey = ensureOrReadOnlineKey(in: dataRoot)
+
+        let resp = await ryuNetJSONRequest(
+            rawHost: rawHost,
+            port: port,
+            path: path,
+            method: "GET",
+            keyHex: ownKey.isEmpty ? nil : ownKey
+        )
+        guard let obj = resp.json else {
+            return .unreachable(host: host, error: resp.error ?? "No response")
+        }
+
+        if let banned = obj["banned"] as? Bool, banned {
+            let reason = (obj["ban_reason"] as? String) ?? (obj["reason"] as? String) ?? "Banned on server"
+            return .banned(host: host, reason: reason)
+        }
+
+        let status = (obj["status"] as? String) ?? ""
+        let linked = (obj["linked"] as? Bool) ?? false
+        let discord = (obj["discord"] as? String) ?? ""
+        let discordAvail = (obj["discord_link"] as? Bool) ?? false
+        let steamAvail = (obj["steam_link"] as? Bool) ?? false
+
+        switch status {
+        case "free":
+            return .free(host: host)
+        case "yours":
+            return .yours(host: host, linked: linked, discord: discord, keySwitched: false)
+        case "taken":
+            // Try any other saved keys on this Mac before reporting taken
+            for candidateKey in knownOnlineKeys(in: dataRoot) where candidateKey != ownKey {
+                let alt = await ryuNetJSONRequest(
+                    rawHost: rawHost,
+                    port: port,
+                    path: path,
+                    method: "GET",
+                    keyHex: candidateKey
+                )
+                if let altObj = alt.json,
+                   (altObj["status"] as? String) == "yours",
+                   writeOnlineKey(candidateKey, in: dataRoot) {
+                    let altLinked = (altObj["linked"] as? Bool) ?? false
+                    let altDiscord = (altObj["discord"] as? String) ?? ""
+                    return .yours(host: host, linked: altLinked, discord: altDiscord, keySwitched: true)
+                }
+            }
+            return .taken(host: host, linked: linked, discordAvailable: discordAvail, steamAvailable: steamAvail)
+        case "reserved":
+            return .reserved(host: host)
+        case "invalid":
+            return .invalid(host: host)
+        default:
+            return .unreachable(host: host, error: "Unexpected status '\(status)'")
+        }
+    }
+
+    private nonisolated static func probeRyuNetServer(rawHost: String, port: String) async -> (Bool, String) {
+        var host = rawHost
+        if let schemeRange = host.range(of: "://") {
+            host = String(host[schemeRange.upperBound...])
+        }
+        if let slash = host.firstIndex(of: "/") {
+            host = String(host[..<slash])
+        }
+
+        let isBareHost = !host.contains(":")
+        var candidates: [String] = []
+        if isBareHost {
+            candidates.append("https://\(host)/ryunet/theme")
+            candidates.append("http://\(host):\(port)/ryunet/theme")
+        } else {
+            candidates.append("http://\(host)/ryunet/theme")
+            candidates.append("https://\(host)/ryunet/theme")
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 8
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var lastError = "Server unreachable"
+        for urlString in candidates {
+            guard let url = URL(string: urlString) else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue("CTR-Mac-Launcher/1.0", forHTTPHeaderField: "User-Agent")
+
+            let start = Date()
+            do {
+                let (data, response) = try await session.data(for: req)
+                let elapsedMs = Int(Date().timeIntervalSince(start) * 1000.0)
+                guard let http = response as? HTTPURLResponse else { continue }
+                guard (200...299).contains(http.statusCode) else {
+                    lastError = "HTTP \(http.statusCode) from \(urlString)"
+                    continue
+                }
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let theme = (obj["theme"] as? String) ?? "default"
+                    let itemsID = (obj["items_id"] as? String) ?? ""
+                    let itemsText = itemsID.isEmpty ? "" : " • items \(itemsID.prefix(8))"
+                    return (true, "Connected to \(host) (\(elapsedMs) ms) • theme: \(theme)\(itemsText)")
+                }
+                return (true, "Connected to \(host) (\(elapsedMs) ms)")
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        return (false, "Could not reach \(host): \(lastError)")
+    }
+
     // MARK: - XML Patches & patches.json
 
     private static let iniBackedPatches: [String: String] = [
         "CrashTeamRacing.xml/60 FPS Unlock": "patch_60fps",
         "CrashTeamRacing.xml/Disable Motion Blur": "patch_no_motion_blur",
         "CrashTeamRacing.xml/Resolution Patch (1080p for PS4 Pro)": "patch_pro_1080p",
+        "CrashTeamRacingOnline.xml/Online: custom Demonware key": "patch_online_key",
     ]
 
     func reloadPatches() {
         let patchesDir = engineRootURL.appendingPathComponent("patches")
-        guard let files = try? FileManager.default.contentsOfDirectory(at: patchesDir, includingPropertiesForKeys: nil) else {
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: patchesDir.path) else {
             patches = []
             return
         }
@@ -924,15 +1580,24 @@ final class LauncherStore {
         let titleID = activeTitleID
         var loaded: [PatchEntry] = []
 
-        for file in files.filter({ $0.pathExtension.lowercased() == "xml" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            guard let xml = try? String(contentsOf: file, encoding: .utf8) else { continue }
+        for file in files.filter({ $0.lowercased().hasSuffix(".xml") }).sorted() {
+            let fileURL = patchesDir.appendingPathComponent(file)
+            guard let xml = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
             let ids = Self.extractXmlTagContents(tag: "ID", in: xml)
             if !ids.isEmpty && !ids.contains(titleID) {
                 continue
             }
 
-            let fileName = file.lastPathComponent
-            let canonicalFile = (fileName == "CrashTeamRacingEU.xml") ? "CrashTeamRacing.xml" : fileName
+            let fileName = fileURL.lastPathComponent
+            let canonicalFile: String
+            switch fileName {
+            case "CrashTeamRacingEU.xml":
+                canonicalFile = "CrashTeamRacing.xml"
+            case "CrashTeamRacingOnlineEU.xml":
+                canonicalFile = "CrashTeamRacingOnline.xml"
+            default:
+                canonicalFile = fileName
+            }
 
             for attrs in Self.extractMetadataAttributes(in: xml) {
                 let appVer = attrs["AppVer"] ?? ""
@@ -1287,8 +1952,8 @@ final class LauncherStore {
 
     /// Strips Xcode/debugger/Metal-validation instrumentation from inherited environment variables
     /// so launching from Xcode matches a standalone `.app` run and doesn't inject debug dylibs or
-    /// `MTL_DEBUG_LAYER=1` into the x86_64 Rosetta 2 `sacredfire` runtime.
-    nonisolated private static func sanitizedChildEnvironment(
+    /// `MTL_DEBUG_LAYER=1` into the native Apple Silicon `sacredfire` runtime.
+    nonisolated static func sanitizedChildEnvironment(
         overrides: [String: String] = [:]
     ) -> [String: String] {
         let strippedExactKeys: Set<String> = [
@@ -1399,7 +2064,7 @@ final class LauncherStore {
 
     // MARK: - Nonisolated Filesystem & Binary Helpers
 
-    nonisolated private static func findExecutable(named name: String, extraDirs: [String]) -> String? {
+    nonisolated static func findExecutable(named name: String, extraDirs: [String]) -> String? {
         let fm = FileManager.default
         let pathDirs = (ProcessInfo.processInfo.environment["PATH"] ?? "")
             .split(separator: ":")
@@ -1413,7 +2078,7 @@ final class LauncherStore {
         return nil
     }
 
-    nonisolated private static func runCommandSync(
+    nonisolated static func runCommandSync(
         executable: String,
         arguments: [String],
         environmentOverrides: [String: String] = [:]
@@ -1478,7 +2143,7 @@ final class LauncherStore {
         return nil
     }
 
-    nonisolated private static func resolveGameRoot(_ dir: URL) -> URL {
+    nonisolated static func resolveGameRoot(_ dir: URL) -> URL {
         if findDumpLayout(in: dir, allowPreExtracted: true) != nil {
             return dir
         }
@@ -1512,7 +2177,7 @@ final class LauncherStore {
         return singleMatch ?? dir
     }
 
-    nonisolated private static func analyzeDumpFolder(_ dir: URL, allowPreExtracted: Bool = false) -> GameFolderInfo {
+    nonisolated static func analyzeDumpFolder(_ dir: URL, allowPreExtracted: Bool = false) -> GameFolderInfo {
         var info = GameFolderInfo(path: dir.path)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
@@ -1600,7 +2265,7 @@ final class LauncherStore {
         return info
     }
 
-    nonisolated private static func collectLayoutFiles(in dir: URL) -> [(source: URL, relativePath: String)] {
+    nonisolated static func collectLayoutFiles(in dir: URL) -> [(source: URL, relativePath: String)] {
         guard let layout = findDumpLayout(in: dir) else { return [] }
         var results: [(URL, String)] = []
 

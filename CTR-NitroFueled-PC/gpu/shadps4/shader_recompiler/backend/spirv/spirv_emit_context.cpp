@@ -504,6 +504,11 @@ void EmitContext::DefineInputs() {
         }
         break;
     case SwStage::Geometry: {
+        if (IsEmulatedGs()) {
+            global_invocation_id = DefineVariable(U32[3], spv::BuiltIn::GlobalInvocationId,
+                                                  spv::StorageClass::Input);
+            break;
+        }
         primitive_id = DefineVariable(U32[1], spv::BuiltIn::PrimitiveId, spv::StorageClass::Input);
         const auto gl_per_vertex =
             Name(TypeStruct(F32[4], F32[1], TypeArray(F32[1], ConstU32(1u))), "gl_PerVertex");
@@ -617,6 +622,15 @@ void EmitContext::DefineVertexBlock() {
 void EmitContext::DefineOutputs() {
     switch (sw_stage) {
     case SwStage::Vertex: {
+        if (IsEmulatedEs()) {
+            output_position =
+                DefineVariable(F32[4], spv::BuiltIn::Position, spv::StorageClass::Output);
+            std::tie(esgs_es_out, esgs_es_out_ptr) =
+                DefineEsGsSsbo(1u, 0u, F32[1], 4u, false, "esgs_es_out");
+            std::tie(esgs_params_buf, esgs_params_ptr) =
+                DefineEsGsSsbo(1u, 3u, U32[4], 16u, true, "esgs_params");
+            break;
+        }
         DefineVertexBlock();
         if (hw_stage == Shader::HwStage::Local) {
             const u32 num_attrs = Common::AlignUp(runtime_info.hw.ls.ls_stride, 16) >> 4;
@@ -757,6 +771,44 @@ void EmitContext::DefineOutputs() {
         break;
     }
     case SwStage::Geometry: {
+        if (IsEmulatedGs()) {
+            std::tie(esgs_es_out, esgs_es_out_ptr) =
+                DefineEsGsSsbo(1u, 0u, F32[1], 4u, true, "esgs_es_out");
+            std::tie(esgs_gs_out, esgs_gs_out_ptr) =
+                DefineEsGsSsbo(1u, 1u, F32[1], 4u, false, "esgs_gs_out");
+            std::tie(esgs_index_buf, esgs_index_buf_ptr) =
+                DefineEsGsSsbo(1u, 2u, U32[1], 4u, true, "esgs_index_buf");
+            std::tie(esgs_params_buf, esgs_params_ptr) =
+                DefineEsGsSsbo(1u, 3u, U32[4], 16u, true, "esgs_params");
+
+            private_u32 = TypePointer(spv::StorageClass::Private, U32[1]);
+            private_f32 = TypePointer(spv::StorageClass::Private, F32[1]);
+
+            const auto def_priv = [&](Id type, std::string_view name) {
+                const Id id = DefineVar(type, spv::StorageClass::Private);
+                Name(id, name);
+                interfaces.push_back(id);
+                return id;
+            };
+            const u32 stride_floats = EmulatedGsStrideFloats();
+            const Id vert_arr_type = TypeArray(F32[1], ConstU32(stride_floats));
+            gs_es_slots = def_priv(TypeArray(U32[1], ConstU32(6u)), "gs_es_slots");
+            gs_prim_id = def_priv(U32[1], "gs_prim_id");
+            gs_invoc_id = def_priv(U32[1], "gs_invoc_id");
+            gs_out_prim_idx = def_priv(U32[1], "gs_out_prim_idx");
+            gs_out_tri_count = def_priv(U32[1], "gs_out_tri_count");
+            gs_strip_len = def_priv(U32[1], "gs_strip_len");
+            gs_cur_vert = def_priv(vert_arr_type, "gs_cur_vert");
+            const auto out_prim = runtime_info.hw.gs.out_primitive[0];
+            if (out_prim == AmdGpu::GsOutputPrimitiveType::LineStrip ||
+                out_prim == AmdGpu::GsOutputPrimitiveType::TriangleStrip) {
+                gs_ring0 = def_priv(vert_arr_type, "gs_ring0");
+            }
+            if (out_prim == AmdGpu::GsOutputPrimitiveType::TriangleStrip) {
+                gs_ring1 = def_priv(vert_arr_type, "gs_ring1");
+            }
+            break;
+        }
         DefineVertexBlock();
         for (u32 attr_id = 0; attr_id < info.gs_copy_data.num_attrs; attr_id++) {
             const Id id{DefineOutput(F32[4], attr_id)};
@@ -1318,6 +1370,245 @@ void EmitContext::DefineFunctions() {
         LOG_DEBUG(Render_Recompiler, "Shader {:#x} uses dynamic ReadConst", info.pgm_hash);
         read_const_dynamic = DefineReadConst(true);
     }
+    if (IsEmulatedGs()) {
+        gs_emit_vertex_fn = DefineEmulatedGsEmitVertex();
+        gs_epilogue_fn = DefineEmulatedGsEpilogue();
+    }
+}
+
+std::pair<Id, Id> EmitContext::DefineEsGsSsbo(u32 set, u32 binding_idx, Id elem_type,
+                                              u32 elem_stride, bool readonly,
+                                              std::string_view name) {
+    const Id record_array_type{TypeRuntimeArray(elem_type)};
+    const Id struct_type{TypeStruct(record_array_type)};
+    if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
+        buf_type_ids.end()) {
+        Decorate(record_array_type, spv::Decoration::ArrayStride, elem_stride);
+        Decorate(struct_type, spv::Decoration::Block);
+        MemberName(struct_type, 0, "data");
+        MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
+        buf_type_ids.push_back(record_array_type);
+    }
+    constexpr auto storage_class = spv::StorageClass::StorageBuffer;
+    const Id struct_pointer_type{TypePointer(storage_class, struct_type)};
+    const Id pointer_type{TypePointer(storage_class, elem_type)};
+    const Id id{AddGlobalVariable(struct_pointer_type, storage_class)};
+    Decorate(id, spv::Decoration::DescriptorSet, set);
+    Decorate(id, spv::Decoration::Binding, binding_idx);
+    if (readonly) {
+        Decorate(id, spv::Decoration::NonWritable);
+    }
+    Name(id, name);
+    interfaces.push_back(id);
+    return {id, pointer_type};
+}
+
+Id EmitContext::DefineEmulatedGsEmitVertex() {
+    const Id func_type{TypeFunction(void_id)};
+    const Id func{OpFunction(void_id, spv::FunctionControlMask::MaskNone, func_type)};
+    Name(func, "gs_emit_vertex");
+    AddLabel();
+
+    const Id idx_var{DefineVar<false>(U32[1], spv::StorageClass::Function)};
+    const u32 stride_floats = EmulatedGsStrideFloats();
+    const Id stride = ConstU32(stride_floats);
+    const Id p0 = OpLoad(U32[4], OpAccessChain(esgs_params_ptr, esgs_params_buf,
+                                               u32_zero_value, u32_zero_value));
+    const Id max_out_prims = OpCompositeExtract(U32[1], p0, 1u);
+    const Id out_count = OpLoad(U32[1], gs_out_tri_count);
+    const Id prim_idx = OpLoad(U32[1], gs_out_prim_idx);
+    const Id has_budget = OpULessThan(U1[1], out_count, max_out_prims);
+    const auto out_prim = runtime_info.hw.gs.out_primitive[0];
+
+    const auto emit_loop = [&](auto&& body_fn) {
+        const Id header = OpLabel();
+        const Id cond_lbl = OpLabel();
+        const Id body = OpLabel();
+        const Id cont = OpLabel();
+        const Id merge = OpLabel();
+        OpStore(idx_var, u32_zero_value);
+        OpBranch(header);
+        AddLabel(header);
+        OpLoopMerge(merge, cont, spv::LoopControlMask::MaskNone);
+        OpBranch(cond_lbl);
+        AddLabel(cond_lbl);
+        const Id i = OpLoad(U32[1], idx_var);
+        OpBranchConditional(OpULessThan(U1[1], i, stride), body, merge);
+        AddLabel(body);
+        body_fn(i);
+        OpBranch(cont);
+        AddLabel(cont);
+        OpStore(idx_var, OpIAdd(U32[1], i, u32_one_value));
+        OpBranch(header);
+        AddLabel(merge);
+    };
+
+    if (out_prim == AmdGpu::GsOutputPrimitiveType::PointList) {
+        const Id emit_lbl = OpLabel();
+        const Id done_lbl = OpLabel();
+        OpSelectionMerge(done_lbl, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(has_budget, emit_lbl, done_lbl);
+        AddLabel(emit_lbl);
+        const Id dst0 = OpIMul(
+            U32[1], OpIAdd(U32[1], OpIMul(U32[1], prim_idx, max_out_prims), out_count), stride);
+        emit_loop([&](Id i) {
+            const Id val = OpLoad(F32[1], OpAccessChain(private_f32, gs_cur_vert, i));
+            OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                                  OpIAdd(U32[1], dst0, i)),
+                    val);
+        });
+        OpStore(gs_out_tri_count, OpIAdd(U32[1], out_count, u32_one_value));
+        OpBranch(done_lbl);
+        AddLabel(done_lbl);
+    } else if (out_prim == AmdGpu::GsOutputPrimitiveType::LineStrip) {
+        const Id strip_len = OpLoad(U32[1], gs_strip_len);
+        const Id can_emit =
+            OpLogicalAnd(U1[1], OpUGreaterThanEqual(U1[1], strip_len, u32_one_value), has_budget);
+        const Id emit_lbl = OpLabel();
+        const Id after_emit_lbl = OpLabel();
+        OpSelectionMerge(after_emit_lbl, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(can_emit, emit_lbl, after_emit_lbl);
+        AddLabel(emit_lbl);
+        const Id vert_base = OpIMul(
+            U32[1], OpIAdd(U32[1], OpIMul(U32[1], prim_idx, max_out_prims), out_count),
+            ConstU32(2u));
+        const Id dst0 = OpIMul(U32[1], vert_base, stride);
+        const Id dst1 = OpIAdd(U32[1], dst0, stride);
+        emit_loop([&](Id i) {
+            const Id r0 = OpLoad(F32[1], OpAccessChain(private_f32, gs_ring0, i));
+            const Id cv = OpLoad(F32[1], OpAccessChain(private_f32, gs_cur_vert, i));
+            OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                                  OpIAdd(U32[1], dst0, i)),
+                    r0);
+            OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                                  OpIAdd(U32[1], dst1, i)),
+                    cv);
+        });
+        OpStore(gs_out_tri_count, OpIAdd(U32[1], out_count, u32_one_value));
+        OpBranch(after_emit_lbl);
+        AddLabel(after_emit_lbl);
+        emit_loop([&](Id i) {
+            const Id cv = OpLoad(F32[1], OpAccessChain(private_f32, gs_cur_vert, i));
+            OpStore(OpAccessChain(private_f32, gs_ring0, i), cv);
+        });
+        OpStore(gs_strip_len, OpIAdd(U32[1], strip_len, u32_one_value));
+    } else {
+        // TriangleStrip
+        const Id strip_len = OpLoad(U32[1], gs_strip_len);
+        const Id can_emit =
+            OpLogicalAnd(U1[1], OpUGreaterThanEqual(U1[1], strip_len, ConstU32(2u)), has_budget);
+        const Id emit_lbl = OpLabel();
+        const Id after_emit_lbl = OpLabel();
+        OpSelectionMerge(after_emit_lbl, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(can_emit, emit_lbl, after_emit_lbl);
+        AddLabel(emit_lbl);
+        const Id vert_base = OpIMul(
+            U32[1], OpIAdd(U32[1], OpIMul(U32[1], prim_idx, max_out_prims), out_count),
+            ConstU32(3u));
+        const Id dst0 = OpIMul(U32[1], vert_base, stride);
+        const Id dst1 = OpIAdd(U32[1], dst0, stride);
+        const Id dst2 = OpIAdd(U32[1], dst1, stride);
+        const Id is_odd = OpINotEqual(U1[1], OpBitwiseAnd(U32[1], strip_len, u32_one_value),
+                                      u32_zero_value);
+        emit_loop([&](Id i) {
+            const Id r0 = OpLoad(F32[1], OpAccessChain(private_f32, gs_ring0, i));
+            const Id r1 = OpLoad(F32[1], OpAccessChain(private_f32, gs_ring1, i));
+            const Id cv = OpLoad(F32[1], OpAccessChain(private_f32, gs_cur_vert, i));
+            const Id v0 = OpSelect(F32[1], is_odd, r1, r0);
+            const Id v1 = OpSelect(F32[1], is_odd, r0, r1);
+            OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                                  OpIAdd(U32[1], dst0, i)),
+                    v0);
+            OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                                  OpIAdd(U32[1], dst1, i)),
+                    v1);
+            OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                                  OpIAdd(U32[1], dst2, i)),
+                    cv);
+        });
+        OpStore(gs_out_tri_count, OpIAdd(U32[1], out_count, u32_one_value));
+        OpBranch(after_emit_lbl);
+        AddLabel(after_emit_lbl);
+        emit_loop([&](Id i) {
+            const Id r1 = OpLoad(F32[1], OpAccessChain(private_f32, gs_ring1, i));
+            const Id cv = OpLoad(F32[1], OpAccessChain(private_f32, gs_cur_vert, i));
+            OpStore(OpAccessChain(private_f32, gs_ring0, i), r1);
+            OpStore(OpAccessChain(private_f32, gs_ring1, i), cv);
+        });
+        OpStore(gs_strip_len, OpIAdd(U32[1], strip_len, u32_one_value));
+    }
+
+    OpReturn();
+    OpFunctionEnd();
+    return func;
+}
+
+Id EmitContext::DefineEmulatedGsEpilogue() {
+    const Id func_type{TypeFunction(void_id)};
+    const Id func{OpFunction(void_id, spv::FunctionControlMask::MaskNone, func_type)};
+    Name(func, "gs_epilogue");
+    AddLabel();
+
+    const Id k_var{DefineVar<false>(U32[1], spv::StorageClass::Function)};
+    const Id stride = ConstU32(EmulatedGsStrideFloats());
+    const Id p0 = OpLoad(U32[4], OpAccessChain(esgs_params_ptr, esgs_params_buf,
+                                               u32_zero_value, u32_zero_value));
+    const Id max_out_prims = OpCompositeExtract(U32[1], p0, 1u);
+    const Id out_count = OpLoad(U32[1], gs_out_tri_count);
+    const Id prim_idx = OpLoad(U32[1], gs_out_prim_idx);
+    const Id base_prim = OpIMul(U32[1], prim_idx, max_out_prims);
+
+    const auto out_prim = runtime_info.hw.gs.out_primitive[0];
+    const u32 verts_per_prim = out_prim == AmdGpu::GsOutputPrimitiveType::PointList   ? 1u
+                               : out_prim == AmdGpu::GsOutputPrimitiveType::LineStrip ? 2u
+                                                                                      : 3u;
+    const Id two_f = ConstF32(2.0f);
+    const Id one_f = ConstF32(1.0f);
+
+    const Id header = OpLabel();
+    const Id cond_lbl = OpLabel();
+    const Id body = OpLabel();
+    const Id cont = OpLabel();
+    const Id merge = OpLabel();
+
+    OpStore(k_var, out_count);
+    OpBranch(header);
+
+    AddLabel(header);
+    OpLoopMerge(merge, cont, spv::LoopControlMask::MaskNone);
+    OpBranch(cond_lbl);
+
+    AddLabel(cond_lbl);
+    const Id k = OpLoad(U32[1], k_var);
+    OpBranchConditional(OpULessThan(U1[1], k, max_out_prims), body, merge);
+
+    AddLabel(body);
+    const Id prim_vert_base =
+        OpIMul(U32[1], OpIAdd(U32[1], base_prim, k), ConstU32(verts_per_prim));
+    for (u32 v = 0; v < verts_per_prim; ++v) {
+        const Id v_idx = v == 0 ? prim_vert_base : OpIAdd(U32[1], prim_vert_base, ConstU32(v));
+        const Id off = OpIMul(U32[1], v_idx, stride);
+        OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value, off), two_f);
+        OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                              OpIAdd(U32[1], off, ConstU32(1u))),
+                two_f);
+        OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                              OpIAdd(U32[1], off, ConstU32(2u))),
+                two_f);
+        OpStore(OpAccessChain(esgs_gs_out_ptr, esgs_gs_out, u32_zero_value,
+                              OpIAdd(U32[1], off, ConstU32(3u))),
+                one_f);
+    }
+    OpBranch(cont);
+
+    AddLabel(cont);
+    OpStore(k_var, OpIAdd(U32[1], k, u32_one_value));
+    OpBranch(header);
+
+    AddLabel(merge);
+    OpReturn();
+    OpFunctionEnd();
+    return func;
 }
 
 } // namespace Shader::Backend::SPIRV

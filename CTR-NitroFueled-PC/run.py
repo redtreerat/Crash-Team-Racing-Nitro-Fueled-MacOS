@@ -11,8 +11,13 @@ previous process to end first.
 Works from the MSYS2 CLANG64 Python, a python.org Python, or macOS Python 3.
 """
 import ctypes
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -104,13 +109,47 @@ def run_python(script, *args, capture=False, check=True):
     return result if capture else None
 
 
+def is_arm64_macho(path):
+    try:
+        hdr = Path(path).read_bytes()[:8]
+        if len(hdr) >= 8 and hdr[:4] == b'\xcf\xfa\xed\xfe':
+            return int.from_bytes(hdr[4:8], 'little') == 0x0100000c
+    except OSError:
+        pass
+    return False
+
+
+def is_rosetta_translated():
+    if not IS_MACOS:
+        return False
+    try:
+        res = subprocess.run(['/usr/sbin/sysctl', '-n', 'sysctl.proc_translated'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True)
+        return res.returncode == 0 and res.stdout.strip() == '1'
+    except OSError:
+        return False
+
+
 def find_executable(name):
-    """bin/ (a packaged build), else out/ (built with build.sh)."""
+    """Locate native executable: arm64-only on macOS (zero Rosetta 2), bin/ or out/ on Windows."""
     names = (name,) if IS_WINDOWS else (name.removesuffix('.exe'), name)
     for n in names:
-        for candidate in (PORT / 'bin' / n, PORT / 'out' / n):
-            if candidate.is_file():
-                return candidate
+        if IS_MACOS:
+            dirs = (
+                PORT / 'out' / 'arm64' / n,
+                PORT / 'bin' / 'arm64' / n,
+                PORT / 'bin' / f'{n}-arm64',
+                PORT / 'bin' / n,
+                PORT / 'out' / n,
+            )
+            for candidate in dirs:
+                if candidate.is_file() and is_arm64_macho(candidate):
+                    return candidate
+        else:
+            for candidate in (PORT / 'bin' / n, PORT / 'out' / n):
+                if candidate.is_file():
+                    return candidate
     return None
 
 
@@ -232,17 +271,463 @@ uw_refresh = uw_refresh_native
 uw_shaders = uw_shaders_native
 
 
-# Online play (docs/sacredfire/15-online.md): off unless bbport.ini's online_server (or
-# BB_ONLINE_SERVER) names a private server. Every name the game resolves then answers that
-# server; nothing else is reachable. online_id is the PSN name shown to other players.
-def apply_online(env, config):
-    for key, variable in (('online_server', 'BB_ONLINE_SERVER'), ('online_http_port', 'BB_ONLINE_HTTP_PORT'),
-                          ('online_id', 'BB_ONLINE_ID'), ('online_allow', 'BB_ONLINE_ALLOW')):
-        value = ini_value(config, key)
-        if value and not env.get(variable):
-            env[variable] = value
-    if env.get('BB_ONLINE_SERVER'):
-        say(f'Online: private server {env["BB_ONLINE_SERVER"]} (official servers are never contacted)')
+# RyuNET online play (ported from Ryu7w7/OCTR-NitroFueled-PC): connects to octr.ryu7w7.xyz
+# (or a custom RyuNET server), registers/proves the player's nickname key, syncs clock offset
+# and server settings, and writes host_overrides.json for the C runtime.
+OCTR_CLIENT_VERSION = '0.9.7'
+RESERVED_NICKS = {'ryupc', 'ryunet', 'player', 'jugador', 'guest'}
+OFFLINE_NAME = 'Player'
+SERVER_CLOCK_OFFSET = 0
+CLOCK = threading.local()
+SERVER_STAMPS = False
+HTTPS_PORT = 443
+HTTPS_FAILED = set()
+MACHINE = None
+
+
+def nick_ok(name):
+    return (3 <= len(name) <= 16 and all(c.isascii() and (c.isalnum() or c in '_-') for c in name)
+            and name.lower() not in RESERVED_NICKS)
+
+
+def key_store():
+    # Under RecompLauncher, keep all online identity files strictly inside {data}
+    # (never write outside {install} and {data}).
+    if os.environ.get('RECOMPLAUNCHER') == '1' or os.environ.get('RECOMPLAUNCHER_DATA'):
+        return None
+    if os.name == 'nt':
+        base = os.environ.get('APPDATA')
+        return Path(base) / 'CTR-NitroFueled-PC' if base else None
+    if IS_MACOS:
+        home = os.environ.get('HOME') or os.path.expanduser('~')
+        return Path(home) / 'Library' / 'Application Support' / 'CTR-NitroFueled-Mac' if home else None
+    base = os.environ.get('XDG_DATA_HOME') or (os.path.join(os.path.expanduser('~'), '.local', 'share')
+                                               if os.environ.get('HOME') else None)
+    return Path(base) / 'CTR-NitroFueled-PC' if base else None
+
+
+def valid_key(k):
+    return len(k) == 64 and all(c in '0123456789abcdef' for c in k)
+
+
+def known_keys():
+    store = key_store()
+    try:
+        lines = (store / 'ryunet_online_keys.txt').read_text(encoding='ascii', errors='replace').split()
+    except (OSError, TypeError):
+        return []
+    keys = []
+    for k in (line.strip().lower() for line in lines):
+        if valid_key(k) and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def remember_key(key):
+    store = key_store()
+    if not store or not valid_key(key) or key in known_keys():
+        return
+    try:
+        store.mkdir(parents=True, exist_ok=True)
+        with open(store / 'ryunet_online_keys.txt', 'a', encoding='ascii') as f:
+            f.write(key + '\n')
+    except OSError:
+        pass
+
+
+def use_key(data, key):
+    """Switch this installation's ryunet_online.key to an already-known valid key."""
+    key = (key or '').strip().lower()
+    if not valid_key(key):
+        return False
+    path = Path(data) / 'ryunet_online.key'
+    store = key_store()
+    backup = store / 'ryunet_online.key' if store else None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(key + '\n', encoding='ascii')
+        if backup and backup.resolve() != path.resolve():
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_text(key + '\n', encoding='ascii')
+        remember_key(key)
+        return True
+    except OSError:
+        return False
+
+
+def online_key(data):
+    path = Path(data) / 'ryunet_online.key'
+    store = key_store()
+    backup = store / 'ryunet_online.key' if store else None
+
+    def read(p):
+        try:
+            k = p.read_text(encoding='ascii', errors='replace').strip().lower() if p else ''
+        except OSError:
+            return ''
+        return k if valid_key(k) else ''
+
+    key = read(path) or read(backup) or secrets.token_hex(32)
+    if read(path) != key:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(key + '\n', encoding='ascii')
+        except OSError as e:
+            say(f'Could not save the online key ({e}): the nickname cannot be kept for this installation.')
+            return ''
+    if backup and backup.resolve() != path.resolve() and not read(backup):
+        try:
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_text(key + '\n', encoding='ascii')
+        except OSError:
+            pass
+    remember_key(read(backup))
+    remember_key(key)
+    return key
+
+
+def server_key(key, host):
+    return hmac.new(bytes.fromhex(key), host.strip().lower().encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def key_hash(skey):
+    return hashlib.sha256(skey.strip().lower().encode('ascii')).hexdigest()
+
+
+def clock_headers():
+    CLOCK.token = secrets.token_hex(8)
+    return {'X-RyuNET-Clock': CLOCK.token, 'Cache-Control': 'no-cache'}
+
+
+def note_server_clock(reply):
+    global SERVER_CLOCK_OFFSET, SERVER_STAMPS
+    import email.utils
+    headers = getattr(reply, 'headers', None)
+    if headers is None:
+        return
+    stamp = (headers.get('X-RyuNET-Time') or '').split()
+    if stamp:
+        SERVER_STAMPS = True
+        if len(stamp) != 2 or not stamp[0].isdigit() or stamp[1] != getattr(CLOCK, 'token', None):
+            return
+        server = int(stamp[0])
+    else:
+        if SERVER_STAMPS or headers.get('Age'):
+            return
+        try:
+            server = email.utils.parsedate_to_datetime(headers.get('Date', '')).timestamp()
+        except (AttributeError, TypeError, ValueError, IndexError):
+            return
+    offset = round(server - time.time())
+    SERVER_CLOCK_OFFSET = offset if abs(offset) > 5 else 0
+
+
+def proof_header(khash, method, target):
+    ts, nonce = str(int(time.time()) + SERVER_CLOCK_OFFSET), secrets.token_hex(16)
+    mac = hmac.new(khash.encode('ascii'), f'{ts}\n{nonce}\n{method}\n{target}'.encode('utf-8'),
+                   hashlib.sha256).hexdigest()
+    return f'1.{ts}.{nonce}.{mac}'
+
+
+def machine_header():
+    global MACHINE
+    if MACHINE is None:
+        try:
+            scripts_dir = str(PORT / 'scripts')
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import machine_id
+            MACHINE = machine_id.header()
+        except Exception:
+            MACHINE = ''
+    return MACHINE
+
+
+def bridge_port(port):
+    mapping = os.environ.get('BB_ONLINE_BRIDGE', '')
+    if not mapping or not os.environ.get('BB_ONLINE_SERVER_IP'):
+        return None
+    for part in mapping.split(',')[1:]:
+        server_port, _, local = part.partition(':')
+        if server_port.strip() == str(port) and local.strip().isdigit():
+            return int(local)
+    return None
+
+
+def ryunet_json(host, port, target, timeout, method='GET', headers=None, body=None, session=None):
+    import ipaddress
+    import socket
+    import urllib.error
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect)
+
+    def urls():
+        local = bridge_port(port)
+        if local:
+            yield f'http://127.0.0.1:{local}{target}', False
+            return
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if host not in HTTPS_FAILED:
+                yield f'https://{host}' + (f':{HTTPS_PORT}' if HTTPS_PORT != 443 else '') + target, True
+        yield f'http://{host}:{port}{target}', False
+        try:
+            address = socket.gethostbyname(host)
+            if address != host:
+                yield f'http://{address}:{port}{target}', False
+        except OSError:
+            pass
+
+    failure = OSError(f'{host}: no answer')
+    for url, secure in urls():
+        name = url.split('/')[2]
+        req_headers = {
+            **(headers(method, target) if headers else {}),
+            **clock_headers(),
+            **({'X-RyuNET-Machine': machine_header()} if machine_header() else {}),
+            **({'Content-Type': 'application/json'} if body is not None else {}),
+        }
+        request = urllib.request.Request(
+            url, method=method,
+            data=body if body is not None else (b'' if method == 'POST' else None),
+            headers=req_headers,
+        )
+        try:
+            response = session.open(request, timeout, opener) if session else opener.open(request, timeout=timeout)
+            with response as reply:
+                if 'json' not in (reply.headers.get('Content-Type') or ''):
+                    failure = OSError(f'{name}: answered by something on the way, not the server')
+                    HTTPS_FAILED.update([host] if secure else [])
+                    continue
+                return json.loads(reply.read(1 << 16)), reply
+        except urllib.error.HTTPError as error:
+            if secure and 'json' not in (error.headers.get('Content-Type') or ''):
+                HTTPS_FAILED.add(host)
+                failure = OSError(f'{name}: HTTPS answered {error.code}')
+                continue
+            if 300 <= error.code < 400:
+                failure = OSError(f'{name}: redirected to {error.headers.get("Location")}')
+                continue
+            raise
+        except OSError as error:
+            if not secure:
+                raise
+            HTTPS_FAILED.add(host)
+            failure = OSError(f'{name}: HTTPS failed ({error})')
+    raise failure
+
+
+def claim_nick(host, port, name, khash, data=None, own_key=None, session=None):
+    import urllib.parse
+    q = urllib.parse.urlencode({'name': name})
+    try:
+        status, _ = ryunet_json(host, port, f'/ryunet/nick?{q}', 4, session=session,
+                                headers=lambda m, t: {'X-RyuNET-Proof': proof_header(khash, m, t)})
+        if isinstance(status, dict) and status.get('banned'):
+            reason = status.get('ban_reason') or status.get('reason') or 'banned on server'
+            say(f'WARNING: RyuNET server {host} reports this account/PC is banned ({reason}).')
+            return khash
+        state = status.get('status') if isinstance(status, dict) else None
+        if state == 'yours':
+            say(f'Nickname {name}: verified yours on {host}')
+            return khash
+        if state == 'taken':
+            # Check if another saved key on this Mac already owns this nickname.
+            for other in known_keys():
+                if other == own_key:
+                    continue
+                other_khash = key_hash(server_key(other, host))
+                try:
+                    check, _ = ryunet_json(host, port, f'/ryunet/nick?{q}', 4, session=session,
+                                           headers=lambda m, t, kh=other_khash: {'X-RyuNET-Proof': proof_header(kh, m, t)})
+                    if isinstance(check, dict) and check.get('status') == 'yours':
+                        if data is not None and use_key(data, other):
+                            say(f'Nickname {name}: recovered from another saved key on this Mac')
+                            return other_khash
+                except (OSError, ValueError):
+                    pass
+            linked = bool(status.get('linked')) if isinstance(status, dict) else False
+            hint = ('Use "Sign in / Recover Account" in the Online tab, or import your original ryunet_online.key.'
+                    if linked else
+                    'Choose a different nickname in the Online tab, or import your original ryunet_online.key if you own it on another PC.')
+            say(f'WARNING: Nickname "{name}" is ALREADY TAKEN by another account key on {host} (linked={linked}). '
+                f'RyuNET will reject login with HTTP 403 (Pit Stop & online multiplayer will not connect). {hint}')
+            return khash
+        if state in ('reserved', 'invalid'):
+            say(f'WARNING: Nickname "{name}" was rejected by {host} (status={state}). Choose another nickname in the Online tab.')
+            return khash
+        if state != 'free':
+            return khash
+        claimed, _ = ryunet_json(host, port, f'/ryunet/nick/claim?{q}', 4, method='POST', session=session,
+                                 headers=lambda m, t: {'X-RyuNET-Proof': proof_header(khash, m, t),
+                                                       'X-RyuNET-Key-Hash': khash})
+        say(f'Nickname {name}: {claimed.get("status")} on {host}')
+    except (OSError, ValueError) as error:
+        say(f'Nickname {name}: could not register it on {host} ({error})')
+    return khash
+
+
+def follow_rename(host, port, name, khash, session=None):
+    import urllib.parse
+    try:
+        status, _ = ryunet_json(host, port, f'/ryunet/nick?{urllib.parse.urlencode({"name": name})}', 4, session=session,
+                                headers=lambda m, t: {'X-RyuNET-Proof': proof_header(khash, m, t)})
+    except (OSError, ValueError):
+        return None
+    new = status.get('renamed') if isinstance(status, dict) else None
+    return new if isinstance(new, str) and nick_ok(new) else None
+
+
+def set_ini_line(path, key, value):
+    try:
+        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        lines = []
+    out, done = [], False
+    for line in lines:
+        if line.partition('=')[0].strip() == key:
+            if not done:
+                out.append(f'{key}={value}')
+                done = True
+            continue
+        out.append(line)
+    if not done:
+        out.append(f'{key}={value}')
+    Path(path).write_text('\n'.join(out) + '\n', encoding='utf-8')
+
+
+def server_settings(host, port, session=None):
+    try:
+        settings, reply = ryunet_json(host, port, '/ryunet/theme', 3, session=session)
+    except (OSError, ValueError):
+        return {}
+    note_server_clock(reply)
+    return settings if isinstance(settings, dict) else {}
+
+
+def setup_online(env, config, data):
+    ini_values = {}
+    try:
+        for line in Path(config).read_text(encoding='utf-8', errors='replace').splitlines():
+            k, sep, v = line.partition('=')
+            if sep and not k.strip().startswith('#'):
+                ini_values[k.strip()] = v.strip()
+    except OSError:
+        pass
+
+    name = env.get('BB_ONLINE_NAME', ini_values.get('online_name', ini_values.get('user_name', ''))).strip()
+    online = env.get('BB_ONLINE', ini_values.get('online', '1' if nick_ok(name) else '0'))
+    if online == '1' and not nick_ok(name):
+        fail('Online play needs your own nickname: 3 to 16 letters, digits, _ or -, and not a default '
+             'name like RyuPC or Player. Set it in the launcher (Online tab) or as online_name= in bbport.ini.')
+    env['BB_USER_NAME'] = name or OFFLINE_NAME
+
+    if online != '1':
+        env['BB_ONLINE'] = '0'
+        return
+
+    env['BB_ONLINE'] = '1'
+    env['BB_DATA_DIR'] = str(data)
+    env.setdefault('BB_OCTR_VERSION', OCTR_CLIENT_VERSION)
+    env.setdefault('BB_ONLINE_CONTENT', 'clean')
+    mid = machine_header()
+    if mid:
+        env.setdefault('BB_MACHINE_ID', mid)
+
+    server = env.get('BB_ONLINE_SERVER', ini_values.get('online_server', 'octr.ryu7w7.xyz')).strip()
+    if not server:
+        server = 'octr.ryu7w7.xyz'
+    host = server
+    auth_port = env.get('BB_ONLINE_HTTP_PORT', ini_values.get('online_http_port', '8080')).strip() or '8080'
+    if ':' in server and not server.startswith('['):
+        h, _, p = server.partition(':')
+        if p.isdigit():
+            host = h
+            auth_port = p
+
+    env['BB_ONLINE_SERVER'] = host
+    env['BB_ONLINE_HTTP_PORT'] = auth_port
+    env['BB_ONLINE_NAME'] = name
+
+    scripts_dir = str(PORT / 'scripts')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import ryunet_session
+
+    with ryunet_session.Session() as session:
+        announced = server_settings(host, auth_port, session=session)
+        if SERVER_CLOCK_OFFSET:
+            env['BB_ONLINE_CLOCK_OFFSET'] = str(SERVER_CLOCK_OFFSET)
+            if abs(SERVER_CLOCK_OFFSET) > 60:
+                minutes = round(abs(SERVER_CLOCK_OFFSET) / 60)
+                say(f"This Mac's clock is {minutes} min {'behind' if SERVER_CLOCK_OFFSET > 0 else 'ahead of'} "
+                    "the server's: online uses the server's time.")
+        else:
+            env.pop('BB_ONLINE_CLOCK_OFFSET', None)
+        key = online_key(data)
+        env.pop('BB_ONLINE_KEY', None)
+        if key:
+            env['BB_ONLINE_KEYHASH'] = key_hash(server_key(key, host))
+            renamed = follow_rename(host, auth_port, name, env['BB_ONLINE_KEYHASH'], session=session)
+            if renamed and renamed != name:
+                say(f'Nickname: {name} is now {renamed} (changed on the site)')
+                name = renamed
+                env['BB_ONLINE_NAME'] = env['BB_USER_NAME'] = name
+                for key_name in ('online_name', 'user_name'):
+                    try:
+                        set_ini_line(config, key_name, name)
+                    except OSError as error:
+                        say(f'Nickname: could not save the new one in bbport.ini ({error})')
+            env['BB_ONLINE_KEYHASH'] = claim_nick(host, auth_port, name, env['BB_ONLINE_KEYHASH'], data=data, own_key=key, session=session)
+
+    if env.get('BB_ONLINE_INVENTORY', ini_values.get('online_inventory', 'server')).strip().lower() == 'save':
+        env['BB_ONLINE_INVENTORY'] = 'save'
+    else:
+        env.pop('BB_ONLINE_INVENTORY', None)
+
+    for ini_k, env_k in (('online_account_id', 'BB_ONLINE_ACCOUNT_ID'),
+                         ('online_port', 'BB_ONLINE_PORT'),
+                         ('online_friends', 'BB_ONLINE_FRIENDS'),
+                         ('upnp_port', 'BB_UPNP_PORT'),
+                         ('party_server', 'BB_PARTY_SERVER')):
+        val = env.get(env_k, ini_values.get(ini_k, '')).strip()
+        if val:
+            env[env_k] = val
+
+    items_id = announced.get('items_id')
+    if isinstance(items_id, str) and items_id.isalnum():
+        env.setdefault('BB_ITEM_RULES_ID', items_id)
+
+    overrides_file = Path(data) / 'host_overrides.json'
+    overrides = {
+        "lavender-ps4-auth3.prod.demonware.net": f"http://{host}:{auth_port}",
+        "lavender-ps4-auth3.cert.demonware.net": f"http://{host}:{auth_port}",
+        "lavender-ps4-auth3.dev.demonware.net":  f"http://{host}:{auth_port}",
+        "prod.umbrella.demonware.net": f"http://{host}:{auth_port}",
+        "cert.umbrella.demonware.net": f"http://{host}:{auth_port}",
+        "dev.umbrella.demonware.net":  f"http://{host}:{auth_port}",
+        "prod.uno.demonware.net": f"http://{host}:{auth_port}",
+        "cert.uno.demonware.net": f"http://{host}:{auth_port}",
+        "dev.uno.demonware.net":  f"http://{host}:{auth_port}",
+        "lavender-ps4-lobby.prod.demonware.net": host,
+        "lavender-ps4-lobby.cert.demonware.net": host,
+        "lavender-ps4-lobby.dev.demonware.net":  host,
+        "stun.us.demonware.net": host,
+        "stun.eu.demonware.net": host,
+        "stun.jp.demonware.net": host,
+        "stun.au.demonware.net": host,
+        "pipes-prod-glutton.public.aws.demonware.net": f"http://{host}:{auth_port}",
+        "objectstore.prod.demonware.net": f"http://{host}:{auth_port}",
+        "friends.dev.demonware.net": f"http://{host}:{auth_port}",
+    }
+    overrides_file.write_text(json.dumps(overrides, indent=2) + '\n', encoding='utf-8')
+    say(f'RyuNET Online active -> server {host}:{auth_port}, user {name} (client octr/{env["BB_OCTR_VERSION"]})')
 
 
 def pump(stream):
@@ -260,6 +745,11 @@ def main():
     os.chdir(PORT)  # as run.sh: relative paths are from the port
     env = os.environ
     if IS_MACOS:
+        import platform
+        if platform.machine() != 'arm64' or is_rosetta_translated():
+            fail('Crash Team Racing Nitro-Fueled on macOS requires native Apple Silicon (arm64). '
+                 'Rosetta 2 / x86_64 is not supported.')
+        env['BB_ARCH'] = 'arm64'
         env.setdefault('PYTHONDONTWRITEBYTECODE', '1')
         env.setdefault('PYTHONNOUSERSITE', '1')
     data = Path(env.get('BB_DATA_DIR', PORT))
@@ -275,7 +765,7 @@ def main():
     probe = Path(env['BB_PROBE']) if env.get('BB_PROBE') else find_executable('sacredfire.exe')
     if not probe or not probe.is_file():
         if IS_MACOS:
-            fail('sacredfire not found: build it with ./build.sh under arch -x86_64.')
+            fail('Native Apple Silicon (arm64) sacredfire not found: build it with ./build.sh.')
         fail('sacredfire.exe not found: build it with build.sh in the MSYS2 CLANG64 shell.')
     if IS_WINDOWS and not (probe.parent / 'SDL3.dll').is_file():
         # A source build runs with the MSYS2 CLANG64 DLLs (SDL3, FFmpeg, ...).
@@ -283,28 +773,22 @@ def main():
         if clang64.is_dir():
             env['PATH'] = f'{clang64}{os.pathsep}{env.get("PATH", "")}'
     if IS_MACOS:
-        # Under Rosetta 2 on Apple Silicon (macOS 15+), AVX instructions execute natively via
-        # translation, while CPUID may omit the AVX bit depending on OS/sysctl settings.
-        env.setdefault('BB_SKIP_CPU_CHECK', '1')
+        if not is_arm64_macho(probe):
+            fail(f'{probe} is not a native Apple Silicon (arm64) Mach-O binary. '
+                 'Rosetta 2 / x86_64 execution is not supported; build natively with ./build.sh.')
         if not env.get('VK_DRIVER_FILES') and not env.get('VK_ICD_FILENAMES'):
-            for icd in (
-                PORT / 'bin' / 'kosmickrisp_mesa_icd.json',
-                PORT / 'bin' / 'kosmickrisp_mesa_icd.x86_64.json',
-                PORT / 'out' / 'icd' / 'kosmickrisp_mesa_icd.json',
-                PORT / 'out' / 'icd' / 'kosmickrisp_mesa_icd.x86_64.json',
-                PORT / 'out' / 'deps' / 'prefix' / 'share' / 'vulkan' / 'icd.d' / 'kosmickrisp_mesa_icd.json',
-                PORT / 'out' / 'deps' / 'prefix' / 'share' / 'vulkan' / 'icd.d' / 'kosmickrisp_mesa_icd.x86_64.json',
-                Path('/usr/local/share/vulkan/icd.d/kosmickrisp_mesa_icd.json'),
-                Path('/usr/local/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json'),
-                Path('/usr/local/etc/vulkan/icd.d/kosmickrisp_mesa_icd.json'),
-                Path('/usr/local/etc/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json'),
-                PORT / 'bin' / 'MoltenVK_icd.json',
-                PORT / 'out' / 'icd' / 'MoltenVK_icd.json',
-                PORT / 'out' / 'deps' / 'prefix' / 'share' / 'vulkan' / 'icd.d' / 'MoltenVK_icd.json',
-                PORT / 'out' / 'deps' / 'prefix' / 'etc' / 'vulkan' / 'icd.d' / 'MoltenVK_icd.json',
-                Path('/usr/local/share/vulkan/icd.d/MoltenVK_icd.json'),
-                Path('/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json'),
-            ):
+            arm64_icds = (
+                PORT / 'out' / 'arm64' / 'icd' / 'kosmickrisp_mesa_icd.aarch64.json',
+                PORT / 'out' / 'arm64' / 'icd' / 'kosmickrisp_mesa_icd.json',
+                PORT / 'bin' / 'kosmickrisp_mesa_icd.aarch64.json',
+                Path('/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json'),
+                Path('/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.json'),
+                Path('/opt/homebrew/etc/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json'),
+                PORT / 'out' / 'arm64' / 'icd' / 'MoltenVK_icd.json',
+                Path('/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json'),
+                Path('/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json'),
+            )
+            for icd in arm64_icds:
                 if icd.is_file():
                     env['VK_DRIVER_FILES'] = str(icd)
                     env['VK_ICD_FILENAMES'] = str(icd)
@@ -388,16 +872,18 @@ def main():
                 isa_args = ['--isa-rewrite', str(out / 'isa-rewrite.bin')]
         # Symbol names for the eboot's host-side imports (shadPS4's aerolib list, bundled or fetched once).
         aerolib_args = []
-        bundled_aerolib = PORT / 'out' / 'aerolib.inl'
-        if not (out / 'aerolib.inl').is_file() and bundled_aerolib.is_file():
-            aerolib_args = ['--aerolib', str(bundled_aerolib)]
+        if not env.get('BB_AEROLIB') and not (out / 'aerolib.inl').is_file():
+            for bundled_aerolib in (PORT / 'out' / 'arm64' / 'aerolib.inl', PORT / 'out' / 'aerolib.inl'):
+                if bundled_aerolib.is_file():
+                    aerolib_args = ['--aerolib', str(bundled_aerolib)]
+                    break
         run_python('tools/gen_import_names.py', '--out', out, *aerolib_args)
         # DLC (optional): the player's add-on packages in dlc\ (BB_DLC_DIR), reported installed.
         run_python('scripts/content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'),
                    '--dlc-dir', env.get('BB_DLC_DIR', data / 'dlc'))
         env.setdefault('BB_NEO', '0')
         apply_render_res(env, uw_mode.render_config if uw_mode.enabled else config)
-        apply_online(env, config)
+        setup_online(env, config, data)
         say(f'PS4 Pro mode: {env["BB_NEO"]} (BB_NEO=1 turns it on)')
         user_dir = Path(env.get('BB_USER_DIR', data / 'user')).resolve()
         if env.get('BB_CLEAR_SHADER_CACHE', '0') == '1':

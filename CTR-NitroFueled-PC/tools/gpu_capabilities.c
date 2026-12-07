@@ -221,14 +221,15 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
     if (!getenv("VK_DRIVER_FILES") && !getenv("VK_ICD_FILENAMES")) {
         static const char *const icd_candidates[] = {
-            "out/icd/kosmickrisp_mesa_icd.json",
+            "out/arm64/icd/kosmickrisp_mesa_icd.aarch64.json",
+            "out/arm64/icd/kosmickrisp_mesa_icd.json",
+            "icd/kosmickrisp_mesa_icd.aarch64.json",
             "icd/kosmickrisp_mesa_icd.json",
-            "/usr/local/share/vulkan/icd.d/kosmickrisp_mesa_icd.json",
-            "/usr/local/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json",
-            "/usr/local/etc/vulkan/icd.d/kosmickrisp_mesa_icd.json",
-            "/usr/local/etc/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json",
-            "/usr/local/share/vulkan/icd.d/MoltenVK_icd.json",
-            "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json",
+            "/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+            "/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.json",
+            "/opt/homebrew/etc/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+            "/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json",
+            "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
         };
         for (size_t i = 0; i < sizeof(icd_candidates) / sizeof(icd_candidates[0]); ++i) {
             if (access(icd_candidates[i], R_OK) == 0) {

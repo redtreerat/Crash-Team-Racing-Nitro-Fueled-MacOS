@@ -645,15 +645,24 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
     frame->fg_ready = false;
 
-    if (!swapchain.AcquireNextImage()) {
+    // On macOS / KosmicKrisp (Metal 4), vkAcquireNextImageKHR records an internal WSI blit
+    // command buffer on the device/queue. Wait for the previous present on this slot unlocked,
+    // then serialize AcquireNextImage with vkQueueSubmit via Scheduler::submit_mutex.
+    swapchain.WaitForFrameSlot();
+    bool acquired = false;
+    {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        if (!swapchain.AcquireNextImage()) {
-            // User resizes the window too fast and GPU can't keep up. Skip this frame.
-            LOG_WARNING(Render_Vulkan, "Skipping frame!");
-            free_frame();
-            return;
+        acquired = swapchain.AcquireNextImage();
+        if (!acquired) {
+            swapchain.Recreate(window.GetWidth(), window.GetHeight());
+            acquired = swapchain.AcquireNextImage();
         }
+    }
+    if (!acquired) {
+        // User resizes the window too fast and GPU can't keep up. Skip this frame.
+        LOG_WARNING(Render_Vulkan, "Skipping frame!");
+        free_frame();
+        return;
     }
 
     // Reset fence for queue submission. Do it here instead of GetRenderFrame() because we may
@@ -1001,12 +1010,15 @@ bool Presenter::PresentGenerated(Frame* frame) {
         !swapchain.IsPresentable()) {
         return false; // the real frame's path recreates the swapchain
     }
-    if (!swapchain.AcquireNextImage()) {
-        // Out of date or suboptimal (an image may be held): recreate like the real frame's
-        // path does, and let the real frame go out alone.
+    swapchain.WaitForFrameSlot();
+    {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        return false;
+        if (!swapchain.AcquireNextImage()) {
+            // Out of date or suboptimal (an image may be held): recreate like the real frame's
+            // path does, and let the real frame go out alone.
+            swapchain.Recreate(window.GetWidth(), window.GetHeight());
+            return false;
+        }
     }
     const vk::Image swapchain_image = swapchain.Image();
     const vk::Extent2D extent = swapchain.GetExtent();

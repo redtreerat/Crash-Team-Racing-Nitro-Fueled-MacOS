@@ -1457,6 +1457,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
+    if (pipeline->IsEmulatedGs()) {
+        DrainDrawPipe(DrawPipe::ReasonDraw);
+        DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
+        return;
+    }
     if (pipelined && FilterDrawPasses()) {
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;
@@ -1563,6 +1568,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (is_indexed) {
             ResolveIndexBuffer(index_offset);
         }
+    }
+    if (pipeline->IsEmulatedGs()) {
+        if (needs_barrier) {
+            runtime.FlushBarriers();
+        }
+        push_data.xscale *= target_scale[0];
+        push_data.xoffset *= target_scale[0];
+        push_data.yscale *= target_scale[1];
+        push_data.yoffset *= target_scale[1];
+        DrawEmulatedGs(pipeline, state, is_indexed, index_offset);
+        return;
     }
     EmitVertexBuffers();
     if (is_indexed) {
@@ -1721,6 +1737,378 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     DebugState.IncDrawCall();
 
     BB_SECTION(Kick);
+    ResetBindings(false);
+    scheduler.KickRecording();
+}
+
+void Rasterizer::DrawEmulatedGs(const GraphicsPipeline* pipeline, const RenderState& state,
+                                bool is_indexed, u32 index_offset) {
+    const auto& regs = Regs();
+    const auto& es_info = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto& gs_rt = pipeline->GetGsRuntimeInfo();
+
+    const u32 num_indices = regs.num_indices;
+    const u32 num_instances = regs.num_instances.NumInstances();
+    if (num_indices == 0 || num_instances == 0) {
+        ResetBindings(false);
+        scheduler.KickRecording();
+        return;
+    }
+
+    u32 num_prims = 0;
+    switch (gs_rt.in_primitive) {
+    case AmdGpu::PrimitiveType::PointList:
+        num_prims = num_indices;
+        break;
+    case AmdGpu::PrimitiveType::LineList:
+        num_prims = num_indices / 2u;
+        break;
+    case AmdGpu::PrimitiveType::LineStrip:
+        num_prims = num_indices >= 2u ? num_indices - 1u : 0u;
+        break;
+    case AmdGpu::PrimitiveType::TriangleList:
+    case AmdGpu::PrimitiveType::RectList:
+        num_prims = num_indices / 3u;
+        break;
+    case AmdGpu::PrimitiveType::TriangleStrip:
+        num_prims = num_indices >= 3u ? num_indices - 2u : 0u;
+        break;
+    case AmdGpu::PrimitiveType::AdjLineList:
+        num_prims = num_indices / 4u;
+        break;
+    case AmdGpu::PrimitiveType::AdjTriangleList:
+        num_prims = num_indices / 6u;
+        break;
+    default:
+        num_prims = num_indices / 3u;
+        break;
+    }
+    if (num_prims == 0) {
+        ResetBindings(false);
+        scheduler.KickRecording();
+        return;
+    }
+
+    const auto [vertex_offset, instance_offset] =
+        GetDrawOffsets(regs, es_info, pipeline->GetFetchShader());
+    const u32 first_vertex = vertex_offset;
+    const u32 first_instance = instance_offset;
+    const u32 num_invocations = std::max(1u, gs_rt.num_invocations);
+    const u32 max_out_prims = std::max(1u, pipeline->GsMaxOutPrims());
+    const u32 es_stride_floats = std::max(4u, gs_rt.in_vertex_data_size);
+    const u32 gs_stride_floats = (1u + pipeline->GsNumAttrs()) * 4u;
+    const u32 verts_per_out_prim =
+        gs_rt.out_primitive[0] == AmdGpu::GsOutputPrimitiveType::PointList   ? 1u
+        : gs_rt.out_primitive[0] == AmdGpu::GsOutputPrimitiveType::LineStrip ? 2u
+                                                                             : 3u;
+    const u32 prim_restart_en = (regs.enable_primitive_restart & 1u) != 0 ? 1u : 0u;
+    const u32 prim_restart_idx = regs.primitive_restart_index;
+
+    if (!esgs_dummy_idx_buf) {
+        esgs_dummy_idx_buf = std::make_unique<VideoCore::Buffer>(
+            instance, 0, 64u, VideoCore::MemoryType::DeviceLocal, "EsGs Dummy Index");
+    }
+
+    u32 es_index_base = 0;
+    u32 es_instance_stride = num_indices;
+    u32 es_vtx_bias = first_vertex;
+    bool use_non_indexed_es = true;
+    u32 index_type_param = 0;
+    u32 first_index_param = 0;
+    vk::Buffer idx_vk_buf = esgs_dummy_idx_buf->Handle();
+    u64 idx_vk_offset = 0;
+
+    if (is_indexed) {
+        const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
+        const u32 index_size = is_index16 ? 2u : 4u;
+        index_type_param = is_index16 ? 1u : 2u;
+
+        const u64 align = std::max<u64>(4u, instance.StorageMinAlignment());
+        const u64 aligned_off = index_bind.offset & ~(align - 1u);
+        const u64 byte_delta = index_bind.offset - aligned_off;
+        first_index_param = static_cast<u32>(byte_delta / index_size);
+        idx_vk_buf = index_bind.handle;
+        idx_vk_offset = aligned_off;
+
+        use_non_indexed_es = false;
+        const VAddr index_address =
+            regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
+        const u64 index_bytes = u64(num_indices) * index_size;
+        if (index_address && memory->IsValidGpuMapping(index_address, 0) &&
+            memory->ClampRangeSize(index_address, index_bytes) == index_bytes) {
+            u32 min_idx = ~0u;
+            u32 max_idx = 0;
+            bool found = false;
+            if (is_index16) {
+                const auto* ptr = reinterpret_cast<const u16*>(index_address);
+                for (u32 i = 0; i < num_indices; ++i) {
+                    const u32 v = ptr[i];
+                    if (prim_restart_en && v == (prim_restart_idx & 0xFFFFu)) {
+                        continue;
+                    }
+                    min_idx = std::min(min_idx, v);
+                    max_idx = std::max(max_idx, v);
+                    found = true;
+                }
+            } else {
+                const auto* ptr = reinterpret_cast<const u32*>(index_address);
+                for (u32 i = 0; i < num_indices; ++i) {
+                    const u32 v = ptr[i];
+                    if (prim_restart_en && v == prim_restart_idx) {
+                        continue;
+                    }
+                    min_idx = std::min(min_idx, v);
+                    max_idx = std::max(max_idx, v);
+                    found = true;
+                }
+            }
+            if (found) {
+                const u64 span = u64(max_idx) - u64(min_idx) + 1u;
+                if (span <= 2000000u) {
+                    es_index_base = min_idx;
+                    es_instance_stride = static_cast<u32>(span);
+                    const s64 biased = s64(s32(first_vertex)) + s64(es_index_base);
+                    es_vtx_bias = static_cast<u32>(biased);
+                    use_non_indexed_es = !es_info.loads.Get(Shader::IR::Attribute::BaseVertex) &&
+                                         biased >= 0 && span <= u64(num_indices) * 2u;
+                }
+            }
+        }
+    }
+
+    const u64 es_total_verts = u64(num_instances) * u64(es_instance_stride);
+    const u64 es_bytes = (es_total_verts + 1u) * u64(es_stride_floats) * sizeof(float);
+    const u64 total_out_prims =
+        u64(num_instances) * u64(num_prims) * u64(num_invocations) * u64(max_out_prims);
+    const u64 total_out_verts = total_out_prims * u64(verts_per_out_prim);
+    const u64 gs_bytes = std::max<u64>(64u, total_out_verts * u64(gs_stride_floats) * sizeof(float));
+
+    const auto ensure_buf = [&](std::unique_ptr<VideoCore::Buffer>& buf, u64 needed,
+                                std::string_view name) {
+        if (buf && buf->SizeBytes() >= needed) {
+            return;
+        }
+        const u64 alloc_bytes = std::max<u64>(4_MB, Common::AlignUp(needed + (needed >> 1), 64_KB));
+        auto next = std::make_unique<VideoCore::Buffer>(
+            instance, 0, alloc_bytes, VideoCore::MemoryType::DeviceLocal, name);
+        if (buf) {
+            auto old = std::move(buf);
+            scheduler.DeferOperation([old = std::move(old)] {});
+        }
+        buf = std::move(next);
+    };
+    ensure_buf(esgs_es_buf, es_bytes, "EsGs ES Output");
+    ensure_buf(esgs_gs_buf, gs_bytes, "EsGs GS Output");
+
+    const std::array<u32, 16> params = {
+        num_prims,
+        max_out_prims,
+        es_stride_floats,
+        gs_stride_floats,
+        es_vtx_bias,
+        first_instance,
+        es_instance_stride,
+        static_cast<u32>(es_total_verts),
+        is_indexed ? 1u : 0u,
+        index_type_param,
+        first_index_param,
+        es_index_base,
+        static_cast<u32>(gs_rt.in_primitive),
+        prim_restart_en,
+        prim_restart_idx,
+        num_invocations,
+    };
+    auto& stream_buf = buffer_cache.GetStreamBuffer();
+    const u64 params_off =
+        stream_buf.Copy(params.data(), sizeof(params), instance.StorageMinAlignment());
+
+    const std::array<vk::DescriptorBufferInfo, 4> set1_infos = {{
+        {esgs_es_buf->Handle(), 0u, VK_WHOLE_SIZE},
+        {esgs_gs_buf->Handle(), 0u, VK_WHOLE_SIZE},
+        {idx_vk_buf, idx_vk_offset, VK_WHOLE_SIZE},
+        {stream_buf.Handle(), params_off, sizeof(params)},
+    }};
+    const vk::DescriptorSet set1 = pipeline_cache.CommitEsGsSet1(set1_infos);
+
+    const vk::PipelineLayout layout = pipeline->GetLayout();
+    const vk::Pipeline es_handle = pipeline->EsHandle();
+    const vk::Pipeline gs_handle = pipeline->GsComputeHandle();
+    const vk::Pipeline stage3_handle = pipeline->Handle();
+    const vk::Buffer es_buf_handle = esgs_es_buf->Handle();
+    const vk::Buffer gs_buf_handle = esgs_gs_buf->Handle();
+    const auto pc_stages = AllGraphicsStageBits | vk::ShaderStageFlagBits::eCompute;
+
+    // Close any open render pass before running Stage 1 (ES) & Stage 2 (Compute-GS).
+    scheduler.EndRendering();
+
+    // Stage 1: Emulated ES (Vertex-only with rasterizer discard).
+    pipeline->BindResourcesForStage(vk::PipelineBindPoint::eGraphics, pc_stages, true, set_writes,
+                                    push_data, {image_infos.data(), image_infos.size()},
+                                    {buffer_infos.data(), buffer_infos.size()});
+
+    auto& v = vertex_binds;
+    const bool dynamic_input = instance.IsVertexInputDynamicState();
+    const u32 num_vbuffers = v.num_buffers;
+    scheduler.ReserveRecordData(
+        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
+        num_vbuffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 256);
+    const auto vb_bindings =
+        dynamic_input
+            ? scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{
+                  v.bindings.data(), v.bindings.size()})
+            : std::span<const vk::VertexInputBindingDescription2EXT>{};
+    const auto vb_attributes =
+        dynamic_input
+            ? scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
+                  v.attributes.data(), v.attributes.size()})
+            : std::span<const vk::VertexInputAttributeDescription2EXT>{};
+    const auto vb_buffers =
+        num_vbuffers > 0
+            ? scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_vbuffers})
+            : std::span<const vk::Buffer>{};
+    const auto vb_offsets =
+        num_vbuffers > 0
+            ? scheduler.RecordData(
+                  std::span<const vk::DeviceSize>{v.host_offsets.data(), num_vbuffers})
+            : std::span<const vk::DeviceSize>{};
+    const auto vb_sizes =
+        (!dynamic_input && num_vbuffers > 0)
+            ? scheduler.RecordData(
+                  std::span<const vk::DeviceSize>{v.host_sizes.data(), num_vbuffers})
+            : std::span<const vk::DeviceSize>{};
+    const auto vb_strides =
+        (!dynamic_input && num_vbuffers > 0)
+            ? scheduler.RecordData(
+                  std::span<const vk::DeviceSize>{v.host_strides.data(), num_vbuffers})
+            : std::span<const vk::DeviceSize>{};
+    const IndexBind ib = index_bind;
+    const u32 es_draw_count = use_non_indexed_es ? es_instance_stride : num_indices;
+    const u32 es_first_vtx = use_non_indexed_es ? es_vtx_bias : first_vertex;
+
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        // Prevent WAR/WAW hazard when reusing scratch buffers across consecutive EsGs draws.
+        const std::array<vk::BufferMemoryBarrier2, 2> pre_barriers = {{
+            {
+                .srcStageMask = vk::PipelineStageFlagBits2::eVertexShader |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask =
+                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .buffer = es_buf_handle,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE,
+            },
+            {
+                .srcStageMask = vk::PipelineStageFlagBits2::eVertexShader |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask =
+                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .buffer = gs_buf_handle,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE,
+            },
+        }};
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = static_cast<u32>(pre_barriers.size()),
+            .pBufferMemoryBarriers = pre_barriers.data(),
+        });
+
+        const vk::RenderingInfo es_render_info = {
+            .renderArea = {{0, 0}, {1, 1}},
+            .layerCount = 1u,
+        };
+        cmdbuf.beginRendering(es_render_info);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, es_handle);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 1u, set1, {});
+        if (dynamic_input) {
+            cmdbuf.setVertexInputEXT(vb_bindings, vb_attributes);
+            if (num_vbuffers > 0) {
+                cmdbuf.bindVertexBuffers(0u, num_vbuffers, vb_buffers.data(), vb_offsets.data());
+            }
+        } else if (num_vbuffers > 0) {
+            cmdbuf.bindVertexBuffers2(0u, num_vbuffers, vb_buffers.data(), vb_offsets.data(),
+                                      vb_sizes.data(), vb_strides.data());
+        }
+        if (use_non_indexed_es) {
+            cmdbuf.draw(es_draw_count, num_instances, es_first_vtx, first_instance);
+        } else {
+            cmdbuf.bindIndexBuffer(ib.handle, ib.offset, ib.type);
+            cmdbuf.drawIndexed(num_indices, num_instances, 0u, s32(first_vertex), first_instance);
+        }
+        cmdbuf.endRendering();
+
+        const vk::BufferMemoryBarrier2 es_to_gs = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eVertexShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .buffer = es_buf_handle,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &es_to_gs,
+        });
+    });
+
+    // Stage 2: Emulated Compute-GS.
+    pipeline->BindResourcesForStage(vk::PipelineBindPoint::eCompute, pc_stages, true, set_writes,
+                                    push_data, {image_infos.data(), image_infos.size()},
+                                    {buffer_infos.data(), buffer_infos.size()});
+    const u32 group_x = (num_prims + 63u) / 64u;
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, gs_handle);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 1u, set1, {});
+        cmdbuf.dispatch(group_x, num_instances, num_invocations);
+
+        const vk::BufferMemoryBarrier2 gs_to_vs = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .buffer = gs_buf_handle,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &gs_to_vs,
+        });
+    });
+
+    // Stage 1 bound a pipeline with static viewport/scissor/raster state, disturbing dynamic state.
+    scheduler.GetDynamicState().Invalidate();
+
+    // Stage 3: Pass-Through VS + Original FS.
+    pipeline->BindResourcesForStage(vk::PipelineBindPoint::eGraphics, pc_stages, true, set_writes,
+                                    push_data, {image_infos.data(), image_infos.size()},
+                                    {buffer_infos.data(), buffer_infos.size()});
+
+    draw_jitter = {};
+    if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
+        (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
+        draw_jitter = upscaler->Jitter();
+    }
+    if (draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f) {
+        draw_jitter = ctr_fsr3->DrawJitter(
+            db_desc.first, regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1);
+    }
+    UpdateDynamicState(pipeline, false);
+    MarkPass(pipeline, state);
+    scheduler.BeginRendering(state);
+
+    const u32 draw_verts = static_cast<u32>(total_out_verts);
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, stage3_handle);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 1u, set1, {});
+        cmdbuf.draw(draw_verts, 1u, 0u, 0u);
+    });
+
+    DebugState.IncDrawCall();
     ResetBindings(false);
     scheduler.KickRecording();
 }
@@ -4054,7 +4442,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     BB_SECTION(UpdateDynamicState);
     UpdateViewportScissorState();
     UpdateDepthStencilState();
-    UpdatePrimitiveState(is_indexed);
+    UpdatePrimitiveState(is_indexed, pipeline);
     UpdateRasterizationState();
     UpdateColorBlendingState(pipeline);
 
@@ -4294,7 +4682,8 @@ void Rasterizer::UpdateDepthStencilState() const {
     }
 }
 
-void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
+void Rasterizer::UpdatePrimitiveState(const bool is_indexed,
+                                      const GraphicsPipeline* pipeline) const {
     const auto& regs = Regs();
     auto& dynamic_state = scheduler.GetDynamicState();
 
@@ -4312,7 +4701,9 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
                type == AmdGpu::PrimitiveType::QuadList || type == AmdGpu::PrimitiveType::RectList;
     };
 
+    const bool emulated_gs = pipeline && pipeline->IsEmulatedGs();
     const auto prim_restart =
+        !emulated_gs &&
         (regs.enable_primitive_restart & 1) != 0 &&
         (instance.IsListRestartSupported() || !is_list_topology(regs.primitive_type)) &&
         (instance.IsPatchListRestartSupported() || !is_patch_list_topology(regs.primitive_type));
@@ -4320,7 +4711,11 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
                    regs.primitive_restart_index == 0xFFFFFFFF,
                "Primitive restart index other than -1 is not supported yet");
 
-    const auto cull_mode = LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)
+    const bool is_culled =
+        emulated_gs ? (pipeline->GetGsRuntimeInfo().out_primitive[0] ==
+                       AmdGpu::GsOutputPrimitiveType::TriangleStrip)
+                    : LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type);
+    const auto cull_mode = is_culled
                                ? LiverpoolToVK::CullMode(regs.polygon_control.CullingMode())
                                : vk::CullModeFlagBits::eNone;
     const auto front_face = LiverpoolToVK::FrontFace(regs.polygon_control.front_face);

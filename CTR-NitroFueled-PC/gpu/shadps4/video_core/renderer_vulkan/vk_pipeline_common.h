@@ -63,6 +63,11 @@ public:
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
                        std::span<const vk::DescriptorImageInfo> image_infos = {},
                        std::span<const vk::DescriptorBufferInfo> buffer_infos = {}) const;
+    void BindResourcesForStage(vk::PipelineBindPoint bind_point, vk::ShaderStageFlags pc_stages,
+                               bool push_pc, DescriptorWrites& set_writes,
+                               const Shader::PushData& push_data,
+                               std::span<const vk::DescriptorImageInfo> image_infos = {},
+                               std::span<const vk::DescriptorBufferInfo> buffer_infos = {}) const;
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;

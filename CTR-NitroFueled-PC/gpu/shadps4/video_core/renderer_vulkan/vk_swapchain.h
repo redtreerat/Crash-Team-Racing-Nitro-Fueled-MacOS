@@ -28,6 +28,9 @@ public:
     /// Recreates the swapchain with a given size and current surface.
     void Recreate(u32 width, u32 height);
 
+    /// Waits for the previous present on the next acquire slot to finish (no queue lock held).
+    void WaitForFrameSlot();
+
     /// Acquires the next image in the swapchain.
     bool AcquireNextImage();
 
@@ -136,6 +139,10 @@ private:
     std::vector<vk::ImageView> images_view;
     std::vector<vk::Semaphore> image_acquired;
     std::vector<vk::Semaphore> present_ready;
+#ifdef __APPLE__
+    std::vector<vk::Fence> present_complete_fences;
+    std::vector<bool> present_complete_pending;
+#endif
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;

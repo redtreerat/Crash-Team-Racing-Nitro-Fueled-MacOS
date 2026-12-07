@@ -47,7 +47,11 @@ static uint64_t pool_size_bytes(void) {
 #define POOL_SIZE pool_size_bytes()
 #define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
 #define PAGE UINT64_C(16384)
-#ifdef __APPLE__
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+/* Native Apple Silicon arm64: [0x80..0x88 GiB-range] is low_map + compat_low_heap + JIT thunks;
+ * [0x8c_0000_0000, 0xfc_0000_0000) (560..1008 GiB = 448 GiB) is free and below 1 TiB (40-bit). */
+#define USER_MIN UINT64_C(0x8c00000000)
+#elif defined(__APPLE__)
 /* Under Rosetta 2 on Apple Silicon, XNU reserves [0x0fc0000000, 0x7000000000) (63..448 GiB).
  * [0x7000000000, 0xfc00000000) (448..1008 GiB) is completely free and still below 1 TiB (40-bit). */
 #define USER_MIN UINT64_C(0x7000000000)
@@ -858,10 +862,14 @@ uintptr_t runtime_memory_resolve(const char *name) {
 }
 /* Host-owned memory the guest can see (image, stacks, trampolines) lives in
  * [LOW_MIN, LOW_MAX): PS4 code packs pointers into 40-bit fields. */
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#define LOW_MIN UINT64_C(0x8000000000)
+#define LOW_MAX UINT64_C(0x8400000000)
+#elif defined(__APPLE__)
 #define LOW_MIN UINT64_C(0x0800000000)
-#ifdef __APPLE__
 #define LOW_MAX UINT64_C(0x0c00000000)
 #else
+#define LOW_MIN UINT64_C(0x0800000000)
 #define LOW_MAX USER_MIN
 #endif
 static uintptr_t low_next=LOW_MIN;

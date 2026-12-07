@@ -147,8 +147,8 @@ void runtime_finalize(void *dso) {
         if (!i) { pthread_mutex_unlock(&handler_lock); return; }
         ExitHandler handler = handlers[i-1]; handlers[i-1].active = 0;
         pthread_mutex_unlock(&handler_lock);
-        if (handler.with_arg) handler.callback.with_arg(handler.argument);
-        else handler.callback.plain();
+        if (handler.with_arg) guest_call_1((void *)handler.callback.with_arg, (uint64_t)(uintptr_t)handler.argument);
+        else guest_call_0((void *)handler.callback.plain);
     }
 }
 static ABI void guest_finalize(void *dso) { runtime_finalize(dso); }
@@ -259,8 +259,6 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (memory) return memory;
     uintptr_t kernel = runtime_kernel_resolve(name);
     if (kernel) return kernel;
-    uintptr_t net = runtime_net_resolve(name);
-    if (net) return net;
     uintptr_t services = runtime_services_resolve(name);
     if (services) return services;
     uintptr_t ajm = runtime_ajm_resolve(name);

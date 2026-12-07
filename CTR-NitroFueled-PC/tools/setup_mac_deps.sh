@@ -1,84 +1,75 @@
 #!/usr/bin/env bash
-# Bootstraps all macOS x86_64 (Rosetta 2) dependencies and header libraries required to compile
-# and run CTR-NitroFueled-PC (sacredfire + libbbgpu.dylib) with Mesa KosmicKrisp / MoltenVK.
+# Bootstraps all native Apple Silicon (arm64 — zero Rosetta 2) dependencies and header libraries
+# required to compile and run CTR-NitroFueled-PC (sacredfire + libbbgpu.dylib) with Mesa KosmicKrisp.
 set -euo pipefail
-export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 cd -- "$(dirname -- "$0")/.."
 
-echo "=== CTR Nitro-Fueled macOS x86_64 Dependency Bootstrapper ==="
+echo "=== CTR Nitro-Fueled Native Apple Silicon (arm64) Dependency Bootstrapper ==="
 
-# 1. Verify Rosetta 2 on Apple Silicon
-if [[ $(uname -m) == arm64 ]] || [[ $(sysctl -n hw.optional.arm64 2>/dev/null || echo 0) == 1 ]]; then
-    if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
-        echo "Installing Rosetta 2..."
-        softwareupdate --install-rosetta --agree-to-license
-    else
-        echo "[OK] Rosetta 2 is installed."
-    fi
+# 1. Enforce native Apple Silicon (arm64) without Rosetta 2
+if [[ $(uname -s) != Darwin ]]; then
+    echo "error: This script is for macOS Apple Silicon (arm64) only." >&2
+    exit 1
 fi
+if [[ $(uname -m) != arm64 ]] || [[ $(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0) == 1 ]]; then
+    echo "error: Native Apple Silicon (arm64) without Rosetta 2 is required." >&2
+    echo "       Rosetta 2 / x86_64 execution is not supported." >&2
+    exit 1
+fi
+echo "[OK] Running natively on Apple Silicon (arm64, zero Rosetta 2)."
 
-# 2. Locate x86_64 Homebrew (/usr/local/bin/brew) or fallback to /opt/homebrew/bin/brew
-X86_BREW="/usr/local/bin/brew"
+# 2. Locate native arm64 Homebrew (/opt/homebrew/bin/brew)
 ARM_BREW="/opt/homebrew/bin/brew"
-
-if [[ -x "$X86_BREW" ]]; then
-    echo "[OK] Found x86_64 Homebrew at $X86_BREW"
-    BREW_CMD=(/usr/bin/arch -x86_64 "$X86_BREW")
-elif [[ -x "$ARM_BREW" ]]; then
-    echo "[WARN] x86_64 Homebrew (/usr/local/bin/brew) not found."
-    echo "       For linking x86_64 libraries (SDL3, FFmpeg, fmt, zydis, xxhash, boost, vulkan-loader),"
-    echo "       an x86_64 Homebrew installation in /usr/local is recommended."
-    echo "       To install x86_64 Homebrew in Terminal, run:"
-    echo '         arch -x86_64 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+if [[ -x "$ARM_BREW" ]]; then
+    echo "[OK] Found native arm64 Homebrew at $ARM_BREW"
     BREW_CMD=("$ARM_BREW")
 else
-    echo "[WARN] Homebrew not found in /usr/local or /opt/homebrew."
-    echo "       To install x86_64 Homebrew in Terminal, run:"
-    echo '         arch -x86_64 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
-    BREW_CMD=()
+    echo "[ERROR] Native arm64 Homebrew (/opt/homebrew/bin/brew) not found." >&2
+    echo "        Install Homebrew natively on Apple Silicon:" >&2
+    echo '          /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"' >&2
+    exit 1
 fi
 
-# 3. Install required Homebrew formulae individually (using prebuilt bottles so CLT version mismatches don't block the whole batch)
-if (( ${#BREW_CMD[@]} )); then
-    export HOMEBREW_NO_AUTO_UPDATE=1
-    export HOMEBREW_NO_INSTALL_CLEANUP=1
-    FORMULAE=(
-        cmake
-        ninja
-        pkg-config
-        python@3.12
-        vulkan-headers
-        vulkan-loader
-        molten-vk
-        glslang
-        sdl3
-        ffmpeg
-        fmt
-        boost
-        xxhash
-        zydis
-        robin-map
-    )
-    echo "Checking/installing Homebrew packages via ${BREW_CMD[*]}..."
-    MISSING_FORMULAE=()
-    for pkg in "${FORMULAE[@]}"; do
-        if "${BREW_CMD[@]}" list --versions "$pkg" >/dev/null 2>&1; then
-            echo "[OK] Homebrew package '$pkg' already installed."
-        else
-            MISSING_FORMULAE+=("$pkg")
-        fi
-    done
-
-    if (( ${#MISSING_FORMULAE[@]} )); then
-        for pkg in "${MISSING_FORMULAE[@]}"; do
-            echo "Installing $pkg..."
-            "${BREW_CMD[@]}" install "$pkg" || echo "[WARN] Could not install '$pkg' via Homebrew; continuing..."
-        done
+# 3. Install required native arm64 Homebrew formulae (including mesa for KosmicKrisp Vulkan 1.4)
+export HOMEBREW_NO_AUTO_UPDATE=1
+export HOMEBREW_NO_INSTALL_CLEANUP=1
+FORMULAE=(
+    cmake
+    ninja
+    pkg-config
+    python@3.12
+    vulkan-headers
+    vulkan-loader
+    mesa
+    molten-vk
+    glslang
+    sdl3
+    ffmpeg
+    fmt
+    boost
+    xxhash
+    zydis
+    robin-map
+)
+echo "Checking/installing native arm64 Homebrew packages via ${BREW_CMD[*]}..."
+MISSING_FORMULAE=()
+for pkg in "${FORMULAE[@]}"; do
+    if "${BREW_CMD[@]}" list --versions "$pkg" >/dev/null 2>&1; then
+        echo "[OK] Homebrew package '$pkg' already installed."
+    else
+        MISSING_FORMULAE+=("$pkg")
     fi
+done
+
+if (( ${#MISSING_FORMULAE[@]} )); then
+    for pkg in "${MISSING_FORMULAE[@]}"; do
+        echo "Installing $pkg (arm64)..."
+        "${BREW_CMD[@]}" install "$pkg" || echo "[WARN] Could not install '$pkg' via Homebrew; continuing..."
+    done
 fi
 
-# 4. Initialize git submodules (fsr-vulkan, imgui, LibAtrac9, magic_enum, miniz, xbyak)
-# NOTE: Never use 'path' as a variable name in zsh/bash hybrids because zsh ties $path to $PATH!
+# 4. Initialize git submodules (fsr-vulkan, imgui, LibAtrac9, magic_enum, miniz)
 if [[ -f .gitmodules ]]; then
     echo "Checking third-party sources..."
     fetch_subrepo() {
@@ -103,57 +94,53 @@ if [[ -f .gitmodules ]]; then
     fetch_subrepo gpu/third_party/xbyak https://github.com/herumi/xbyak.git
 fi
 
-# 5. Fetch & install header-only CMake dependencies (magic_enum, VulkanMemoryAllocator, xbyak, robin-map, zydis)
-echo "Running tools/deps.sh..."
-/bin/bash tools/deps.sh
-
-# 6. Install x86_64 Mesa KosmicKrisp Vulkan 1.4 driver (required for VK_EXT_robustness2)
-if [[ ! -f "$PWD/out/icd/libvulkan_kosmickrisp.dylib" || ! -f "$PWD/out/icd/kosmickrisp_mesa_icd.json" ]]; then
-    echo "Downloading x86_64 Mesa KosmicKrisp Vulkan 1.4 driver into out/icd/..."
-    mkdir -p "$PWD/out/icd"
-    KK_ZIP="/tmp/shadps4-kosmickrisp-macos.zip"
-    if curl -fSL "https://github.com/shadps4-emu/shadPS4/releases/download/v.0.21.0/shadps4-macos-sdl-0.21.0.zip" -o "$KK_ZIP"; then
-        unzip -o -j "$KK_ZIP" libvulkan_kosmickrisp.dylib kosmickrisp_mesa_icd.json -d "$PWD/out/icd"
-        rm -f "$KK_ZIP"
-        echo "[OK] Installed KosmicKrisp driver into $PWD/out/icd/"
+# 5. Fetch & install VulkanMemoryAllocator header into out/arm64/vma-include/
+mkdir -p "$PWD/out/arm64/vma-include"
+if [[ ! -f "$PWD/out/arm64/vma-include/vk_mem_alloc.h" ]]; then
+    if [[ -f "$PWD/out/deps/prefix/include/vk_mem_alloc.h" ]]; then
+        cp -f "$PWD/out/deps/prefix/include/vk_mem_alloc.h" "$PWD/out/arm64/vma-include/vk_mem_alloc.h"
     else
-        echo "[WARN] Failed to download KosmicKrisp driver; you can install it manually into $PWD/out/icd/."
+        echo "Running tools/deps.sh for header-only dependencies..."
+        /bin/bash tools/deps.sh
+        cp -f "$PWD/out/deps/prefix/include/vk_mem_alloc.h" "$PWD/out/arm64/vma-include/vk_mem_alloc.h"
     fi
-else
-    echo "[OK] KosmicKrisp driver already installed in $PWD/out/icd/."
 fi
+echo "[OK] vk_mem_alloc.h ready in out/arm64/vma-include/."
 
-# 7. Cache offline PS4 NID symbol table (aerolib.inl) for bundling into the .app
-if [[ ! -s "$PWD/out/aerolib.inl" ]]; then
-    mkdir -p "$PWD/out"
-    if [[ -s "$HOME/Library/Application Support/CTR-NitroFueled-Mac/out/aerolib.inl" ]]; then
-        cp -f "$HOME/Library/Application Support/CTR-NitroFueled-Mac/out/aerolib.inl" "$PWD/out/aerolib.inl"
-        echo "[OK] Cached aerolib.inl from Application Support into $PWD/out/aerolib.inl."
-    elif curl -fSL "https://raw.githubusercontent.com/shadps4-emu/shadPS4/main/src/core/aerolib/aerolib.inl" -o "$PWD/out/aerolib.inl"; then
-        echo "[OK] Downloaded aerolib.inl into $PWD/out/aerolib.inl."
+# 6. Cache offline PS4 NID symbol table (aerolib.inl)
+if [[ ! -s "$PWD/out/arm64/aerolib.inl" ]]; then
+    mkdir -p "$PWD/out/arm64" "$PWD/out"
+    if [[ -s "$PWD/out/aerolib.inl" ]]; then
+        cp -f "$PWD/out/aerolib.inl" "$PWD/out/arm64/aerolib.inl"
+    elif [[ -s "$HOME/Library/Application Support/CTR-NitroFueled-Mac/out/aerolib.inl" ]]; then
+        cp -f "$HOME/Library/Application Support/CTR-NitroFueled-Mac/out/aerolib.inl" "$PWD/out/arm64/aerolib.inl"
+        cp -f "$PWD/out/arm64/aerolib.inl" "$PWD/out/aerolib.inl"
+    elif curl -fSL "https://raw.githubusercontent.com/shadps4-emu/shadPS4/main/src/core/aerolib/aerolib.inl" -o "$PWD/out/arm64/aerolib.inl"; then
+        cp -f "$PWD/out/arm64/aerolib.inl" "$PWD/out/aerolib.inl"
+        echo "[OK] Downloaded aerolib.inl into $PWD/out/arm64/aerolib.inl."
     else
         echo "[WARN] Could not download aerolib.inl; runtime will fall back to compiled symbol table."
     fi
 else
-    echo "[OK] Offline aerolib.inl already cached in $PWD/out/aerolib.inl."
+    echo "[OK] Offline aerolib.inl already cached."
 fi
 
-# 8. Check for Vulkan ICDs (KosmicKrisp / MoltenVK)
-echo "Checking Vulkan ICD manifests..."
+# 7. Check for native arm64 Vulkan ICDs (KosmicKrisp / MoltenVK)
+echo "Checking native arm64 Vulkan ICD manifests..."
 ICD_FOUND=0
-for dir in "$PWD/bin" "$PWD/out/icd" /usr/local/share/vulkan/icd.d /opt/homebrew/share/vulkan/icd.d /usr/local/etc/vulkan/icd.d /opt/homebrew/etc/vulkan/icd.d /Library/Vulkan/icd.d "$HOME/.local/share/vulkan/icd.d"; do
+for dir in "$PWD/out/arm64/icd" /opt/homebrew/share/vulkan/icd.d /opt/homebrew/etc/vulkan/icd.d; do
     if [[ -d "$dir" ]]; then
         for icd in "$dir"/*.json; do
             if [[ -f "$icd" ]]; then
-                echo "[OK] Found Vulkan ICD: $icd"
+                echo "[OK] Found arm64 Vulkan ICD: $icd"
                 ICD_FOUND=1
             fi
         done
     fi
 done
 
-if (( ! ICD_FOUND )); then
-    echo "[INFO] No Vulkan ICD manifest detected yet. Install molten-vk via Homebrew or place your KosmicKrisp ICD JSON in /usr/local/share/vulkan/icd.d/."
+if [[ $ICD_FOUND -eq 0 ]]; then
+    echo "[WARN] No native arm64 Vulkan ICD manifest found. Install Mesa KosmicKrisp with: brew install mesa"
 fi
 
-echo "=== Bootstrap Complete! You can now build the app in Xcode (all dependencies bundle automatically) ==="
+echo "=== Native Apple Silicon (arm64) bootstrap finished! Run ./build.sh to compile. ==="

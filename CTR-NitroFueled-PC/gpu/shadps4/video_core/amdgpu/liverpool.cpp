@@ -439,11 +439,26 @@ LabelDelayTest& EosDelayTest() {
     return test;
 }
 
-void SignalEop(const PM4CmdEventWriteEop& eop, u64 seq) {
+struct PipelinedEop {
+    PM4CmdEventWriteEop eop;
+    u64 submit_seq;
+};
+
+struct PipelinedEos {
+    PM4CmdEventWriteEos eos;
+    u64 submit_seq;
+};
+
+void SignalEop(const PM4CmdEventWriteEop& eop, u64 seq, u64 submit_seq = BbClobber::NoSeq) {
     eop.SignalFence(
-        [seq](void* address, u64 data, u32 num_bytes) {
+        [seq, submit_seq](void* address, u64 data, u32 num_bytes) {
             auto* memory = Core::Memory::Instance();
             EopDelayTest().Apply();
+            // SacredFire issue #2: the game already rebuilt this label's slot for a later frame.
+            if (BbClobber::StaleLabel(reinterpret_cast<u64>(address), data, num_bytes,
+                                      BbClobber::Eop, submit_seq)) {
+                return;
+            }
             BbFreeCheck::Check(reinterpret_cast<u64>(address), num_bytes, &data, BbFreeCheck::Eop,
                                seq);
             BbFreeCheck::NoteFenceWriting(reinterpret_cast<u64>(address));
@@ -470,7 +485,9 @@ void SignalEop(const PM4CmdEventWriteEop& eop, u64 seq) {
 // bbport: end-of-pipe/-shader events run in order with the draws (Rasterizer::RunInOrder: on
 // the draw recording thread when the draw pipeline is in use).
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
-    const auto eop = *reinterpret_cast<const PM4CmdEventWriteEop*>(data);
+    const auto packet = *reinterpret_cast<const PipelinedEop*>(data);
+    const auto eop = packet.eop;
+    const u64 submit_seq = packet.submit_seq;
     if (eop.data_sel.Value() != DataSelect::None) {
         BbStats::eop_decoded.fetch_add(1, std::memory_order_relaxed);
     }
@@ -483,7 +500,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
         const bool writes = eop.data_sel.Value() != DataSelect::None;
         const u64 value = eop.data_sel.Value() == DataSelect::Data32Low ? eop.DataDWord()
                                                                         : eop.DataQWord();
-        rasterizer.SignalAfterGpu([eop, seq] { SignalEop(eop, seq); },
+        rasterizer.SignalAfterGpu([eop, seq, submit_seq] { SignalEop(eop, seq, submit_seq); },
                                   writes ? reinterpret_cast<VAddr>(eop.Address<u8>()) : 0, value);
         return;
     }
@@ -496,16 +513,17 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
         return env && env[0] == '1';
     }();
     if (async_fences && !BbToggle::Disabled(BbToggle::AsyncFences)) {
-        BbCopy::AfterCopies([eop, seq] { SignalEop(eop, seq); });
+        BbCopy::AfterCopies([eop, seq, submit_seq] { SignalEop(eop, seq, submit_seq); });
     } else if (Vulkan::DrawPipe::OnStageB() && !BbToggle::Disabled(BbToggle::RecorderFences)) {
         // The draw recording thread does not wait: the Vulkan recording thread signals the
         // fence after the copies queued before it.
-        rasterizer.SignalAfterHostCopies([eop, seq] { SignalEop(eop, seq); });
+        rasterizer.SignalAfterHostCopies(
+            [eop, seq, submit_seq] { SignalEop(eop, seq, submit_seq); });
     } else {
         // Labels are written in order: not before the ones deferred to the recording thread.
         rasterizer.WaitHostCopies();
         rasterizer.WaitDeferredSignals();
-        SignalEop(eop, seq);
+        SignalEop(eop, seq, submit_seq);
     }
 }
 
@@ -590,9 +608,14 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
                                 (header->type3.count.Value() - 2) * sizeof(u32), true);
 }
 
-void WriteEosLabel(void* address, u64 value, u32 num_bytes) {
+void WriteEosLabel(void* address, u64 value, u32 num_bytes, u64 submit_seq = BbClobber::NoSeq) {
     auto* memory = Core::Memory::Instance();
     EosDelayTest().Apply(); // BB_EOS_DELAY_TEST (experiment, see LabelDelayTest)
+    // SacredFire issue #2: the game already rebuilt this label's slot for a later frame.
+    if (BbClobber::StaleLabel(reinterpret_cast<u64>(address), value, num_bytes, BbClobber::Eos,
+                              submit_seq)) {
+        return;
+    }
     BbFreeCheck::Check(reinterpret_cast<u64>(address), num_bytes, &value, BbFreeCheck::Eos);
     BbFreeCheck::NoteFenceWriting(reinterpret_cast<u64>(address));
     BbWriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, BbWriteLog::Fence);
@@ -608,13 +631,18 @@ void WriteEosLabel(void* address, u64 value, u32 num_bytes) {
 }
 
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
-    const auto& event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
+    const auto packet = *reinterpret_cast<const PipelinedEos*>(data);
+    const auto& event_eos = packet.eos;
+    const u64 submit_seq = packet.submit_seq;
+    const auto write_eos = [submit_seq](void* address, u64 value, u32 num_bytes) {
+        WriteEosLabel(address, value, num_bytes, submit_seq);
+    };
     // BB_HONEST_LABELS: end of shader work, so written once the GPU has finished it.
     if (Vulkan::Rasterizer::HonestLabels() &&
         event_eos.command == PM4CmdEventWriteEos::Command::SignalFence) {
         rasterizer.ProcessDownloadImages();
         const PM4CmdEventWriteEos eos = event_eos;
-        rasterizer.SignalAfterGpu([eos] { eos.SignalFence(&WriteEosLabel); },
+        rasterizer.SignalAfterGpu([eos, write_eos] { eos.SignalFence(write_eos); },
                                   reinterpret_cast<VAddr>(eos.Address()), eos.DataDWord());
         return;
     }
@@ -622,11 +650,15 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.WaitHostCopies();
     rasterizer.WaitDeferredSignals();
     rasterizer.ProcessDownloadImages();
-    event_eos.SignalFence(&WriteEosLabel);
+    event_eos.SignalFence(write_eos);
     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
         ASSERT(event_eos.size == 1);
         rasterizer.Finish();
         const u32 value = rasterizer.ReadDataFromGds(event_eos.gds_index);
+        if (BbClobber::StaleLabel(reinterpret_cast<u64>(event_eos.Address()), value, sizeof(u32),
+                                  BbClobber::EosGds, submit_seq)) {
+            return;
+        }
         BbFreeCheck::Check(reinterpret_cast<u64>(event_eos.Address()), sizeof(u32), &value,
                            BbFreeCheck::EosGds);
         BbFreeCheck::NoteFenceWriting(reinterpret_cast<u64>(event_eos.Address()));
@@ -1108,6 +1140,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     // walked them right after the memcpy).
     if (copy && dcb_depth == 0) {
         BbClobber::NoteDecoding(seq);
+        BbClobber::NoteDecodingCopy(seq, copy->guest_dcb,
+                                    std::shared_ptr<const u32>(copy, copy->data.data()),
+                                    copy->dcb_dwords);
         copy->bad_at_decode = BbClobber::FirstBadHeader(dcb.data(), dcb.size());
         if (copy->bad_at_decode != copy->bad_at_submit) {
             const double ms = std::chrono::duration<double, std::milli>(
@@ -1570,8 +1605,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     BbFreeCheck::NoteFenceDecoded(reinterpret_cast<u64>(event_eos->Address()),
                                                   event_eos->DataDWord(), header, dcb.data(), seq);
                 }
+                const PipelinedEos packet{*event_eos, seq};
                 if (rasterizer &&
-                    rasterizer->RunInOrder(&RunEventWriteEos, event_eos, sizeof(*event_eos),
+                    rasterizer->RunInOrder(&RunEventWriteEos, &packet, sizeof(packet),
                                            BbToggle::PipelinedTasks, false)) {
                     NotePendingFences(*event_eos);
                 }
@@ -1587,12 +1623,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         header, dcb.data(), seq);
                 }
                 if (rasterizer) {
-                    if (rasterizer->RunInOrder(&RunEventWriteEop, event_eop, sizeof(*event_eop),
+                    const PipelinedEop packet{*event_eop, seq};
+                    if (rasterizer->RunInOrder(&RunEventWriteEop, &packet, sizeof(packet),
                                                BbToggle::PipelinedTasks, false)) {
                         NotePendingFences(*event_eop);
                     }
                 } else {
-                    SignalEop(*event_eop, 0);
+                    SignalEop(*event_eop, 0, seq);
                 }
                 break;
             }

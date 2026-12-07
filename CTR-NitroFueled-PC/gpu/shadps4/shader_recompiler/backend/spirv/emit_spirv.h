@@ -13,4 +13,6 @@ namespace Shader::Backend::SPIRV {
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
                                          const IR::Program& program, Bindings& binding);
 
+[[nodiscard]] std::vector<u32> EmitEmulatedGsPassthroughVS(u32 spirv_version, u32 num_attrs);
+
 } // namespace Shader::Backend::SPIRV

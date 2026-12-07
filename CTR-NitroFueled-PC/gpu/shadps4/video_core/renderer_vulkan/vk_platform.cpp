@@ -276,24 +276,37 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         u32 length = PATH_MAX;
         if (_NSGetExecutablePath(path, &length) == 0) {
             const auto dir = std::filesystem::path(path).parent_path();
-            icd_candidates.push_back(dir / "kosmickrisp_mesa_icd.json");
+#if defined(__aarch64__) || defined(__arm64__)
+            icd_candidates.push_back(dir / "kosmickrisp_mesa_icd.aarch64.json");
+            icd_candidates.push_back(dir / "icd" / "kosmickrisp_mesa_icd.aarch64.json");
+#else
             icd_candidates.push_back(dir / "kosmickrisp_mesa_icd.x86_64.json");
+            icd_candidates.push_back(dir / "icd" / "kosmickrisp_mesa_icd.x86_64.json");
+            icd_candidates.push_back(dir / "deps" / "prefix" / "share" / "vulkan" / "icd.d" / "kosmickrisp_mesa_icd.x86_64.json");
+#endif
+            icd_candidates.push_back(dir / "kosmickrisp_mesa_icd.json");
             icd_candidates.push_back(dir / "kosmickrisp_icd.json");
             icd_candidates.push_back(dir / "icd" / "kosmickrisp_mesa_icd.json");
-            icd_candidates.push_back(dir / "icd" / "kosmickrisp_mesa_icd.x86_64.json");
             icd_candidates.push_back(dir / "deps" / "prefix" / "share" / "vulkan" / "icd.d" / "kosmickrisp_mesa_icd.json");
-            icd_candidates.push_back(dir / "deps" / "prefix" / "share" / "vulkan" / "icd.d" / "kosmickrisp_mesa_icd.x86_64.json");
             icd_candidates.push_back(dir / "MoltenVK_icd.json");
             icd_candidates.push_back(dir / "icd" / "MoltenVK_icd.json");
             icd_candidates.push_back(dir / "deps" / "prefix" / "share" / "vulkan" / "icd.d" / "MoltenVK_icd.json");
             icd_candidates.push_back(dir / "deps" / "prefix" / "etc" / "vulkan" / "icd.d" / "MoltenVK_icd.json");
         }
+#if defined(__aarch64__) || defined(__arm64__)
+        icd_candidates.emplace_back("/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json");
+        icd_candidates.emplace_back("/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.json");
+        icd_candidates.emplace_back("/opt/homebrew/etc/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json");
+        icd_candidates.emplace_back("/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json");
+        icd_candidates.emplace_back("/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json");
+#else
         icd_candidates.emplace_back("/usr/local/share/vulkan/icd.d/kosmickrisp_mesa_icd.json");
         icd_candidates.emplace_back("/usr/local/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json");
         icd_candidates.emplace_back("/usr/local/etc/vulkan/icd.d/kosmickrisp_mesa_icd.json");
         icd_candidates.emplace_back("/usr/local/etc/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json");
         icd_candidates.emplace_back("/usr/local/share/vulkan/icd.d/MoltenVK_icd.json");
         icd_candidates.emplace_back("/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json");
+#endif
         for (const auto& candidate : icd_candidates) {
             if (std::filesystem::exists(candidate)) {
                 setenv("VK_DRIVER_FILES", candidate.c_str(), 0);
@@ -312,8 +325,12 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         const char* candidates[] = {
             "@rpath/libvulkan.1.dylib",
             "@rpath/libvulkan.dylib",
+#if defined(__aarch64__) || defined(__arm64__)
+            "/opt/homebrew/lib/libvulkan.1.dylib",
+#else
             "/tmp/ctr-nf-mac-deps/lib/libvulkan.1.dylib",
             "/usr/local/lib/libvulkan.1.dylib",
+#endif
             "libvulkan.1.dylib",
         };
         for (const char* candidate : candidates) {

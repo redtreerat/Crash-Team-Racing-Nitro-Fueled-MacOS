@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include <magic_enum/magic_enum.hpp>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/breadth_first_search.h"
@@ -170,8 +171,12 @@ SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
         return static_cast<SharpLocation>(inst->Arg(0).ScalarReg());
     } else if (inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
         location = inst->Flags<IR::BufferInstInfo>().flatbuf_off_dw;
-    } else {
+    } else if (inst->GetOpcode() == IR::Opcode::ReadConst) {
         location = inst->Flags<SharpLocation>();
+    } else {
+        LOG_WARNING(Render_Recompiler, "Unrecognized sharp source instruction {}",
+                    magic_enum::enum_name(inst->GetOpcode()));
+        return UNKNOWN_LOCATION;
     }
     if (location == 0) {
         LOG_WARNING(Render_Recompiler, "Sharp source was not flatenned");

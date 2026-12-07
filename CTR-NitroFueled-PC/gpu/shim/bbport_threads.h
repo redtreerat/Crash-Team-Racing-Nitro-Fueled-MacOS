@@ -48,12 +48,14 @@ inline unsigned Available() {
 }
 
 // Lower priority than guest threads; normal scheduling class on all allowed CPUs in case the
-// spawner was pinned.
+// spawner was pinned. On Apple Silicon, QOS_CLASS_USER_INITIATED (relative priority -2) keeps
+// draw-prep & shader compilation on Performance cores rather than throttling them to E-cores
+// like QOS_CLASS_UTILITY does.
 inline void MakeBackground() {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #elif defined(__APPLE__)
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -2);
 #else
     sched_param sp{};
     pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);

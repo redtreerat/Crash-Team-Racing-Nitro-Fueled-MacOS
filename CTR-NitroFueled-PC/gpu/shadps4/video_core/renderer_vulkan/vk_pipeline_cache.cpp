@@ -131,9 +131,11 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     case HwStage::Export:
         BuildCommon(regs.es_program);
         info.hw.es.vertex_data_size = regs.vgt_esgs_ring_itemsize;
+        info.hw.es.emulate_gs = sel.emulate_gs;
         break;
     case HwStage::Geometry: {
         BuildCommon(regs.gs_program);
+        info.hw.gs.emulate_gs = sel.emulate_gs;
         info.hw.gs.num_outputs = MapOutputs(info.hw.gs.outputs, regs.vs_output_control);
         info.hw.gs.output_vertices = regs.vgt_gs_max_vert_out;
         info.hw.gs.num_invocations =
@@ -409,7 +411,58 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
 
+    const std::array<vk::DescriptorSetLayoutBinding, 4> esgs_bindings = {{
+        {0u, vk::DescriptorType::eStorageBuffer, 1u,
+         vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eCompute},
+        {1u, vk::DescriptorType::eStorageBuffer, 1u,
+         vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex},
+        {2u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {3u, vk::DescriptorType::eStorageBuffer, 1u,
+         vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eCompute},
+    }};
+    const vk::DescriptorSetLayoutCreateInfo esgs_layout_ci = {
+        .bindingCount = static_cast<u32>(esgs_bindings.size()),
+        .pBindings = esgs_bindings.data(),
+    };
+    auto [esgs_res, esgs_layout] =
+        instance.GetDevice().createDescriptorSetLayoutUnique(esgs_layout_ci);
+    ASSERT_MSG(esgs_res == vk::Result::eSuccess,
+               "Failed to create emulated ES/GS descriptor set layout: {}",
+               vk::to_string(esgs_res));
+    esgs_set1_layout = std::move(esgs_layout);
+
     WarmUp();
+}
+
+vk::ShaderModule PipelineCache::GetOrCreateEsGsPassthroughVS(u32 num_attrs) {
+    if (const auto it = esgs_passthrough_vs.find(num_attrs); it != esgs_passthrough_vs.end()) {
+        return *it->second;
+    }
+    const auto spv =
+        Shader::Backend::SPIRV::EmitEmulatedGsPassthroughVS(profile.supported_spirv, num_attrs);
+    const vk::ShaderModule raw = CompileSPV(spv, instance.GetDevice());
+    Vulkan::SetObjectName(instance.GetDevice(), raw,
+                          fmt::format("esgs_passthrough_vs_{}", num_attrs));
+    auto [it, _] = esgs_passthrough_vs.emplace(
+        num_attrs, vk::UniqueShaderModule{raw, instance.GetDevice()});
+    return *it->second;
+}
+
+vk::DescriptorSet PipelineCache::CommitEsGsSet1(
+    const std::array<vk::DescriptorBufferInfo, 4>& infos) {
+    const vk::DescriptorSet set = desc_heap.Commit(*esgs_set1_layout);
+    std::array<vk::WriteDescriptorSet, 4> writes{};
+    for (u32 i = 0; i < 4; ++i) {
+        writes[i] = vk::WriteDescriptorSet{
+            .dstSet = set,
+            .dstBinding = i,
+            .descriptorCount = 1u,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo = &infos[i],
+        };
+    }
+    instance.GetDevice().updateDescriptorSets(writes, {});
+    return set;
 }
 
 struct PipelineCache::PendingPipeline {
@@ -441,6 +494,10 @@ struct CompileTimer {
 bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
     // Tessellation stages read constant buffers from memory at selection time: not prepared.
     if (worker_sel.regs->stage_enable.hs_en) {
+        return false;
+    }
+    if (!instance.IsGeometryStageSupported() &&
+        worker_sel.regs->stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::EsGs) {
         return false;
     }
     return RefreshGraphicsKey(worker_sel) && !worker_sel.worker->failed;
@@ -598,12 +655,23 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         CompileTimer timer;
 
         GraphicsPipeline::SerializationSupport sdata{};
+        vk::DescriptorSetLayout set1_layout{};
+        vk::ShaderModule passthrough_vs{};
+        if (sel.graphics_key.emulate_gs) {
+            set1_layout = *esgs_set1_layout;
+            const auto* gs_info = sel.infos[u32(SwStage::Geometry)];
+            passthrough_vs =
+                GetOrCreateEsGsPassthroughVS(gs_info ? gs_info->gs_copy_data.num_attrs : 0u);
+        }
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
+            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, set1_layout,
+            passthrough_vs);
 
-        RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
-        ++num_new_pipelines;
+        if (!sel.graphics_key.emulate_gs) {
+            RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
+            ++num_new_pipelines;
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -649,7 +717,8 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     static const char* const env = std::getenv("BB_ASYNC_PIPELINES");
     const bool enabled = env && *env ? env[0] == '1'
                                      : BbSettings::Get().async_pipelines.load(std::memory_order_relaxed);
-    if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs) {
+    if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs ||
+        selection.graphics_key.emulate_gs) {
         return false;
     }
     static u32 frame_seen = ~0u;
@@ -902,6 +971,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
     sel.fetch_shader = std::nullopt;
+    sel.emulate_gs = false;
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
@@ -942,13 +1012,13 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
     switch (regs.stage_enable.raw) {
     case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
-        if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
-            return false;
-        }
         if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
             return false;
+        }
+        if (!instance.IsGeometryStageSupported()) {
+            sel.emulate_gs = true;
+            key.emulate_gs = 1;
         }
         if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
             return false;
@@ -1033,7 +1103,8 @@ bool PipelineCache::RefreshComputeKey() {
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
-                                              Shader::Backend::Bindings& binding) {
+                                              Shader::Backend::Bindings& binding,
+                                              bool cache_on_disk) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
@@ -1054,7 +1125,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         module = CompileSPV(spv, instance.GetDevice());
     }
 
-    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    if (cache_on_disk) {
+        RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    }
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
@@ -1114,12 +1187,14 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (it_pgm == program_cache.end()) {
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto start = binding;
-        const auto module =
-            CompileModule(new_program->info, runtime_info, params.code, 0, binding);
+        const auto module = CompileModule(new_program->info, runtime_info, params.code, 0, binding,
+                                          !sel.emulate_gs);
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
 
-        RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
+        if (!sel.emulate_gs) {
+            RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
+        }
         new_program->AddPermut(module, std::move(spec));
         new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
         Program* program = new_program.get();
@@ -1158,9 +1233,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        module =
+            CompileModule(new_info, runtime_info, params.code, perm_idx, binding, !sel.emulate_gs);
+        info.gs_max_out_tris = std::max(info.gs_max_out_tris, new_info.gs_max_out_tris);
 
-        RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+        if (!sel.emulate_gs) {
+            RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+        }
         std::unique_lock lk{programs_mutex};
         program->AddPermut(module, std::move(spec));
     } else {

@@ -17,6 +17,16 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#if defined(__aarch64__) || defined(__arm64__)
+static inline uint64_t __rdtsc(void) {
+    uint64_t cnt;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
+    return cnt;
+}
+static inline void __builtin_ia32_pause(void) {
+    __asm__ __volatile__("yield");
+}
+#endif
 static inline int gettid(void) {
     uint64_t tid = 0;
     pthread_threadid_np(NULL, &tid);

@@ -1,16 +1,26 @@
 /* CPUID feature words and the missing-set report (cpu_check.h), after gow3_pc's cpu_check.c
  * (FelipePrado0/gow3_pc, GPL-2.0-or-later): the fatal/rewritable split is this port's. */
 #include "cpu_check.h"
+#if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
+#endif
 #include <stdio.h>
 
 CpuFeatureWords cpu_feature_words(void) {
     CpuFeatureWords words = {0, 0, 0};
+#if defined(__aarch64__) || defined(__arm64__)
+    /* Native Apple Silicon backend: our Zydis-to-ARM64 JIT translates the full PS4 AMD Jaguar
+     * feature set (SSE4.2, MOVBE, POPCNT, AVX, F16C, BMI1, LZCNT) natively without Rosetta 2. */
+    words.leaf1_ecx = (1u << 20) | (1u << 22) | (1u << 23) | (1u << 28) | (1u << 29);
+    words.leaf7_ebx = (1u << 3);
+    words.ext1_ecx  = (1u << 5);
+#else
     unsigned a = 0, b = 0, c = 0, d = 0;
     if (__get_cpuid(1, &a, &b, &c, &d)) words.leaf1_ecx = c;
     if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) words.leaf7_ebx = b;
     if (__get_cpuid(0x80000001, &a, &b, &c, &d)) words.ext1_ecx = c;
     (void)a; (void)d;
+#endif
     return words;
 }
 

@@ -50,6 +50,8 @@ struct ContentView: View {
         switch store.selectedSection {
         case .play:
             PlaySectionView(store: store)
+        case .online:
+            OnlineSectionView(store: store)
         case .graphics:
             GraphicsSectionView(store: store)
         case .patches:

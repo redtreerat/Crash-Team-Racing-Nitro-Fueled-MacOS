@@ -4,6 +4,10 @@
 #include "core/libraries/avplayer/avplayer_common.h"
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_impl.h"
+#if defined(__aarch64__) || defined(__arm64__)
+extern "C" uint64_t guest_cpu_call(uintptr_t guest_rip, uint64_t a0, uint64_t a1,
+                                   uint64_t a2, uint64_t a3, uintptr_t stack_top);
+#endif
 
 namespace Libraries::AvPlayer {
 
@@ -11,28 +15,44 @@ void* PS4_SYSV_ABI AvPlayer::Allocate(void* handle, u32 alignment, u32 size) {
     const auto* const self = reinterpret_cast<AvPlayer*>(handle);
     const auto allocate = self->m_init_data_original.memory_replacement.allocate;
     const auto ptr = self->m_init_data_original.memory_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(guest_cpu_call(reinterpret_cast<uintptr_t>(allocate), reinterpret_cast<uintptr_t>(ptr), alignment, size, 0, 0)));
+#else
     return allocate(ptr, alignment, size);
+#endif
 }
 
 void PS4_SYSV_ABI AvPlayer::Deallocate(void* handle, void* memory) {
     const auto* const self = reinterpret_cast<AvPlayer*>(handle);
     const auto deallocate = self->m_init_data_original.memory_replacement.deallocate;
     const auto ptr = self->m_init_data_original.memory_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    guest_cpu_call(reinterpret_cast<uintptr_t>(deallocate), reinterpret_cast<uintptr_t>(ptr), reinterpret_cast<uintptr_t>(memory), 0, 0, 0);
+#else
     return deallocate(ptr, memory);
+#endif
 }
 
 void* PS4_SYSV_ABI AvPlayer::AllocateTexture(void* handle, u32 alignment, u32 size) {
     const auto* const self = reinterpret_cast<AvPlayer*>(handle);
     const auto allocate = self->m_init_data_original.memory_replacement.allocate_texture;
     const auto ptr = self->m_init_data_original.memory_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(guest_cpu_call(reinterpret_cast<uintptr_t>(allocate), reinterpret_cast<uintptr_t>(ptr), alignment, size, 0, 0)));
+#else
     return allocate(ptr, alignment, size);
+#endif
 }
 
 void PS4_SYSV_ABI AvPlayer::DeallocateTexture(void* handle, void* memory) {
     const auto* const self = reinterpret_cast<AvPlayer*>(handle);
     const auto deallocate = self->m_init_data_original.memory_replacement.deallocate_texture;
     const auto ptr = self->m_init_data_original.memory_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    guest_cpu_call(reinterpret_cast<uintptr_t>(deallocate), reinterpret_cast<uintptr_t>(ptr), reinterpret_cast<uintptr_t>(memory), 0, 0, 0);
+#else
     return deallocate(ptr, memory);
+#endif
 }
 
 int PS4_SYSV_ABI AvPlayer::OpenFile(void* handle, const char* filename) {
@@ -41,7 +61,11 @@ int PS4_SYSV_ABI AvPlayer::OpenFile(void* handle, const char* filename) {
 
     const auto open = self->m_init_data_original.file_replacement.open;
     const auto ptr = self->m_init_data_original.file_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    return static_cast<int>(guest_cpu_call(reinterpret_cast<uintptr_t>(open), reinterpret_cast<uintptr_t>(ptr), reinterpret_cast<uintptr_t>(filename), 0, 0, 0));
+#else
     return open(ptr, filename);
+#endif
 }
 
 int PS4_SYSV_ABI AvPlayer::CloseFile(void* handle) {
@@ -50,7 +74,11 @@ int PS4_SYSV_ABI AvPlayer::CloseFile(void* handle) {
 
     const auto close = self->m_init_data_original.file_replacement.close;
     const auto ptr = self->m_init_data_original.file_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    return static_cast<int>(guest_cpu_call(reinterpret_cast<uintptr_t>(close), reinterpret_cast<uintptr_t>(ptr), 0, 0, 0, 0));
+#else
     return close(ptr);
+#endif
 }
 
 int PS4_SYSV_ABI AvPlayer::ReadOffsetFile(void* handle, u8* buffer, u64 position, u32 length) {
@@ -59,7 +87,11 @@ int PS4_SYSV_ABI AvPlayer::ReadOffsetFile(void* handle, u8* buffer, u64 position
 
     const auto read_offset = self->m_init_data_original.file_replacement.read_offset;
     const auto ptr = self->m_init_data_original.file_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    return static_cast<int>(guest_cpu_call(reinterpret_cast<uintptr_t>(read_offset), reinterpret_cast<uintptr_t>(ptr), reinterpret_cast<uintptr_t>(buffer), position, length, 0));
+#else
     return read_offset(ptr, buffer, position, length);
+#endif
 }
 
 u64 PS4_SYSV_ABI AvPlayer::SizeFile(void* handle) {
@@ -68,7 +100,11 @@ u64 PS4_SYSV_ABI AvPlayer::SizeFile(void* handle) {
 
     const auto size = self->m_init_data_original.file_replacement.size;
     const auto ptr = self->m_init_data_original.file_replacement.object_ptr;
+    #if defined(__aarch64__) || defined(__arm64__)
+    return guest_cpu_call(reinterpret_cast<uintptr_t>(size), reinterpret_cast<uintptr_t>(ptr), 0, 0, 0, 0);
+#else
     return size(ptr);
+#endif
 }
 
 AvPlayerInitData AvPlayer::StubInitData(const AvPlayerInitData& data) {

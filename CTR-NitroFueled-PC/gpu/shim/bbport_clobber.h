@@ -18,8 +18,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace BbClobber {
+inline constexpr std::uint64_t NoSeq = ~std::uint64_t(0);
+
 enum Source : std::uint32_t {
     Eop,
     Eos,
@@ -42,6 +45,21 @@ std::int64_t FirstBadHeader(const std::uint32_t* words, std::uint64_t dwords);
 void NoteSubmit(std::uint64_t seq, const void* guest_dcb, std::uint64_t bytes);
 /// GPU thread: the decoding of submission `seq` starts.
 void NoteDecoding(std::uint64_t seq);
+
+/// The guard against SacredFire issue #2: CTR keeps its fence labels inside the two alternating
+/// command buffers, and may start rebuilding frame S+2 into S's buffer while the port's draw
+/// recording thread is still draining S's EOS/EOP labels. A late label write then overwrites one
+/// of S+2's PM4 headers or shader-register payloads with 1.
+///
+/// NoteDecodingCopy keeps a small ring of recent submitted DCB snapshots so that even if Stage A
+/// advances to decoding S+1 (the other alternating buffer) while Stage B is still writing S's
+/// labels, StaleLabel can still inspect S's exact snapshot and also detect if a newer submission
+/// already reused S's address range.
+void NoteDecodingCopy(std::uint64_t seq, const void* guest_dcb,
+                      std::shared_ptr<const std::uint32_t> copy, std::uint64_t dwords);
+bool StaleLabel(std::uint64_t address, std::uint64_t value, std::uint32_t bytes, Source source,
+                std::uint64_t label_seq = NoSeq);
+
 /// A write of `bytes` bytes to guest address `address` the port is about to make (`value`: the
 /// first 8 bytes of what it writes). Reported when it lands inside a submitted command buffer.
 void NoteWrite(std::uint64_t address, std::uint64_t value, std::uint32_t bytes, Source source);

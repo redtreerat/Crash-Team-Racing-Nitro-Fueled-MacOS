@@ -105,8 +105,14 @@ u32 RecordingThreadCount() {
     if (const char* env = std::getenv("BB_VK_RECORD_THREADS")) {
         return std::clamp(std::atoi(env), 1, 8);
     }
+#ifdef __APPLE__
+    // KosmicKrisp/Metal IOGPUResourceList is not safe under concurrent multi-threaded Vulkan
+    // command buffer recording; default to 1 recording thread on macOS unless overridden.
+    return 1;
+#else
     const unsigned available = BbThreads::Available();
     return available >= 12 ? 3 : available >= 8 ? 2 : 1;
+#endif
 }
 
 vk::CommandBuffer BeginCommandBuffer(CommandPool& pool) {
@@ -155,7 +161,11 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     // once their segments are recorded, instead of this thread waiting for them (~65 us each).
     if (!workers.empty()) {
         const char* async = std::getenv("BB_ASYNC_SUBMIT");
+#ifdef __APPLE__
+        async_submit = async && async[0] == '1';
+#else
         async_submit = !async || async[0] != '0';
+#endif
         if (async_submit) {
             std::printf("GPU: submissions go out from the recording threads (BB_ASYNC_SUBMIT)\n");
         }

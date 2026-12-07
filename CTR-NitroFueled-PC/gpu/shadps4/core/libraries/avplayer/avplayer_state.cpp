@@ -6,6 +6,10 @@
 #include "common/thread.h"
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_state.h"
+#if defined(__aarch64__) || defined(__arm64__)
+extern "C" uint64_t guest_cpu_call(uintptr_t guest_rip, uint64_t a0, uint64_t a1,
+                                   uint64_t a2, uint64_t a3, uintptr_t stack_top);
+#endif
 #include "core/libraries/kernel/process.h"
 
 #include <magic_enum/magic_enum.hpp>
@@ -92,7 +96,12 @@ void AvPlayerState::DefaultEventCallback(void* opaque, AvPlayerEvents event_id, 
     const auto callback = self->m_event_replacement.event_callback;
     const auto ptr = self->m_event_replacement.object_ptr;
     if (callback != nullptr) {
+#if defined(__aarch64__) || defined(__arm64__)
+        guest_cpu_call(reinterpret_cast<uintptr_t>(callback), reinterpret_cast<uintptr_t>(ptr),
+                       static_cast<uint64_t>(event_id), 0, reinterpret_cast<uintptr_t>(event_data), 0);
+#else
         callback(ptr, event_id, 0, event_data);
+#endif
     }
 }
 

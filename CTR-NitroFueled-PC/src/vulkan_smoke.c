@@ -14,6 +14,15 @@ int vulkan_smoke(void) {
 #ifdef __APPLE__
     if (!getenv("VK_DRIVER_FILES") && !getenv("VK_ICD_FILENAMES")) {
         static const char *const icd_candidates[] = {
+#if defined(__aarch64__) || defined(__arm64__)
+            "out/arm64/icd/kosmickrisp_mesa_icd.json",
+            "out/icd/kosmickrisp_mesa_icd.aarch64.json",
+            "/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+            "/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.json",
+            "/opt/homebrew/etc/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+            "/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json",
+            "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
+#else
             "out/icd/kosmickrisp_mesa_icd.json",
             "icd/kosmickrisp_mesa_icd.json",
             "/usr/local/share/vulkan/icd.d/kosmickrisp_mesa_icd.json",
@@ -22,6 +31,7 @@ int vulkan_smoke(void) {
             "/usr/local/etc/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json",
             "/usr/local/share/vulkan/icd.d/MoltenVK_icd.json",
             "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json",
+#endif
         };
         for (size_t i = 0; i < sizeof(icd_candidates) / sizeof(icd_candidates[0]); ++i) {
             if (access(icd_candidates[i], R_OK) == 0) {
@@ -64,13 +74,28 @@ int vulkan_smoke(void) {
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex=family, .queueCount=1, .pQueuePriorities=&priority};
 #ifdef __APPLE__
+    /* Enable VK_KHR_portability_subset only if the ICD advertises it (MoltenVK does; KosmicKrisp does not). */
+    int has_portability_subset = 0;
+    uint32_t ext_count = 0;
+    if (vkEnumerateDeviceExtensionProperties(physical, NULL, &ext_count, NULL) == VK_SUCCESS && ext_count > 0) {
+        VkExtensionProperties *exts = calloc(ext_count, sizeof(*exts));
+        if (exts && vkEnumerateDeviceExtensionProperties(physical, NULL, &ext_count, exts) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < ext_count; ++i) {
+                if (!strcmp(exts[i].extensionName, "VK_KHR_portability_subset")) {
+                    has_portability_subset = 1;
+                    break;
+                }
+            }
+        }
+        free(exts);
+    }
     const char *dev_exts[] = { "VK_KHR_portability_subset" };
     VkDeviceCreateInfo dci = {
         .sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount=1,
         .pQueueCreateInfos=&qci,
-        .enabledExtensionCount=1,
-        .ppEnabledExtensionNames=dev_exts,
+        .enabledExtensionCount=has_portability_subset ? 1u : 0u,
+        .ppEnabledExtensionNames=has_portability_subset ? dev_exts : NULL,
     };
 #else
     VkDeviceCreateInfo dci = {.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount=1, .pQueueCreateInfos=&qci};

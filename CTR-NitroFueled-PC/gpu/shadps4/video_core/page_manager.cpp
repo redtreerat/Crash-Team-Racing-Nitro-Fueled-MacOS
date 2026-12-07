@@ -56,8 +56,8 @@ extern "C" void runtime_memory_set_write_watch(uintptr_t address, uint64_t size,
 
 namespace VideoCore {
 
-constexpr size_t PM_PAGE_SIZE = 4_KB;
-constexpr size_t PM_PAGE_BITS = 12;
+constexpr size_t PM_PAGE_BITS = TRACKER_PAGE_BITS;
+constexpr size_t PM_PAGE_SIZE = TRACKER_BYTES_PER_PAGE;
 
 namespace {
 /// bbport: write fault sites (guest code), an open-addressing table keyed by the instruction.
@@ -111,23 +111,28 @@ void NoteFaultSite(void* context, VAddr address) {
     u64 caller = 0;
     if (guest_code) {
         // The caller: [rbp + 8] when the guest code keeps frames (its memcpy-like leaves do not).
+        const u64 rbp = Common::GetRbp(context);
         u64 saved[2] = {};
-        iovec local{saved, sizeof(saved)}, remote{reinterpret_cast<void*>(Common::GetRbp(context)), sizeof(saved)};
-        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == ssize_t(sizeof(saved)) &&
+        iovec local{saved, sizeof(saved)}, remote{reinterpret_cast<void*>(rbp), sizeof(saved)};
+        if (rbp != 0 &&
+            process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == ssize_t(sizeof(saved)) &&
             saved[1] >= GuestImage && saved[1] < GuestImageEnd) {
             caller = saved[1];
         }
     } else {
         // Host code (a libc import the port runs natively, the runtime): the first guest return
         // address on the stack is its guest caller.
-        std::array<u64, 64> stack{};
-        iovec local{stack.data(), sizeof(stack)},
-            remote{reinterpret_cast<void*>(Common::GetRsp(context)), sizeof(stack)};
-        const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-        for (ssize_t i = 0; i < got / 8; ++i) {
-            if (stack[i] >= GuestImage && stack[i] < GuestImageEnd) {
-                caller = stack[i];
-                break;
+        const u64 rsp = Common::GetRsp(context);
+        if (rsp != 0) {
+            std::array<u64, 64> stack{};
+            iovec local{stack.data(), sizeof(stack)},
+                remote{reinterpret_cast<void*>(rsp), sizeof(stack)};
+            const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+            for (ssize_t i = 0; i < got / 8; ++i) {
+                if (stack[i] >= GuestImage && stack[i] < GuestImageEnd) {
+                    caller = stack[i];
+                    break;
+                }
             }
         }
     }

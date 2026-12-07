@@ -178,4 +178,17 @@ inline bool IsImageInstruction(const IR::Inst& inst) {
     }
 }
 
+// V_READFIRSTLANE_B32 broadcasts a wave-uniform VGPR value into an SGPR so it can be used as a
+// buffer/image/sampler sharp dword. Unwrap any chain of ReadFirstLane instructions so resource
+// discovery and patching see the real sharp producer.
+inline IR::Value UnwrapReadFirstLane(IR::Value value) {
+    while (auto* inst = value.TryInst()) {
+        if (inst->GetOpcode() != IR::Opcode::ReadFirstLane) {
+            break;
+        }
+        value = inst->Arg(0);
+    }
+    return value;
+}
+
 } // namespace Shader::Optimization

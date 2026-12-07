@@ -215,7 +215,240 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
     }
 }
 
+u32 ComputeEmulatedGsMaxOutPrims(const RuntimeInfo& runtime_info, const IR::Program& program) {
+    const u32 max_verts = std::max(1u, runtime_info.hw.gs.output_vertices);
+    switch (runtime_info.hw.gs.out_primitive[0]) {
+    case AmdGpu::GsOutputPrimitiveType::PointList:
+        return max_verts;
+    case AmdGpu::GsOutputPrimitiveType::LineStrip:
+        return max_verts >= 2u ? max_verts - 1u : 1u;
+    case AmdGpu::GsOutputPrimitiveType::TriangleStrip: {
+        bool any_emit = false;
+        bool all_single_tri = true;
+        for (const IR::Block* block : program.blocks) {
+            u32 verts_in_block = 0;
+            u32 verts_since_cut = 0;
+            for (const IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::EmitVertex) {
+                    any_emit = true;
+                    ++verts_in_block;
+                    ++verts_since_cut;
+                } else if (inst.GetOpcode() == IR::Opcode::EmitPrimitive) {
+                    if (verts_since_cut > 3u) {
+                        all_single_tri = false;
+                    }
+                    verts_since_cut = 0;
+                }
+            }
+            if (verts_in_block > 0 && verts_since_cut > 0) {
+                all_single_tri = false;
+            }
+        }
+        if (any_emit && all_single_tri) {
+            return std::max(1u, max_verts / 3u);
+        }
+        return std::max(1u, max_verts >= 2u ? max_verts - 2u : 1u);
+    }
+    default:
+        return std::max(1u, max_verts);
+    }
+}
+
+u32 EmulatedGsInputVertCount(AmdGpu::PrimitiveType type) {
+    switch (type) {
+    case AmdGpu::PrimitiveType::PointList:
+        return 1u;
+    case AmdGpu::PrimitiveType::LineList:
+    case AmdGpu::PrimitiveType::LineStrip:
+        return 2u;
+    case AmdGpu::PrimitiveType::TriangleList:
+    case AmdGpu::PrimitiveType::TriangleStrip:
+    case AmdGpu::PrimitiveType::RectList:
+        return 3u;
+    case AmdGpu::PrimitiveType::AdjLineList:
+        return 4u;
+    case AmdGpu::PrimitiveType::AdjTriangleList:
+        return 6u;
+    default:
+        return 3u;
+    }
+}
+
+Id DefineEmulatedGsMain(EmitContext& ctx, const IR::Program& program) {
+    const Id void_function{ctx.TypeFunction(ctx.void_id)};
+    const Id gs_body_fn{
+        ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
+    ctx.Name(gs_body_fn, "gs_body");
+    for (IR::Block* const block : program.blocks) {
+        block->SetDefinition(ctx.OpLabel());
+    }
+    Traverse(ctx, program);
+    ctx.OpFunctionEnd();
+
+    const Id main{ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
+    ctx.Name(main, "main");
+    ctx.AddLabel();
+
+    const Id u32_t = ctx.U32[1];
+    const Id u1_t = ctx.U1[1];
+    const Id gid = ctx.OpLoad(ctx.U32[3], ctx.global_invocation_id);
+    const Id prim_id = ctx.OpCompositeExtract(u32_t, gid, 0u);
+    const Id inst_id = ctx.OpCompositeExtract(u32_t, gid, 1u);
+    const Id invoc_id = ctx.OpCompositeExtract(u32_t, gid, 2u);
+
+    const auto load_param_vec = [&](u32 idx) {
+        return ctx.OpLoad(ctx.U32[4],
+                          ctx.OpAccessChain(ctx.esgs_params_ptr, ctx.esgs_params_buf,
+                                            ctx.u32_zero_value, ctx.ConstU32(idx)));
+    };
+    const Id p0 = load_param_vec(0u);
+    const Id p1 = load_param_vec(1u);
+    const Id p2 = load_param_vec(2u);
+    const Id p3 = load_param_vec(3u);
+
+    const Id num_prims = ctx.OpCompositeExtract(u32_t, p0, 0u);
+    const Id es_inst_stride = ctx.OpCompositeExtract(u32_t, p1, 2u);
+    const Id es_max_verts = ctx.OpCompositeExtract(u32_t, p1, 3u);
+    const Id is_indexed =
+        ctx.OpINotEqual(u1_t, ctx.OpCompositeExtract(u32_t, p2, 0u), ctx.u32_zero_value);
+    const Id is_u16 = ctx.OpIEqual(u1_t, ctx.OpCompositeExtract(u32_t, p2, 1u), ctx.u32_one_value);
+    const Id first_index = ctx.OpCompositeExtract(u32_t, p2, 2u);
+    const Id es_index_base = ctx.OpCompositeExtract(u32_t, p2, 3u);
+    const Id prim_restart_en =
+        ctx.OpINotEqual(u1_t, ctx.OpCompositeExtract(u32_t, p3, 1u), ctx.u32_zero_value);
+    const Id prim_restart_idx = ctx.OpCompositeExtract(u32_t, p3, 2u);
+    const Id num_invocations = ctx.OpCompositeExtract(u32_t, p3, 3u);
+
+    const Id work_lbl = ctx.OpLabel();
+    const Id exit_lbl = ctx.OpLabel();
+    const Id in_bounds = ctx.OpULessThan(u1_t, prim_id, num_prims);
+    ctx.OpSelectionMerge(exit_lbl, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(in_bounds, work_lbl, exit_lbl);
+
+    ctx.AddLabel(work_lbl);
+    const Id out_prim_idx = ctx.OpIAdd(
+        u32_t,
+        ctx.OpIMul(u32_t, ctx.OpIAdd(u32_t, ctx.OpIMul(u32_t, inst_id, num_prims), prim_id),
+                   num_invocations),
+        invoc_id);
+    ctx.OpStore(ctx.gs_out_prim_idx, out_prim_idx);
+    ctx.OpStore(ctx.gs_out_tri_count, ctx.u32_zero_value);
+    ctx.OpStore(ctx.gs_strip_len, ctx.u32_zero_value);
+    ctx.OpStore(ctx.gs_prim_id, prim_id);
+    ctx.OpStore(ctx.gs_invoc_id, invoc_id);
+
+    const auto in_prim = ctx.runtime_info.hw.gs.in_primitive;
+    const u32 num_verts_in = EmulatedGsInputVertCount(in_prim);
+    const Id inst_vert_base = ctx.OpIMul(u32_t, inst_id, es_inst_stride);
+    const Id is_odd_prim =
+        ctx.OpINotEqual(u1_t, ctx.OpBitwiseAnd(u32_t, prim_id, ctx.u32_one_value),
+                        ctx.u32_zero_value);
+    Id restarted = ctx.false_value;
+
+    for (u32 k = 0; k < num_verts_in; ++k) {
+        Id idx_pos{};
+        switch (in_prim) {
+        case AmdGpu::PrimitiveType::PointList:
+            idx_pos = prim_id;
+            break;
+        case AmdGpu::PrimitiveType::LineStrip:
+            idx_pos = k == 0 ? prim_id : ctx.OpIAdd(u32_t, prim_id, ctx.ConstU32(k));
+            break;
+        case AmdGpu::PrimitiveType::TriangleStrip:
+            if (k == 0) {
+                idx_pos = prim_id;
+            } else if (k == 1) {
+                idx_pos = ctx.OpIAdd(
+                    u32_t, prim_id,
+                    ctx.OpSelect(u32_t, is_odd_prim, ctx.ConstU32(2u), ctx.ConstU32(1u)));
+            } else {
+                idx_pos = ctx.OpIAdd(
+                    u32_t, prim_id,
+                    ctx.OpSelect(u32_t, is_odd_prim, ctx.ConstU32(1u), ctx.ConstU32(2u)));
+            }
+            break;
+        default: {
+            const Id base = ctx.OpIMul(u32_t, prim_id, ctx.ConstU32(num_verts_in));
+            idx_pos = k == 0 ? base : ctx.OpIAdd(u32_t, base, ctx.ConstU32(k));
+            break;
+        }
+        }
+
+        const Id idx_yes = ctx.OpLabel();
+        const Id idx_u16 = ctx.OpLabel();
+        const Id idx_u32 = ctx.OpLabel();
+        const Id idx_merge_idx = ctx.OpLabel();
+        const Id idx_no = ctx.OpLabel();
+        const Id idx_merge = ctx.OpLabel();
+
+        ctx.OpSelectionMerge(idx_merge, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(is_indexed, idx_yes, idx_no);
+
+        ctx.AddLabel(idx_yes);
+        const Id elem = ctx.OpIAdd(u32_t, first_index, idx_pos);
+        ctx.OpSelectionMerge(idx_merge_idx, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(is_u16, idx_u16, idx_u32);
+
+        ctx.AddLabel(idx_u16);
+        const Id word_idx = ctx.OpShiftRightLogical(u32_t, elem, ctx.u32_one_value);
+        const Id word_val = ctx.OpLoad(
+            u32_t, ctx.OpAccessChain(ctx.esgs_index_buf_ptr, ctx.esgs_index_buf,
+                                     ctx.u32_zero_value, word_idx));
+        const Id bit_off = ctx.OpShiftLeftLogical(
+            u32_t, ctx.OpBitwiseAnd(u32_t, elem, ctx.u32_one_value), ctx.ConstU32(4u));
+        const Id val_u16 = ctx.OpBitFieldUExtract(u32_t, word_val, bit_off, ctx.ConstU32(16u));
+        ctx.OpBranch(idx_merge_idx);
+
+        ctx.AddLabel(idx_u32);
+        const Id val_u32 = ctx.OpLoad(
+            u32_t, ctx.OpAccessChain(ctx.esgs_index_buf_ptr, ctx.esgs_index_buf,
+                                     ctx.u32_zero_value, elem));
+        ctx.OpBranch(idx_merge_idx);
+
+        ctx.AddLabel(idx_merge_idx);
+        const Id val_indexed = ctx.OpPhi(u32_t, val_u16, idx_u16, val_u32, idx_u32);
+        ctx.OpBranch(idx_merge);
+
+        ctx.AddLabel(idx_no);
+        ctx.OpBranch(idx_merge);
+
+        ctx.AddLabel(idx_merge);
+        const Id raw_idx = ctx.OpPhi(u32_t, val_indexed, idx_merge_idx, idx_pos, idx_no);
+
+        const Id is_rst = ctx.OpLogicalAnd(
+            u1_t, ctx.OpLogicalAnd(u1_t, is_indexed, prim_restart_en),
+            ctx.OpIEqual(u1_t, raw_idx, prim_restart_idx));
+        restarted = ctx.OpLogicalOr(u1_t, restarted, is_rst);
+
+        const Id rel_idx = ctx.OpISub(u32_t, raw_idx, es_index_base);
+        const Id es_slot =
+            ctx.OpUMin(u32_t, ctx.OpIAdd(u32_t, inst_vert_base, rel_idx), es_max_verts);
+        ctx.OpStore(ctx.OpAccessChain(ctx.private_u32, ctx.gs_es_slots, ctx.ConstU32(k)), es_slot);
+    }
+
+    const Id run_body_lbl = ctx.OpLabel();
+    const Id after_body_lbl = ctx.OpLabel();
+    ctx.OpSelectionMerge(after_body_lbl, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(restarted, after_body_lbl, run_body_lbl);
+
+    ctx.AddLabel(run_body_lbl);
+    ctx.OpFunctionCall(ctx.void_id, gs_body_fn);
+    ctx.OpBranch(after_body_lbl);
+
+    ctx.AddLabel(after_body_lbl);
+    ctx.OpFunctionCall(ctx.void_id, ctx.gs_epilogue_fn);
+    ctx.OpBranch(exit_lbl);
+
+    ctx.AddLabel(exit_lbl);
+    ctx.OpReturn();
+    ctx.OpFunctionEnd();
+    return main;
+}
+
 Id DefineMain(EmitContext& ctx, const IR::Program& program) {
+    if (ctx.IsEmulatedGs()) {
+        return DefineEmulatedGsMain(ctx, program);
+    }
     const Id void_function{ctx.TypeFunction(ctx.void_id)};
     const Id main{ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
     for (IR::Block* const block : program.blocks) {
@@ -321,7 +554,7 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         ctx.AddExtension("SPV_KHR_shader_draw_parameters");
         ctx.AddCapability(spv::Capability::DrawParameters);
     }
-    if (stage == SwStage::Geometry) {
+    if (stage == SwStage::Geometry && !ctx.IsEmulatedGs()) {
         ctx.AddCapability(spv::Capability::Geometry);
     }
     if (info.hw_stage == HwStage::Fragment) {
@@ -359,7 +592,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
             ctx.AddCapability(spv::Capability::ShaderViewportIndex);
         }
-    } else if (stage == SwStage::Geometry && info.stores.GetAny(IR::Attribute::ViewportIndex)) {
+    } else if (stage == SwStage::Geometry && !ctx.IsEmulatedGs() &&
+               info.stores.GetAny(IR::Attribute::ViewportIndex)) {
         ctx.AddCapability(spv::Capability::MultiViewport);
     }
     if (info.uses_dma || ctx.VertexMotion()) {
@@ -432,6 +666,11 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
         }
         break;
     case SwStage::Geometry:
+        if (ctx.IsEmulatedGs()) {
+            execution_model = spv::ExecutionModel::GLCompute;
+            ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, 64u, 1u, 1u);
+            break;
+        }
         execution_model = spv::ExecutionModel::Geometry;
         ctx.AddExecutionMode(main, GetInputPrimitiveType(ctx.runtime_info.hw.gs.in_primitive));
         ctx.AddExecutionMode(main, GetOutputPrimitiveType(ctx.runtime_info.hw.gs.out_primitive[0]));
@@ -657,6 +896,9 @@ void PatchPhiNodes(const IR::Program& program, EmitContext& ctx) {
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
                            const IR::Program& program, Bindings& binding) {
     EmitContext ctx{profile, runtime_info, program.info, binding};
+    if (ctx.IsEmulatedGs()) {
+        program.info.gs_max_out_tris = ComputeEmulatedGsMaxOutPrims(runtime_info, program);
+    }
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program.info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);
@@ -664,6 +906,83 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     PatchPhiNodes(program, ctx);
     binding.user_data += program.info.ud_mask.NumRegs();
     return ctx.Assemble();
+}
+
+std::vector<u32> EmitEmulatedGsPassthroughVS(u32 spirv_version, u32 num_attrs) {
+    Sirit::Module mod{spirv_version};
+    mod.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+    mod.AddCapability(spv::Capability::Shader);
+
+    const Id void_t = mod.TypeVoid();
+    const Id u32_t = mod.TypeUInt(32);
+    const Id f32_t = mod.TypeFloat(32);
+    const Id f32x4_t = mod.TypeVector(f32_t, 4);
+    const Id u32_zero = mod.Constant(u32_t, 0u);
+
+    const Id arr_t = mod.TypeRuntimeArray(f32_t);
+    mod.Decorate(arr_t, spv::Decoration::ArrayStride, 4u);
+    const Id ssbo_struct = mod.TypeStruct(arr_t);
+    mod.Decorate(ssbo_struct, spv::Decoration::Block);
+    mod.MemberDecorate(ssbo_struct, 0u, spv::Decoration::Offset, 0u);
+    const Id ssbo_ptr_t = mod.TypePointer(spv::StorageClass::StorageBuffer, ssbo_struct);
+    const Id ssbo_f32_ptr = mod.TypePointer(spv::StorageClass::StorageBuffer, f32_t);
+    const Id gs_out = mod.AddGlobalVariable(ssbo_ptr_t, spv::StorageClass::StorageBuffer);
+    mod.Decorate(gs_out, spv::Decoration::DescriptorSet, 1u);
+    mod.Decorate(gs_out, spv::Decoration::Binding, 1u);
+    mod.Decorate(gs_out, spv::Decoration::NonWritable);
+    mod.Name(gs_out, "esgs_gs_out");
+
+    const Id in_u32_ptr = mod.TypePointer(spv::StorageClass::Input, u32_t);
+    const Id out_f32x4_ptr = mod.TypePointer(spv::StorageClass::Output, f32x4_t);
+
+    const Id vertex_index = mod.AddGlobalVariable(in_u32_ptr, spv::StorageClass::Input);
+    mod.Decorate(vertex_index, spv::Decoration::BuiltIn, spv::BuiltIn::VertexIndex);
+
+    const Id out_pos = mod.AddGlobalVariable(out_f32x4_ptr, spv::StorageClass::Output);
+    mod.Decorate(out_pos, spv::Decoration::BuiltIn, spv::BuiltIn::Position);
+
+    std::vector<Id> interfaces;
+    interfaces.push_back(gs_out);
+    interfaces.push_back(vertex_index);
+    interfaces.push_back(out_pos);
+
+    std::vector<Id> out_attrs;
+    out_attrs.reserve(num_attrs);
+    for (u32 a = 0; a < num_attrs; ++a) {
+        const Id attr = mod.AddGlobalVariable(out_f32x4_ptr, spv::StorageClass::Output);
+        mod.Decorate(attr, spv::Decoration::Location, a);
+        out_attrs.push_back(attr);
+        interfaces.push_back(attr);
+    }
+
+    const Id main_fn_t = mod.TypeFunction(void_t);
+    const Id main_fn = mod.OpFunction(void_t, spv::FunctionControlMask::MaskNone, main_fn_t);
+    mod.Name(main_fn, "main");
+    mod.AddLabel();
+
+    const u32 stride_floats = (1u + num_attrs) * 4u;
+    const Id vid = mod.OpLoad(u32_t, vertex_index);
+    const Id base = mod.OpIMul(u32_t, vid, mod.Constant(u32_t, stride_floats));
+
+    const auto load_vec4 = [&](u32 slot) {
+        std::array<Id, 4> c{};
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 off = slot * 4u + i;
+            const Id idx = off == 0 ? base : mod.OpIAdd(u32_t, base, mod.Constant(u32_t, off));
+            c[i] = mod.OpLoad(f32_t, mod.OpAccessChain(ssbo_f32_ptr, gs_out, u32_zero, idx));
+        }
+        return mod.OpCompositeConstruct(f32x4_t, c);
+    };
+
+    mod.OpStore(out_pos, load_vec4(0u));
+    for (u32 a = 0; a < num_attrs; ++a) {
+        mod.OpStore(out_attrs[a], load_vec4(1u + a));
+    }
+    mod.OpReturn();
+    mod.OpFunctionEnd();
+
+    mod.AddEntryPoint(spv::ExecutionModel::Vertex, main_fn, "main", interfaces);
+    return mod.Assemble();
 }
 
 Id EmitPhi(EmitContext& ctx, IR::Inst* inst) {

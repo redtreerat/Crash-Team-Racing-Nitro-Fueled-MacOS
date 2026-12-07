@@ -5,8 +5,9 @@
 #include <cstddef>
 #include <setjmp.h>
 // Renderer tests have no guest process. Clock/host-thread services work; guest accesses abort.
+#pragma GCC visibility push(default)
 extern "C" {
-thread_local sigjmp_buf* runtime_fault_recover = nullptr;
+__thread sigjmp_buf* runtime_fault_recover = nullptr;
 uint32_t runtime_disabled_optimizations = 0;
 uint64_t runtime_experiment_bits = 0;
 uint64_t runtime_tsc_frequency() { return 1000000000; }
@@ -35,5 +36,6 @@ int runtime_memory_direct_phys(uintptr_t, uint64_t*, uintptr_t*) { std::abort();
 void runtime_wait_report(double) {}
 void runtime_sleep_stats(uint64_t* calls, uint64_t* ns) { *calls = 0; *ns = 0; }
 uint64_t runtime_heap_growths() { return 0; }
+uint64_t guest_cpu_call(uintptr_t, uint64_t, uint64_t, uint64_t, uint64_t, uintptr_t) { std::abort(); }
 }
-
+#pragma GCC visibility pop

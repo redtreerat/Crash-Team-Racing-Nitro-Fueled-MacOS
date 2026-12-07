@@ -7,6 +7,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <utility>
 #ifndef _WIN32
 #include <pthread.h>
 #include <sys/mman.h>
@@ -48,6 +51,64 @@ struct Range {
 std::array<Range, 256> ranges;
 std::atomic<std::uint64_t> ranges_head{0};
 std::atomic<std::uint64_t> decoding{0};
+
+// Ring of recent submitted DCB snapshots for StaleLabel, and the ranges of each the port wrote
+// since submission (NoteWrite). Keeping a ring of 8 prevents Stage A advancing to S+1 (the other
+// alternating DCB) from evicting S's snapshot while Stage B is still draining S's labels.
+struct DecodingCopy {
+    bool valid = false;
+    std::uint64_t seq = 0, base = 0, dwords = 0;
+    std::shared_ptr<const std::uint32_t> words;
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 512> touched{};
+    std::size_t touched_count = 0;
+    bool touched_overflow = false;
+};
+std::mutex decoding_copy_mutex;
+std::array<DecodingCopy, 8> decoding_copies{};
+std::atomic<std::uint64_t> decoding_min{0}, decoding_max{0};
+std::atomic<std::uint64_t> stale_skipped{0};
+
+void UpdateDecodingBoundsLocked() {
+    std::uint64_t lo = ~std::uint64_t(0);
+    std::uint64_t hi = 0;
+    for (const DecodingCopy& d : decoding_copies) {
+        if (!d.valid || !d.words || d.dwords == 0) {
+            continue;
+        }
+        lo = std::min(lo, d.base);
+        hi = std::max(hi, d.base + d.dwords * 4);
+    }
+    if (hi == 0) {
+        lo = 0;
+    }
+    decoding_min.store(lo, std::memory_order_relaxed);
+    decoding_max.store(hi, std::memory_order_relaxed);
+}
+
+// NoteWrite: record a port write that lands inside any tracked DCB snapshot. Lock-free outside
+// the active DCB range.
+void NoteTouched(std::uint64_t address, std::uint64_t bytes) {
+    const std::uint64_t hi = decoding_max.load(std::memory_order_relaxed);
+    if (hi == 0 || address + bytes <= decoding_min.load(std::memory_order_relaxed) ||
+        address >= hi) {
+        return;
+    }
+    std::scoped_lock lock{decoding_copy_mutex};
+    for (DecodingCopy& d : decoding_copies) {
+        if (!d.valid || !d.words || d.dwords == 0) {
+            continue;
+        }
+        const std::uint64_t end = d.base + d.dwords * 4;
+        if (address + bytes <= d.base || address >= end) {
+            continue;
+        }
+        if (d.touched_count < d.touched.size()) {
+            d.touched[d.touched_count++] = {address, address + bytes};
+        } else {
+            d.touched_overflow = true;
+        }
+    }
+}
 
 // The port's writes into guest memory.
 struct Write {
@@ -103,6 +164,112 @@ void NoteDecoding(std::uint64_t seq) {
     decoding.store(seq, std::memory_order_relaxed);
 }
 
+void NoteDecodingCopy(std::uint64_t seq, const void* guest_dcb,
+                      std::shared_ptr<const std::uint32_t> copy, std::uint64_t dwords) {
+    std::scoped_lock lock{decoding_copy_mutex};
+    DecodingCopy& d = decoding_copies[seq % decoding_copies.size()];
+    d.valid = (copy != nullptr && dwords > 0);
+    d.seq = seq;
+    d.base = reinterpret_cast<std::uint64_t>(guest_dcb);
+    d.dwords = d.valid ? dwords : 0;
+    d.words = std::move(copy);
+    d.touched_count = 0;
+    d.touched_overflow = false;
+    UpdateDecodingBoundsLocked();
+}
+
+bool StaleLabel(std::uint64_t address, std::uint64_t value, std::uint32_t bytes, Source source,
+                std::uint64_t label_seq) {
+    (void)value;
+    if (bytes == 0 || address == 0 || (address & 3) != 0) {
+        return false;
+    }
+
+    // 1. If we know which submission originated this label and a newer submission already reused
+    //    this address range, the label is unconditionally stale even if the slot happens to hold
+    //    the same dword value.
+    if (label_seq != NoSeq) {
+        const std::uint64_t head = ranges_head.load(std::memory_order_relaxed);
+        const std::uint64_t count = std::min<std::uint64_t>(head, ranges.size());
+        for (std::uint64_t i = 0; i < count; ++i) {
+            const Range& r = ranges[(head - 1 - i) % ranges.size()];
+            if (r.seq > label_seq && r.bytes != 0 && address < r.base + r.bytes &&
+                address + bytes > r.base) {
+                const std::uint64_t n = stale_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 20 || n % 100 == 0) {
+                    std::fprintf(
+                        stderr,
+                        "Issue #2 guard: skipped a late %s to %#llx (submission %llu superseded by "
+                        "submission %llu at +%#llx; %llu skipped so far)\n",
+                        SourceName(source), (unsigned long long)address,
+                        (unsigned long long)label_seq, (unsigned long long)r.seq,
+                        (unsigned long long)(address - r.base), (unsigned long long)n);
+                }
+                return true;
+            }
+        }
+    }
+
+    // 2. Otherwise inspect the DCB snapshot from when the label's submission was captured: if the
+    //    guest is already rebuilding that buffer and has overwritten this slot with something other
+    //    than what was submitted (and not written by the port since), skip the late label write.
+    std::scoped_lock lock{decoding_copy_mutex};
+    const DecodingCopy* match = nullptr;
+    if (label_seq != NoSeq) {
+        const DecodingCopy& candidate = decoding_copies[label_seq % decoding_copies.size()];
+        if (candidate.valid && candidate.seq == label_seq && candidate.words) {
+            const std::uint64_t end = candidate.base + candidate.dwords * 4;
+            if (address >= candidate.base && address + bytes <= end) {
+                match = &candidate;
+            }
+        }
+    } else {
+        for (const DecodingCopy& candidate : decoding_copies) {
+            if (!candidate.valid || !candidate.words) {
+                continue;
+            }
+            const std::uint64_t end = candidate.base + candidate.dwords * 4;
+            if (address >= candidate.base && address + bytes <= end &&
+                (!match || candidate.seq > match->seq)) {
+                match = &candidate;
+            }
+        }
+    }
+    if (!match || match->touched_overflow) {
+        return false;
+    }
+
+    const std::uint32_t dwords = (bytes + 3) / 4;
+    for (std::uint32_t i = 0; i < dwords; ++i) {
+        const std::uint64_t at = address + i * 4;
+        const std::uint32_t now = *reinterpret_cast<const volatile std::uint32_t*>(at);
+        const std::uint32_t then = match->words.get()[(at - match->base) / 4];
+        if (now == then) {
+            continue;
+        }
+        bool port = false;
+        for (std::size_t t = 0; t < match->touched_count && !port; ++t) {
+            port = at >= match->touched[t].first && at < match->touched[t].second;
+        }
+        if (port) {
+            continue; // the port itself changed it since the submit (an earlier label, WRITE_DATA)
+        }
+        const std::uint64_t n = stale_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 20 || n % 100 == 0) {
+            std::fprintf(
+                stderr,
+                "Issue #2 guard: skipped a late %s to %#llx (+%#llx of submission %llu's command "
+                "buffer): the game already reused it (now %08x, at submit %08x; %llu skipped so "
+                "far)\n",
+                SourceName(source), (unsigned long long)address,
+                (unsigned long long)(address - match->base), (unsigned long long)match->seq, now,
+                then, (unsigned long long)n);
+        }
+        return true;
+    }
+    return false;
+}
+
 void NoteWrite(std::uint64_t address, std::uint64_t value, std::uint32_t bytes, Source source) {
     if (bytes == 0 || address == 0) {
         return;
@@ -116,6 +283,7 @@ void NoteWrite(std::uint64_t address, std::uint64_t value, std::uint32_t bytes, 
     const std::uint64_t decoding_now = decoding.load(std::memory_order_relaxed);
     writes[writes_head.fetch_add(1, std::memory_order_relaxed) % writes.size()] =
         Write{address, value, now, decoding_now, bytes, source, tid, 0};
+    NoteTouched(address, bytes);
     // The newest submitted buffer the write lands in.
     const Range* hit = nullptr;
     const std::uint64_t head = ranges_head.load(std::memory_order_relaxed);
@@ -130,15 +298,18 @@ void NoteWrite(std::uint64_t address, std::uint64_t value, std::uint32_t bytes, 
     if (!hit) {
         return;
     }
+    if (hit->seq > decoding_now) {
+        AskForReport();
+    }
     const std::uint64_t n = hits.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n > 24 && n % 500 != 0) {
+    static const bool trace = std::getenv("BB_GUEST_WRITE_TRACE") != nullptr;
+    if (!trace || (n > 24 && n % 500 != 0)) {
         return;
     }
     const char* where = hit->seq == decoding_now ? "the buffer being decoded"
                         : hit->seq > decoding_now
                             ? "a buffer submitted after the one being decoded, not decoded yet"
                             : "an older buffer, not resubmitted since";
-    const bool late = hit->seq > decoding_now;
     char thread[32] = "?";
 #ifndef _WIN32
     pthread_getname_np(pthread_self(), thread, sizeof(thread));
@@ -151,9 +322,6 @@ void NoteWrite(std::uint64_t address, std::uint64_t value, std::uint32_t bytes, 
                  (unsigned long long)hit->seq, (unsigned long long)(address - hit->base), where,
                  (unsigned long long)decoding_now, (now - hit->ns) / 1e6, thread,
                  (unsigned long long)n);
-    if (late) {
-        AskForReport();
-    }
 }
 
 void DumpWritesInto(std::uint64_t address, std::uint64_t bytes) {
@@ -270,7 +438,9 @@ bool OnFault(void* ucontext, std::uint64_t address) {
             char thread[32] = "?";
             pthread_getname_np(pthread_self(), thread, sizeof(thread));
             char line[256];
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(__aarch64__)
+            const unsigned long long rip = (unsigned long long)uc->uc_mcontext->__ss.__pc;
+#elif defined(__APPLE__)
             const unsigned long long rip = (unsigned long long)uc->uc_mcontext->__ss.__rip;
 #else
             const unsigned long long rip = (unsigned long long)uc->uc_mcontext.gregs[REG_RIP];

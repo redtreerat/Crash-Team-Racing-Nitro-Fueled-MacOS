@@ -34,7 +34,8 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    vk::DescriptorSetLayout esgs_set1_layout, vk::ShaderModule passthrough_vs)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
@@ -42,16 +43,18 @@ GraphicsPipeline::GraphicsPipeline(
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
 
+    const bool emulate_gs = key.emulate_gs != 0;
     const vk::PushConstantRange push_constants = {
-        .stageFlags = AllGraphicsStageBits,
+        .stageFlags = emulate_gs ? (AllGraphicsStageBits | vk::ShaderStageFlagBits::eCompute)
+                                 : AllGraphicsStageBits,
         .offset = 0,
         .size = sizeof(Shader::PushData),
     };
 
-    const vk::DescriptorSetLayout set_layout = *desc_layout;
+    const std::array<vk::DescriptorSetLayout, 2> set_layouts = {*desc_layout, esgs_set1_layout};
     const vk::PipelineLayoutCreateInfo layout_info = {
-        .setLayoutCount = 1U,
-        .pSetLayouts = &set_layout,
+        .setLayoutCount = emulate_gs ? 2U : 1U,
+        .pSetLayouts = set_layouts.data(),
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &push_constants,
     };
@@ -83,7 +86,26 @@ GraphicsPipeline::GraphicsPipeline(
         .pVertexAttributeDescriptions = sdata.vertex_attributes.data(),
     };
 
-    const auto topology = LiverpoolToVK::PrimitiveType(key.prim_type);
+    vk::PrimitiveTopology topology = LiverpoolToVK::PrimitiveType(key.prim_type);
+    if (emulate_gs) {
+        gs_rt_info = runtime_infos[u32(Shader::SwStage::Geometry)].hw.gs;
+        const auto* gs_info = infos[u32(Shader::SwStage::Geometry)];
+        gs_num_attrs = gs_info ? gs_info->gs_copy_data.num_attrs : 0u;
+        gs_max_out_prims = gs_info && gs_info->gs_max_out_tris
+                               ? gs_info->gs_max_out_tris
+                               : std::max(1u, gs_rt_info.output_vertices);
+        switch (gs_rt_info.out_primitive[0]) {
+        case AmdGpu::GsOutputPrimitiveType::PointList:
+            topology = vk::PrimitiveTopology::ePointList;
+            break;
+        case AmdGpu::GsOutputPrimitiveType::LineStrip:
+            topology = vk::PrimitiveTopology::eLineList;
+            break;
+        default:
+            topology = vk::PrimitiveTopology::eTriangleList;
+            break;
+        }
+    }
     const vk::PipelineInputAssemblyStateCreateInfo input_assembly = {
         .topology = topology,
     };
@@ -156,10 +178,12 @@ GraphicsPipeline::GraphicsPipeline(
     if (instance.IsDynamicColorWriteMaskSupported()) {
         dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
     }
-    if (instance.IsVertexInputDynamicState()) {
-        dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
-    } else if (!sdata.vertex_bindings.empty()) {
-        dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+    if (!emulate_gs) {
+        if (instance.IsVertexInputDynamicState()) {
+            dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
+        } else if (!sdata.vertex_bindings.empty()) {
+            dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+        }
     }
 
     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
@@ -170,20 +194,28 @@ GraphicsPipeline::GraphicsPipeline(
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
         shader_stages;
     auto stage = u32(Shader::SwStage::Vertex);
-    if (infos[stage]) {
+    if (emulate_gs) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eVertex,
-            .module = modules[stage],
+            .module = passthrough_vs,
             .pName = "main",
         });
-    }
-    stage = u32(Shader::SwStage::Geometry);
-    if (infos[stage]) {
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eGeometry,
-            .module = modules[stage],
-            .pName = "main",
-        });
+    } else {
+        if (infos[stage]) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex,
+                .module = modules[stage],
+                .pName = "main",
+            });
+        }
+        stage = u32(Shader::SwStage::Geometry);
+        if (infos[stage]) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eGeometry,
+                .module = modules[stage],
+                .pName = "main",
+            });
+        }
     }
     stage = u32(Shader::SwStage::TessellationControl);
     if (infos[stage]) {
@@ -404,11 +436,16 @@ GraphicsPipeline::GraphicsPipeline(
     // In practice, we use dynamic state for all of it.
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
+    constexpr vk::PipelineVertexInputStateCreateInfo empty_vertex_input = {};
+    const vk::PipelineVertexInputStateCreateInfo* stage3_vi =
+        emulate_gs ? &empty_vertex_input
+                   : (!instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr);
+
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
-        .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
+        .pVertexInputState = stage3_vi,
         .pInputAssemblyState = &input_assembly,
         .pTessellationState = &tessellation_state,
         .pViewportState = &viewport_info,
@@ -433,6 +470,87 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+
+    if (emulate_gs) {
+        // Stage 1: Emulated ES (vertex-only, rasterizer discard, writes SSBO set 1 binding 0).
+        vk::PipelineShaderStageCreateInfo es_stage = {
+            .pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr,
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = modules[u32(Shader::SwStage::Vertex)],
+            .pName = "main",
+        };
+        const vk::PipelineInputAssemblyStateCreateInfo es_input_assembly = {
+            .topology = vk::PrimitiveTopology::ePointList,
+            .primitiveRestartEnable = VK_FALSE,
+        };
+        const vk::Viewport es_viewport = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+        const vk::Rect2D es_scissor = {{0, 0}, {1, 1}};
+        const vk::PipelineViewportStateCreateInfo es_viewport_info = {
+            .viewportCount = 1,
+            .pViewports = &es_viewport,
+            .scissorCount = 1,
+            .pScissors = &es_scissor,
+        };
+        const vk::PipelineRasterizationStateCreateInfo es_raster = {
+            .rasterizerDiscardEnable = VK_TRUE,
+            .polygonMode = vk::PolygonMode::eFill,
+            .lineWidth = 1.0f,
+        };
+        const vk::PipelineMultisampleStateCreateInfo es_multisample = {
+            .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        };
+        const vk::PipelineColorBlendStateCreateInfo es_blend = {};
+        const vk::PipelineRenderingCreateInfo es_rendering = {};
+        boost::container::static_vector<vk::DynamicState, 2> es_dyn_states;
+        if (instance.IsVertexInputDynamicState()) {
+            es_dyn_states.push_back(vk::DynamicState::eVertexInputEXT);
+        } else if (!sdata.vertex_bindings.empty()) {
+            es_dyn_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+        }
+        const vk::PipelineDynamicStateCreateInfo es_dyn_info = {
+            .dynamicStateCount = static_cast<u32>(es_dyn_states.size()),
+            .pDynamicStates = es_dyn_states.data(),
+        };
+        const vk::GraphicsPipelineCreateInfo es_pipe_info = {
+            .pNext = &es_rendering,
+            .stageCount = 1,
+            .pStages = &es_stage,
+            .pVertexInputState =
+                !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
+            .pInputAssemblyState = &es_input_assembly,
+            .pViewportState = &es_viewport_info,
+            .pRasterizationState = &es_raster,
+            .pMultisampleState = &es_multisample,
+            .pDepthStencilState = &depth_stencil_info,
+            .pColorBlendState = &es_blend,
+            .pDynamicState = es_dyn_states.empty() ? nullptr : &es_dyn_info,
+            .layout = *pipeline_layout,
+        };
+        auto [es_res, es_pipe] =
+            device.createGraphicsPipelineUnique(pipeline_cache, es_pipe_info);
+        ASSERT_MSG(es_res == vk::Result::eSuccess, "Failed to create emulated ES pipeline: {}",
+                   vk::to_string(es_res));
+        es_pipeline = std::move(es_pipe);
+        SetObjectName(device, *es_pipeline, "Emulated ES Pipeline {}", debug_str);
+
+        // Stage 2: Emulated Compute-GS.
+        vk::PipelineShaderStageCreateInfo gs_stage = {
+            .pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr,
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .module = modules[u32(Shader::SwStage::Geometry)],
+            .pName = "main",
+        };
+        const vk::ComputePipelineCreateInfo gs_pipe_info = {
+            .stage = gs_stage,
+            .layout = *pipeline_layout,
+        };
+        auto [gs_res, gs_pipe] =
+            device.createComputePipelineUnique(pipeline_cache, gs_pipe_info);
+        ASSERT_MSG(gs_res == vk::Result::eSuccess,
+                   "Failed to create emulated GS compute pipeline: {}", vk::to_string(gs_res));
+        gs_compute_pipeline = std::move(gs_pipe);
+        SetObjectName(device, *gs_compute_pipeline, "Emulated GS Compute Pipeline {}", debug_str);
+    }
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;
@@ -502,7 +620,10 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         if (!stage) {
             continue;
         }
-        const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
+        const auto stage_bit =
+            (key.emulate_gs && stage->sw_stage == Shader::SwStage::Geometry)
+                ? vk::ShaderStageFlagBits::eCompute
+                : LogicalStageToStageBit[u32(stage->sw_stage)];
         for (const auto& buffer : stage->buffers) {
             const auto sharp =
                 preloading ? AmdGpu::Buffer{}

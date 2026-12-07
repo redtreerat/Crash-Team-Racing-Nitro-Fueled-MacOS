@@ -355,49 +355,39 @@ struct MacEngineBuildView: View {
                         ? "Self-Contained App Bundle (All Dependencies Built-In)"
                         : (store.envStatus.isBundledRuntime ? "Bundled Engine" : "External Source Checkout")
                 )
-                LabeledContent("Host OS", value: "macOS \(store.envStatus.macOSVersionString) (\(store.envStatus.isAppleSilicon ? "Apple Silicon arm64" : "Intel x86_64"))")
-                HStack {
-                    Text("Rosetta 2 (x86_64 + AVX)")
-                    Spacer()
-                    if store.envStatus.rosettaInstalled {
-                        Text("Installed & Ready")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button(store.isInstallingRosetta ? "Installing…" : "Install Rosetta 2") {
-                            store.installRosetta()
-                        }
-                        .controlSize(.small)
-                        .disabled(store.isInstallingRosetta)
-                    }
+                LabeledContent(
+                    "Host OS",
+                    value: "macOS \(store.envStatus.macOSVersionString) (\(store.envStatus.isSupportedNativeHost ? "Apple Silicon arm64 — Native" : "Unsupported — Requires Native Apple Silicon"))"
+                )
+                LabeledContent("CPU Execution Backend", value: "Native Apple Silicon (arm64 MAP_JIT — Zero Rosetta 2)")
+                LabeledContent(
+                    "sacredfire Runtime (Native arm64)",
+                    value: (store.envStatus.isBundledRuntime && store.envStatus.arm64SacredfireBinaryPath != nil)
+                        ? "Built Into App (Native arm64 + SDL3/FFmpeg/Vulkan/Zydis)"
+                        : (store.envStatus.arm64SacredfireBinaryPath ?? "Not built yet")
+                )
+                if !store.envStatus.arm64CpuFeaturesReport.isEmpty {
+                    LabeledContent("Native arm64 JIT Check", value: "\(store.envStatus.arm64CpuFeaturesReport) (Zero Rosetta 2)")
                 }
                 LabeledContent(
-                    "KosmicKrisp Vulkan 1.4 ICD",
+                    "KosmicKrisp Vulkan 1.4 (arm64)",
                     value: store.envStatus.isBundledKosmicKrisp
-                        ? "Built Into App (Mesa KosmicKrisp)"
-                        : (store.envStatus.kosmicKrispICDPath ?? "Not detected yet")
+                        ? "Built Into App (Mesa KosmicKrisp arm64)"
+                        : (store.envStatus.arm64KosmicKrispICDPath ?? "Install with: brew install mesa")
                 )
                 if !store.envStatus.isBundledKosmicKrisp {
-                    LabeledContent("MoltenVK Fallback ICD", value: store.envStatus.moltenVKICDPath ?? "Not detected")
+                    LabeledContent("MoltenVK Fallback ICD (arm64)", value: store.envStatus.moltenVKICDPath ?? "Not detected")
                 }
-                LabeledContent(
-                    "sacredfire Runtime (x86_64)",
-                    value: (store.envStatus.isBundledRuntime && store.envStatus.sacredfireBinaryPath != nil)
-                        ? "Built Into App (Relocated x86_64 + SDL3/FFmpeg/Vulkan)"
-                        : (store.envStatus.sacredfireBinaryPath ?? "Not built yet")
-                )
                 LabeledContent(
                     "Python 3 Runtime",
                     value: store.envStatus.isBundledPython
-                        ? "Built Into App (\(store.envStatus.pythonVersionString.isEmpty ? "Python 3.12" : store.envStatus.pythonVersionString))"
+                        ? "Built Into App (\(store.envStatus.pythonVersionString.isEmpty ? "Python 3.12 arm64" : store.envStatus.pythonVersionString))"
                         : (store.envStatus.pythonPath ?? "Not found")
                 )
                 LabeledContent(
                     "PS4 Symbol Table (aerolib)",
                     value: store.envStatus.hasBundledAerolib ? "Built Into App (Offline Ready)" : "Fetched on First Launch"
                 )
-                if !store.envStatus.cpuFeaturesReport.isEmpty {
-                    LabeledContent("Guest CPU Check", value: store.envStatus.cpuFeaturesReport)
-                }
                 if store.envStatus.hasBuildSources {
                     LabeledContent("CMake / Ninja", value: "\(store.envStatus.cmakePath ?? "missing") / \(store.envStatus.ninjaPath ?? "missing")")
                 }
@@ -409,17 +399,17 @@ struct MacEngineBuildView: View {
                         Button {
                             store.buildMacRuntime(installDepsFirst: false)
                         } label: {
-                            Label("Build sacredfire (x86_64)", systemImage: "hammer.fill")
+                            Label("Build Native arm64 Runtime", systemImage: "cpu.fill")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(store.isBuildingEngine || store.isGameRunning)
+                        .disabled(store.isBuildingEngine || store.isGameRunning || !store.envStatus.isSupportedNativeHost)
 
                         Button {
                             store.buildMacRuntime(installDepsFirst: true)
                         } label: {
-                            Label("Bootstrap x86_64 Dependencies & KosmicKrisp", systemImage: "arrow.down.circle")
+                            Label("Bootstrap arm64 Deps", systemImage: "arrow.down.circle")
                         }
-                        .disabled(store.isBuildingEngine || store.isGameRunning)
+                        .disabled(store.isBuildingEngine || store.isGameRunning || !store.envStatus.isSupportedNativeHost)
 
                         Spacer()
 
@@ -428,9 +418,9 @@ struct MacEngineBuildView: View {
                         }
                     }
                 } header: {
-                    Text("Compile Native macOS x86_64 Runtime")
+                    Text("Compile Native Apple Silicon Runtime")
                 } footer: {
-                    Text("Compiles src/*.c (with compat_mac.h, pthread TCB slot rewriting, SIGBUS page-fault tracking, and elevated PS4 VM base) + gpu/libbbgpu.a against x86_64 SDL3/Vulkan for execution under Rosetta 2 with Mesa KosmicKrisp.")
+                    Text("Builds native arm64 libbbgpu.dylib (with ARM64 SRT walker), Mesa KosmicKrisp Vulkan 1.4, SDL3, runtime shims, and the Zydis-to-ARM64 MAP_JIT CPU backend into out/arm64/ — zero Rosetta 2.")
                 }
             } else {
                 Section {

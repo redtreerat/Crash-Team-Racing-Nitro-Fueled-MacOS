@@ -1,0 +1,589 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Crash Team Racing Nitro-Fueled (macOS)",
+  "repo": "redtreerat/Crash-Team-Racing-Nitro-Fueled-MacOS",
+  "system": {
+    "macos": {
+      "version": "26",
+      "graphics": {
+        "metal": "4",
+        "vulkan": "1.4"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your decrypted PS4 game folder (CUSA13795 or CUSA14876, v01.21 or Base v01.00)",
+      "help": "Dumped PS4 folder containing eboot.bin and sce_sys/param.sfo. If you pick the v01.00 base game here, also add your 01.21 update folder in Add-ons.",
+      "formats": [
+        { "type": "folder" }
+      ],
+      "check": {
+        "file": "eboot.bin",
+        "ids": ["CUSA13795", "CUSA14876"]
+      }
+    },
+    {
+      "id": "update",
+      "label": "Your decrypted PS4 01.21 update folder (only if your game folder is v01.00)",
+      "help": "Leave empty if your game folder already has the 01.21 update merged in.",
+      "role": "update",
+      "optional": true,
+      "formats": [
+        { "type": "folder" }
+      ],
+      "check": {
+        "file": "eboot.bin",
+        "ids": ["CUSA13795", "CUSA14876"]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "Crash Team Racing Nitro-Fueled.app",
+      "Crash Team Racing Nitro Fueled MacOS.app"
+    ],
+    "args": [
+      "--play",
+      "--game={input:game}",
+      "--update={input:update}",
+      "--data={data}"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Crash Team Racing Nitro-Fueled.app",
+      "Crash Team Racing Nitro Fueled MacOS.app"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}",
+      "--update={input:update}",
+      "--data={data}"
+    ],
+    "label": "Verifying PS4 dump and linking runtime",
+    "done": [
+      "{data}/out/boot-linked.bin",
+      "{data}/out/import_names.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{data}/bbport.ini" }
+      ],
+      "new": {
+        "fps_limit": "60",
+        "temporal": "fsr3",
+        "render_res": "1080",
+        "output_res": "1920x1080",
+        "aspect_ratio": "16:9",
+        "patch_60fps": "1",
+        "fsr3_sharpness": "0.30",
+        "framegen": "off"
+      }
+    },
+    {
+      "id": "launcher",
+      "format": "ini",
+      "file": [
+        { "path": "{data}/launcher.ini" }
+      ],
+      "new": {
+        "graphics_driver": "auto",
+        "present_mode": "Mailbox",
+        "dlc": "1"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/user/savedata",
+    "{data}/ryunet_online.key"
+  ],
+  "folders": {
+    "saves": [
+      { "path": "{data}/user/savedata" }
+    ],
+    "user": [
+      { "path": "{data}/user" }
+    ],
+    "logs": [
+      { "path": "{data}/logs", "if": "{data}/logs" },
+      { "path": "{data}" }
+    ],
+    "mods": [
+      { "path": "{data}/mods" }
+    ],
+    "dlc": [
+      { "path": "{data}/dlc" }
+    ]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "help": "Place loose-file mods inside this folder.",
+      "open": "mods"
+    },
+    {
+      "id": "dlc",
+      "label": "Open DLC Folder",
+      "help": "Place your PS4 add-on .pkg entitlement files here.",
+      "open": "dlc"
+    },
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "help": "Your CTR Nitro-Fueled save data.",
+      "open": "saves"
+    },
+    {
+      "id": "cache",
+      "label": "Clear Shader Cache",
+      "help": "Removes compiled Vulkan/Metal shaders. Useful if graphics look wrong after an update.",
+      "clear": "user/cache"
+    }
+  ],
+  "exit_codes": {
+    "2": "Your CTR Nitro-Fueled game folder failed verification. Re-select your decrypted v01.21 dump (CUSA13795 or CUSA14876) in Easy Setup.",
+    "15": "ok",
+    "130": "ok",
+    "143": "ok"
+  },
+  "groups": [
+    {
+      "id": "Advanced",
+      "advanced": true
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Window Mode",
+      "help": "Start fullscreen or in a desktop window. Big Picture mode defaults to fullscreen until changed here.",
+      "group": "Display",
+      "choices": [
+        { "label": "Windowed", "set": { "fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "fullscreen": "1" } }
+      ],
+      "defaults": { "fullscreen": "0" }
+    },
+    {
+      "id": "render_res",
+      "label": "Internal Resolution",
+      "help": "Scene rendering resolution. 1080p is Base PS4 native; 1440p and above use the PS4 Pro path.",
+      "group": "Display",
+      "choices": [
+        { "label": "480p (Performance)", "set": { "render_res": "480" } },
+        { "label": "720p (HD)", "set": { "render_res": "720" } },
+        { "label": "1080p (Base PS4 Native)", "set": { "render_res": "1080" } },
+        { "label": "1440p (PS4 Pro)", "set": { "render_res": "1440" } },
+        { "label": "1620p (PS4 Pro High)", "set": { "render_res": "1620" } },
+        { "label": "2160p (4K UHD)", "set": { "render_res": "2160" } }
+      ],
+      "defaults": { "render_res": "1080" }
+    },
+    {
+      "id": "output_res",
+      "label": "Output Resolution",
+      "help": "Target presentation resolution. Pick a 21:9 or 32:9 size when using an ultrawide aspect ratio.",
+      "group": "Display",
+      "choices": [
+        { "label": "1280x720 (16:9)", "set": { "output_res": "1280x720" } },
+        { "label": "1920x1080 (16:9)", "set": { "output_res": "1920x1080" } },
+        { "label": "2560x1440 (16:9)", "set": { "output_res": "2560x1440" } },
+        { "label": "3840x2160 (16:9 4K)", "set": { "output_res": "3840x2160" } },
+        { "label": "2560x1080 (21:9 UltraWide)", "set": { "output_res": "2560x1080" } },
+        { "label": "3440x1440 (21:9 UltraWide)", "set": { "output_res": "3440x1440" } },
+        { "label": "5120x1440 (32:9 Super UltraWide)", "set": { "output_res": "5120x1440" } }
+      ],
+      "defaults": { "output_res": "1920x1080" }
+    },
+    {
+      "id": "aspect_ratio",
+      "label": "Aspect Ratio",
+      "help": "Native 16:9 widescreen, or patched 21:9 / 32:9 ultrawide HUD and camera.",
+      "group": "Display",
+      "choices": [
+        { "label": "16:9 (Standard)", "set": { "aspect_ratio": "16:9" } },
+        { "label": "21:9 (UltraWide)", "set": { "aspect_ratio": "21:9" } },
+        { "label": "32:9 (Super UltraWide)", "set": { "aspect_ratio": "32:9" } }
+      ],
+      "defaults": { "aspect_ratio": "16:9" }
+    },
+    {
+      "id": "patch_60fps",
+      "label": "60 FPS Unlock Patch",
+      "help": "Lifts the PS4 30 FPS cap. Keep Off for the original 30 FPS console pacing.",
+      "group": "Display",
+      "choices": [
+        { "label": "On (60 FPS)", "set": { "patch_60fps": "1" } },
+        { "label": "Off (30 FPS Console)", "set": { "patch_60fps": "0" } }
+      ],
+      "defaults": { "patch_60fps": "1" }
+    },
+    {
+      "id": "fps_limit",
+      "label": "Frame Rate Limit",
+      "help": "Maximum frames per second. Match your display refresh rate or choose 60 FPS.",
+      "group": "Display",
+      "choices": [
+        { "label": "30 FPS", "set": { "fps_limit": "30" } },
+        { "label": "60 FPS", "set": { "fps_limit": "60" } },
+        { "label": "90 FPS", "set": { "fps_limit": "90" } },
+        { "label": "120 FPS (ProMotion)", "set": { "fps_limit": "120" } },
+        { "label": "144 FPS", "set": { "fps_limit": "144" } },
+        { "label": "240 FPS", "set": { "fps_limit": "240" } },
+        { "label": "Uncapped", "set": { "fps_limit": "0" } }
+      ],
+      "defaults": { "fps_limit": "60" }
+    },
+    {
+      "id": "show_fps",
+      "label": "Show FPS Overlay",
+      "help": "Displays the live frame rate counter in the corner of the window.",
+      "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "show_fps": "0" } },
+        { "label": "On", "set": { "show_fps": "1" } }
+      ],
+      "defaults": { "show_fps": "0" }
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaling & Anti-Aliasing",
+      "help": "AMD FSR 3.1 provides temporal anti-aliasing and upscaling on Apple Silicon.",
+      "group": "Upscaling & Performance",
+      "choices": [
+        { "label": "AMD FSR 3.1 (Recommended)", "set": { "temporal": "fsr3" } },
+        { "label": "AMD FSR 1.0 (Spatial)", "set": { "temporal": "fsr1" } },
+        { "label": "Off", "set": { "temporal": "off" } }
+      ],
+      "defaults": { "temporal": "fsr3" }
+    },
+    {
+      "id": "fsr3_sharpness",
+      "label": "FSR Sharpness",
+      "help": "Sharpening strength when AMD FSR 3.1 upscaling is enabled.",
+      "group": "Upscaling & Performance",
+      "slider": {
+        "key": "fsr3_sharpness",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.05,
+        "format": "%.2f"
+      },
+      "defaults": { "fsr3_sharpness": "0.30" },
+      "when": { "temporal": "fsr3" }
+    },
+    {
+      "id": "framegen",
+      "label": "AMD FSR 3.1 Frame Generation",
+      "help": "Doubles output frame rate with interpolated frames.",
+      "group": "Upscaling & Performance",
+      "choices": [
+        { "label": "Off", "set": { "framegen": "off" } },
+        { "label": "On (FSR 3.1)", "set": { "framegen": "fsr3" } }
+      ],
+      "defaults": { "framegen": "off" }
+    },
+    {
+      "id": "present_mode",
+      "label": "Vulkan Present Mode",
+      "help": "Mailbox offers low-latency triple buffering; FIFO enforces strict VSync.",
+      "in": "launcher",
+      "group": "Upscaling & Performance",
+      "choices": [
+        { "label": "Mailbox (Recommended)", "set": { "present_mode": "Mailbox" } },
+        { "label": "FIFO (Strict VSync)", "set": { "present_mode": "Fifo" } },
+        { "label": "FIFO Relaxed", "set": { "present_mode": "FifoRelaxed" } },
+        { "label": "Immediate (Uncapped)", "set": { "present_mode": "Immediate" } }
+      ],
+      "defaults": { "present_mode": "Mailbox" }
+    },
+    {
+      "id": "graphics_driver",
+      "label": "macOS Vulkan Driver",
+      "help": "Mesa KosmicKrisp translates Vulkan 1.4 onto Metal 4 on macOS 26+ and is required for full rendering.",
+      "in": "launcher",
+      "group": "Upscaling & Performance",
+      "choices": [
+        { "label": "Automatic (KosmicKrisp)", "set": { "graphics_driver": "auto" } },
+        { "label": "Mesa KosmicKrisp (Metal 4)", "set": { "graphics_driver": "kosmickrisp" } },
+        { "label": "MoltenVK (Compatibility Fallback)", "set": { "graphics_driver": "moltenvk" } }
+      ],
+      "defaults": { "graphics_driver": "auto" }
+    },
+    {
+      "id": "async_pipelines",
+      "label": "Async Shader Compilation",
+      "help": "Compiles Vulkan pipelines asynchronously to reduce race stutter at the cost of brief pop-in.",
+      "group": "Upscaling & Performance",
+      "choices": [
+        { "label": "Off", "set": { "async_pipelines": "0" } },
+        { "label": "On", "set": { "async_pipelines": "1" } }
+      ],
+      "defaults": { "async_pipelines": "0" }
+    },
+    {
+      "id": "skip_intro",
+      "label": "Skip Startup Intros",
+      "help": "Skips publisher logos and boots straight to the title screen.",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "Off", "set": { "skip_intro": "0" } },
+        { "label": "On", "set": { "skip_intro": "1" } }
+      ],
+      "defaults": { "skip_intro": "0" }
+    },
+    {
+      "id": "effect_motion_blur",
+      "label": "Motion Blur",
+      "help": "Camera and per-object speed blur during races.",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "On", "set": { "effect_motion_blur": "1", "patch_no_motion_blur": "0" } },
+        { "label": "Off", "set": { "effect_motion_blur": "0", "patch_no_motion_blur": "1" } }
+      ],
+      "defaults": { "effect_motion_blur": "1", "patch_no_motion_blur": "0" }
+    },
+    {
+      "id": "effect_chromatic_aberration",
+      "label": "Chromatic Aberration",
+      "help": "Lens color fringe post-processing effect.",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "On", "set": { "effect_chromatic_aberration": "1" } },
+        { "label": "Off", "set": { "effect_chromatic_aberration": "0" } }
+      ],
+      "defaults": { "effect_chromatic_aberration": "1" }
+    },
+    {
+      "id": "effect_dof",
+      "label": "Depth of Field",
+      "help": "Background blur in cutscenes and victory podiums.",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "On", "set": { "effect_dof": "1" } },
+        { "label": "Off", "set": { "effect_dof": "0" } }
+      ],
+      "defaults": { "effect_dof": "1" }
+    },
+    {
+      "id": "effect_ssao",
+      "label": "Ambient Occlusion (SSAO)",
+      "help": "Contact shading in track and kart crevices.",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "On", "set": { "effect_ssao": "1" } },
+        { "label": "Off", "set": { "effect_ssao": "0" } }
+      ],
+      "defaults": { "effect_ssao": "1" }
+    },
+    {
+      "id": "effect_game_aa",
+      "label": "Built-in Anti-Aliasing",
+      "help": "CTR's own post-process anti-aliasing pass.",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "On", "set": { "effect_game_aa": "1" } },
+        { "label": "Off", "set": { "effect_game_aa": "0" } }
+      ],
+      "defaults": { "effect_game_aa": "1" }
+    },
+    {
+      "id": "effect_dynamic_shadows",
+      "label": "Dynamic Light Shadows",
+      "help": "Shadows cast by dynamic track lights.",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "On", "set": { "effect_dynamic_shadows": "1" } },
+        { "label": "Off", "set": { "effect_dynamic_shadows": "0" } }
+      ],
+      "defaults": { "effect_dynamic_shadows": "1" }
+    },
+    {
+      "id": "language",
+      "label": "Game Language",
+      "help": "In-game audio and text language (supported languages depend on CUSA13795 Americas vs CUSA14876 Europe).",
+      "in": "launcher",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "English (US)", "set": { "language": "1" } },
+        { "label": "English (UK / Europe)", "set": { "language": "18" } },
+        { "label": "Spanish (Latin America)", "set": { "language": "20" } },
+        { "label": "Spanish (Spain)", "set": { "language": "3" } },
+        { "label": "French", "set": { "language": "2" } },
+        { "label": "Portuguese (Brazil)", "set": { "language": "17" } },
+        { "label": "German", "set": { "language": "4" } },
+        { "label": "Italian", "set": { "language": "5" } },
+        { "label": "Arabic", "set": { "language": "21" } }
+      ],
+      "defaults": { "language": "1" }
+    },
+    {
+      "id": "dlc",
+      "label": "DLC Entitlements",
+      "help": "Report PS4 add-on .pkg files placed in the DLC folder as installed.",
+      "in": "launcher",
+      "group": "Effects & Gameplay",
+      "choices": [
+        { "label": "Enabled", "set": { "dlc": "1" } },
+        { "label": "Disabled", "set": { "dlc": "0" } }
+      ],
+      "defaults": { "dlc": "1" }
+    },
+    {
+      "id": "pad_deadzone",
+      "label": "Analog Stick Inner Deadzone",
+      "help": "Center deadzone fraction for SDL3 controllers.",
+      "in": "launcher",
+      "group": "Controls",
+      "slider": {
+        "key": "pad_deadzone",
+        "min": 0.0,
+        "max": 0.4,
+        "step": 0.01,
+        "format": "%.2f"
+      },
+      "defaults": { "pad_deadzone": "0.12" }
+    },
+    {
+      "id": "pad_deadzone_outer",
+      "label": "Analog Stick Outer Deadzone",
+      "help": "Outer saturation threshold for SDL3 controllers.",
+      "in": "launcher",
+      "group": "Controls",
+      "slider": {
+        "key": "pad_deadzone_outer",
+        "min": 0.7,
+        "max": 1.0,
+        "step": 0.01,
+        "format": "%.2f"
+      },
+      "defaults": { "pad_deadzone_outer": "0.95" }
+    },
+    {
+      "id": "pad_center_cal",
+      "label": "Auto Stick Center Calibration",
+      "help": "Automatically calibrates controller stick neutral position on launch.",
+      "in": "launcher",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "pad_center_cal": "1" } },
+        { "label": "Off", "set": { "pad_center_cal": "0" } }
+      ],
+      "defaults": { "pad_center_cal": "1" }
+    },
+    {
+      "id": "keyboard_bindings",
+      "label": "Keyboard Controls",
+      "help": "Customize keyboard keys mapped to PS4 controller buttons in bbport.ini.",
+      "group": "Controls",
+      "bindings": {
+        "separator": ",",
+        "max": 4,
+        "names": {
+          "Shift": "Left Shift",
+          "Ctrl": "Left Ctrl",
+          "Alt": "Left Alt"
+        },
+        "actions": [
+          { "label": "Accelerate / Cross", "key": "key.cross" },
+          { "label": "Use Item / Circle", "key": "key.circle" },
+          { "label": "Brake / Square", "key": "key.square" },
+          { "label": "Camera / Triangle", "key": "key.triangle" },
+          { "label": "Hop & Drift Left (L1)", "key": "key.l1" },
+          { "label": "Hop & Drift Right (R1)", "key": "key.r1" },
+          { "label": "Look Back (L2)", "key": "key.l2" },
+          { "label": "Rear View / R2", "key": "key.r2" },
+          { "label": "Steer Up", "key": "key.move_up" },
+          { "label": "Steer Down", "key": "key.move_down" },
+          { "label": "Steer Left", "key": "key.move_left" },
+          { "label": "Steer Right", "key": "key.move_right" },
+          { "label": "Pause / Options", "key": "key.options" },
+          { "label": "Touchpad", "key": "key.touchpad" }
+        ]
+      },
+      "defaults": {
+        "key.cross": "Space",
+        "key.circle": "Left Shift",
+        "key.square": "E",
+        "key.triangle": "Q",
+        "key.l1": "1",
+        "key.r1": "3",
+        "key.l2": "R",
+        "key.r2": "F",
+        "key.move_up": "W",
+        "key.move_down": "S",
+        "key.move_left": "A",
+        "key.move_right": "D",
+        "key.options": "Return",
+        "key.touchpad": "Tab"
+      }
+    },
+    {
+      "id": "model_lod",
+      "label": "Model LOD Bias",
+      "help": "Adjusts character and kart level-of-detail distance. Negative values increase detail.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "-2 (Highest Detail)", "set": { "model_lod": "-2" } },
+        { "label": "-1 (Higher Detail)", "set": { "model_lod": "-1" } },
+        { "label": "0 (Console Default)", "set": { "model_lod": "0" } },
+        { "label": "+1 (Lower Detail)", "set": { "model_lod": "1" } },
+        { "label": "+2 (Lowest Detail)", "set": { "model_lod": "2" } }
+      ],
+      "defaults": { "model_lod": "0" }
+    },
+    {
+      "id": "effect_ssr",
+      "label": "Screen-Space Reflections",
+      "help": "Experimental reflections not enabled on console.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Off", "set": { "effect_ssr": "0" } },
+        { "label": "On (Experimental)", "set": { "effect_ssr": "1" } }
+      ],
+      "defaults": { "effect_ssr": "0" }
+    },
+    {
+      "id": "patch_pro_1080p",
+      "label": "PS4 Pro 1080p Patch",
+      "help": "Forces the PS4 Pro 1080p executable patch.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Off", "set": { "patch_pro_1080p": "0" } },
+        { "label": "On", "set": { "patch_pro_1080p": "1" } }
+      ],
+      "defaults": { "patch_pro_1080p": "0" }
+    },
+    {
+      "id": "debug_camera",
+      "label": "Free Camera (Cross + L3)",
+      "help": "Enables the developer fly-around camera toggle.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Off", "set": { "debug_camera": "0" } },
+        { "label": "On", "set": { "debug_camera": "1" } }
+      ],
+      "defaults": { "debug_camera": "0" }
+    },
+    {
+      "id": "save_log",
+      "label": "Detailed Frame Logs",
+      "help": "Writes timestamped per-run logs and frame timing CSVs into the logs folder.",
+      "in": "launcher",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Off", "set": { "save_log": "0" } },
+        { "label": "On", "set": { "save_log": "1" } }
+      ],
+      "defaults": { "save_log": "0" }
+    }
+  ]
+}

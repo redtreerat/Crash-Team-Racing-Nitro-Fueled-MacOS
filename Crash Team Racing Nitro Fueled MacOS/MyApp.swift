@@ -1,8 +1,18 @@
+import Foundation
 import SwiftUI
 
 @main
+enum AppEntryPoint {
+    static func main() {
+        if let exitCode = RecompLauncherCLI.runIfRequested(arguments: CommandLine.arguments) {
+            Foundation.exit(exitCode)
+        }
+        MyApp.main()
+    }
+}
+
 struct MyApp: App {
-    @State private var store = LauncherStore()
+    @State private var store = LauncherStore(dataRootOverride: RecompLauncherCLI.cliDataRootOverride)
 
     var body: some Scene {
         WindowGroup("CTR Nitro-Fueled") {

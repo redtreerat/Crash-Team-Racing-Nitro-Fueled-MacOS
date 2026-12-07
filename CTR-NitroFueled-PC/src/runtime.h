@@ -18,11 +18,16 @@ uint32_t runtime_thread_tcb_offset(void);
 #endif
 #include <setjmp.h>
 #endif
+#include "guest_cpu.h"
 /* Recovery point for speculative guest memory reads on this thread (probe.c fault handler). */
 extern __thread sigjmp_buf *runtime_fault_recover;
 /* Restarts the game (in-game settings menu, render resolution change). */
 void runtime_restart(void);
+#if defined(__x86_64__) || defined(_M_X64)
 #define ABI __attribute__((sysv_abi))
+#else
+#define ABI
+#endif
 typedef void (ABI *GuestCallback)(void);
 void runtime_start(uint64_t capabilities);
 uintptr_t runtime_resolve(const char *name, int is_data);
@@ -97,8 +102,34 @@ uintptr_t runtime_kernel_resolve(const char *name);
 void runtime_kernel_thread_exit(void);
 uintptr_t runtime_file_resolve(const char *name);
 uintptr_t runtime_services_resolve(const char *name);
-/* SacredFire: online play (runtime_net.c); answers nothing unless BB_ONLINE_SERVER is set. */
-uintptr_t runtime_net_resolve(const char *name);
+/* OCTR / RyuNET online play hooks */
+void runtime_np_set_title(const char *title_id);
+void runtime_party_server_init(void);
+int runtime_party_server_enabled(void);
+int runtime_party_server_create(const char *sid);
+int runtime_party_server_join(const char *sid);
+int runtime_party_server_promote(const char *successor);
+void runtime_party_server_tick(void);
+void runtime_party_server_defer_promote(const char *successor);
+void runtime_party_server_matchmaking(int i_am_host, const char *host_name);
+void runtime_party_server_matchmaking_leave(int keep_party);
+int runtime_party_hosting(void);
+int runtime_online_party_active(void);
+int runtime_public_found_room(void);
+const char *runtime_file_progress_dir(void);
+int runtime_online_mode_race_running(void);
+void runtime_room_mode_hosting(void);
+void runtime_room_mode_joined(const char *session_id);
+void runtime_room_mode_left(void);
+void runtime_room_mode_host_name(char out[24]);
+int runtime_room_mode_race_frozen(void);
+void runtime_public_itemless_reset(void);
+void runtime_public_itemless_abort_queue(void);
+void runtime_public_itemless_guest_left(const char *session_id);
+size_t runtime_elimination_net_send(const char *peer, uint8_t *out, uint64_t now);
+int runtime_elimination_net_receive(const char *peer, const uint8_t *in, size_t len, uint64_t now);
+void runtime_ranked_start(void);
+int runtime_replay_playing(void);
 void runtime_file_report(void);
 void runtime_file_configure(const char *app0, const char *user);
 int runtime_file_mount(const char *guest, const char *host);

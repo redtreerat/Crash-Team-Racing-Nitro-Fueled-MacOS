@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <magic_enum/magic_enum.hpp>
+
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
@@ -254,7 +257,12 @@ void MarkReadConstBufferSharpSources(const SharpReference& sharp) {
         if (!source) {
             continue;
         }
-        ASSERT(IsSharpSource(source));
+        if (!IsSharpSource(source)) {
+            LOG_WARNING(Render_Recompiler,
+                        "Unrecognized sharp source instruction {} for dword {}, skipping",
+                        magic_enum::enum_name(source->GetOpcode()), i);
+            continue;
+        }
         if (source->GetOpcode() == IR::Opcode::ReadConstBuffer) {
             auto flags = source->Flags<IR::BufferInstInfo>();
             flags.sharp_source.Assign(1u);
@@ -271,22 +279,18 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
     // Gather V# dwords
     vsharp.num_dwords = handle->NumArgs();
     for (size_t i = 0; i < handle->NumArgs(); ++i) {
-        vsharp.dwords[i] = handle->Arg(i);
-        if (auto* inst = vsharp.dwords[i].TryInst();
-            inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
-            vsharp.dwords[i] = inst->Arg(0);
-        }
+        vsharp.dwords[i] = UnwrapReadFirstLane(handle->Arg(i));
     }
 
     // Attempt to "see through" various V# access patterns and have binding reproduce them
     if (auto [dword0, found] = CheckInlineCbufPattern(vsharp.dwords[0]); found) {
         vsharp.post_op = SharpFetchPostOp::OffsetByProgramBase;
-        vsharp.dwords[0] = dword0;
+        vsharp.dwords[0] = UnwrapReadFirstLane(dword0);
         vsharp.dwords[1] = IR::Value{0U};
-    } else if (auto [dword1, mask, found] = CheckStridePatchPattern(handle->Arg(1)); found) {
+    } else if (auto [dword1, mask, found] = CheckStridePatchPattern(vsharp.dwords[1]); found) {
         vsharp.post_op = SharpFetchPostOp::BitwiseOrDw1WithImm;
         vsharp.post_op_data.dw1_mask = mask;
-        vsharp.dwords[1] = dword1;
+        vsharp.dwords[1] = UnwrapReadFirstLane(dword1);
     }
 
     MarkReadConstBufferSharpSources(vsharp);
@@ -301,11 +305,11 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
     // Gather T# dwords
     IR::Inst* tsharp_low = image_handle->Arg(0).Inst();
     for (size_t i = 0; i < tsharp_low->NumArgs(); ++i) {
-        tsharp.dwords[tsharp.num_dwords++] = tsharp_low->Arg(i);
+        tsharp.dwords[tsharp.num_dwords++] = UnwrapReadFirstLane(tsharp_low->Arg(i));
     }
     if (auto tsharp_high = image_handle->Arg(1).TryInst()) {
         for (size_t i = 0; i < tsharp_high->NumArgs(); ++i) {
-            tsharp.dwords[tsharp.num_dwords++] = tsharp_high->Arg(i);
+            tsharp.dwords[tsharp.num_dwords++] = UnwrapReadFirstLane(tsharp_high->Arg(i));
         }
     }
 
@@ -313,8 +317,8 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
             CheckCubeTo2DArrayPattern(tsharp.dwords[3], tsharp.dwords[4]);
         found) {
         tsharp.post_op = SharpFetchPostOp::ConvertCubeTo2DArray;
-        tsharp.dwords[3] = tsharp_dw3;
-        tsharp.dwords[4] = tsharp_dw4;
+        tsharp.dwords[3] = UnwrapReadFirstLane(tsharp_dw3);
+        tsharp.dwords[4] = UnwrapReadFirstLane(tsharp_dw4);
     }
 
     MarkReadConstBufferSharpSources(tsharp);
@@ -327,24 +331,24 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
     const IR::Inst* sampler = inst.Arg(1).Inst();
     auto& ssharp = resource.sharps[1];
     for (size_t i = 0; i < sampler->NumArgs(); ++i) {
-        ssharp.dwords[ssharp.num_dwords++] = sampler->Arg(i);
+        ssharp.dwords[ssharp.num_dwords++] = UnwrapReadFirstLane(sampler->Arg(i));
     }
     if (auto [ssharp_dw0, tsharp_dw3, found] = CheckDisableAnisoLod0Pattern(ssharp.dwords[0]);
         found) {
         ssharp.post_op = SharpFetchPostOp::DisableAnisoIfSingleLod;
-        ssharp.post_op_data.lod_prod = tsharp_dw3;
-        ssharp.dwords[0] = ssharp_dw0;
+        ssharp.post_op_data.lod_prod = UnwrapReadFirstLane(tsharp_dw3);
+        ssharp.dwords[0] = UnwrapReadFirstLane(ssharp_dw0);
     } else if (auto [ssharp_dw0, found] = CheckForceClampToWrapPattern(ssharp.dwords[0]); found) {
         ssharp.post_op = SharpFetchPostOp::ForceRepeatXyzClamp;
-        ssharp.dwords[0] = ssharp_dw0;
+        ssharp.dwords[0] = UnwrapReadFirstLane(ssharp_dw0);
     } else if (auto [ssharp_dw0, found] = CheckForceClampToLastTexelPattern(ssharp.dwords[0]);
                found) {
         ssharp.post_op = SharpFetchPostOp::ForceLastTexelXyClamp;
-        ssharp.dwords[0] = ssharp_dw0;
+        ssharp.dwords[0] = UnwrapReadFirstLane(ssharp_dw0);
     } else if (auto [ssharp_dw0, found] = CheckClearAnisoRatioAndThresholdPattern(ssharp.dwords[0]);
                found) {
         ssharp.post_op = SharpFetchPostOp::ClearAnisoRatioAndThreshold;
-        ssharp.dwords[0] = ssharp_dw0;
+        ssharp.dwords[0] = UnwrapReadFirstLane(ssharp_dw0);
     }
 
     MarkReadConstBufferSharpSources(ssharp);

@@ -41,9 +41,17 @@ struct PlaySectionView: View {
                             .padding(.vertical, 3)
                             .background(.orange.opacity(0.2), in: Capsule())
                             .foregroundStyle(.orange)
+                        if store.isOnlineEnabled {
+                            Label("RyuNET Online", systemImage: "globe")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.green.opacity(0.2), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
                     }
 
-                    Text("Rosetta 2 x86_64 PS4 Guest Runtime • Mesa KosmicKrisp Vulkan 1.4 on Metal 4")
+                    Text("Native Apple Silicon arm64 JIT Runtime • Mesa KosmicKrisp Vulkan 1.4 on Metal 4")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
 
@@ -87,17 +95,7 @@ struct PlaySectionView: View {
                         .glassEffectID("primaryAction", in: heroNamespace)
                     }
 
-                    if !store.envStatus.rosettaInstalled {
-                        Button {
-                            store.installRosetta()
-                        } label: {
-                            Label(store.isInstallingRosetta ? "Installing Rosetta 2…" : "Install Rosetta 2", systemImage: "arrow.down.circle.fill")
-                        }
-                        .buttonStyle(.glass)
-                        .disabled(store.isInstallingRosetta)
-                    }
-
-                    if store.envStatus.sacredfireBinaryPath == nil {
+                    if store.envStatus.arm64SacredfireBinaryPath == nil {
                         Button {
                             store.selectedSection = .engine
                         } label: {
@@ -136,38 +134,39 @@ struct PlaySectionView: View {
     }
 
     private var readinessGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 12)], spacing: 12) {
+        let activeKKICD = store.envStatus.arm64KosmicKrispICDPath
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 12)], spacing: 12) {
             StatusBadgeCard(
-                title: "Rosetta 2 + AVX",
-                detail: store.envStatus.rosettaInstalled
-                    ? "Active (macOS \(store.envStatus.macOSVersionString))"
-                    : "Not installed",
-                icon: "cpu",
-                isReady: store.envStatus.rosettaInstalled && store.envStatus.supportsAVXUnderRosetta
+                title: "Apple Silicon Native",
+                detail: !store.envStatus.isSupportedNativeHost
+                    ? "Requires Native Apple Silicon (No Rosetta 2)"
+                    : (store.envStatus.arm64SacredfireBinaryPath != nil
+                        ? "arm64 MAP_JIT (Zero Rosetta 2)"
+                        : "Native arm64 not built yet"),
+                icon: "cpu.fill",
+                isReady: store.envStatus.isSupportedNativeHost && store.envStatus.arm64SacredfireBinaryPath != nil
             )
 
             StatusBadgeCard(
                 title: "Vulkan on Metal",
                 detail: store.envStatus.isBundledKosmicKrisp
-                    ? "KosmicKrisp Built-In (Metal 4)"
-                    : (store.envStatus.kosmicKrispICDPath != nil
-                        ? "KosmicKrisp Ready (Metal 4)"
-                        : (store.envStatus.moltenVKICDPath != nil ? "MoltenVK Fallback Found" : "ICD Not Installed Yet")),
+                    ? "KosmicKrisp arm64 Built-In"
+                    : (activeKKICD != nil
+                        ? "KosmicKrisp arm64 Ready"
+                        : (store.envStatus.moltenVKICDPath != nil ? "MoltenVK arm64 Fallback" : "ICD Not Installed Yet")),
                 icon: "sparkles.tv",
-                isReady: store.envStatus.kosmicKrispICDPath != nil || store.envStatus.moltenVKICDPath != nil
+                isReady: activeKKICD != nil || store.envStatus.moltenVKICDPath != nil
             )
 
             StatusBadgeCard(
                 title: "SacredFire Runtime",
                 detail: store.envStatus.isFullySelfContained
-                    ? "All Dependencies Built-In"
-                    : (store.envStatus.isBundledRuntime && store.envStatus.sacredfireBinaryPath != nil
-                        ? "Bundled (x86_64)"
-                        : (store.envStatus.sacredfireBinaryPath != nil
-                            ? URL(fileURLWithPath: store.envStatus.sacredfireBinaryPath ?? "").lastPathComponent
-                            : "Needs x86_64 Compile")),
+                    ? "All arm64 Dependencies Built-In"
+                    : (store.envStatus.arm64SacredfireBinaryPath != nil
+                        ? "Native arm64 (sacredfire)"
+                        : "Needs arm64 Compile"),
                 icon: "gearshape.2.fill",
-                isReady: store.envStatus.sacredfireBinaryPath != nil && store.envStatus.pythonPath != nil
+                isReady: store.envStatus.arm64SacredfireBinaryPath != nil && store.envStatus.pythonPath != nil
             )
 
             StatusBadgeCard(
@@ -652,7 +651,7 @@ struct GraphicsSectionView: View {
                 ))
             }
 
-            Section("Language & Private Online Server") {
+            Section("Language") {
                 Picker("Game Audio & Text Language", selection: Binding(
                     get: { store.effectiveGameLanguageCode() },
                     set: {
@@ -664,33 +663,360 @@ struct GraphicsSectionView: View {
                         Text(lang.label).tag(lang.value)
                     }
                 }
-
-                TextField("Private Online Server Host (optional)", text: Binding(
-                    get: { store.gameIni.string("online_server") },
-                    set: {
-                        if $0.trimmingCharacters(in: .whitespaces).isEmpty {
-                            store.gameIni.erase("online_server")
-                        } else {
-                            store.gameIni.set("online_server", $0.trimmingCharacters(in: .whitespaces))
-                        }
-                        store.saveGameIni()
-                    }
-                ))
-
-                TextField("Online Player Nickname (online_id)", text: Binding(
-                    get: { store.gameIni.string("online_id") },
-                    set: {
-                        if $0.trimmingCharacters(in: .whitespaces).isEmpty {
-                            store.gameIni.erase("online_id")
-                        } else {
-                            store.gameIni.set("online_id", $0.trimmingCharacters(in: .whitespaces))
-                        }
-                        store.saveGameIni()
-                    }
-                ))
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+// MARK: - Online (RyuNET) Tab
+
+struct OnlineSectionView: View {
+    @Bindable var store: LauncherStore
+
+    var body: some View {
+        let nickCheck = store.onlineNicknameValidation
+        let onlineOn = store.isOnlineEnabled
+
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { store.gameIni.bool("online", default: false) },
+                    set: { enabled in
+                        store.gameIni.setBool("online", enabled)
+                        store.gameIni.setBool("patch_online_key", enabled)
+                        store.saveGameIni()
+                        store.reloadPatches()
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Enable Online Multiplayer (RyuNET)")
+                            .font(.headline)
+                        Text("Connects to OCTR / RyuNET for Online Matchmaking, Private Rooms, Friends, and the Pit Stop.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("RyuNET Online Mode")
+            }
+
+            Section("Player Identity") {
+                HStack(spacing: 8) {
+                    TextField("Online Nickname (3–16 characters)", text: Binding(
+                        get: { store.effectiveOnlineNickname },
+                        set: { raw in
+                            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if cleaned.isEmpty {
+                                store.gameIni.erase("online_name")
+                                store.gameIni.erase("online_id")
+                            } else {
+                                store.gameIni.set("online_name", cleaned)
+                                store.gameIni.erase("online_id")
+                            }
+                            store.saveGameIni()
+                            store.checkOnlineNicknameAvailability(debounced: true)
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+
+                    Button {
+                        store.checkOnlineNicknameAvailability()
+                    } label: {
+                        if store.isCheckingOnlineNick {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label("Check", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(!nickCheck.isValid || store.isCheckingOnlineNick)
+                    .help("Verify nickname availability and ownership on \(store.effectiveOnlineServer)")
+                }
+
+                if !nickCheck.isValid {
+                    HStack(spacing: 8) {
+                        Image(systemName: onlineOn ? "exclamationmark.triangle.fill" : "info.circle")
+                            .foregroundStyle(onlineOn ? Color.orange : Color.secondary)
+                        Text(nickCheck.message)
+                            .font(.caption)
+                            .foregroundStyle(onlineOn ? Color.orange : Color.secondary)
+                    }
+                } else {
+                    nicknameAvailabilityView
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Account Recovery Key (ryunet_online.key)")
+                            .font(.callout)
+                        Text(store.onlineKeyExists
+                             ? "Present — stored in your data folder to protect your nickname."
+                             : "Will be created automatically on your first online launch.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Import Key…") {
+                        store.importOnlineKey()
+                    }
+                    .help("Import an existing 64-character ryunet_online.key from another PC or installation")
+                    Button("Reveal in Finder") {
+                        store.revealOnlineKeyInFinder()
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("RyuNET Account Sign-In & Recovery")
+                                .font(.callout)
+                            Text("Link this Mac to your RyuNET web / Discord / Steam account, or recover a linked nickname.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if store.isDeviceLoginRunning {
+                            Button("Cancel") {
+                                store.cancelRyuNetDeviceLogin()
+                            }
+                        } else {
+                            Button("Sign in / Recover…") {
+                                store.startRyuNetDeviceLogin()
+                            }
+                        }
+                    }
+
+                    if !store.deviceLoginStatus.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            if store.isDeviceLoginRunning {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: store.deviceLoginError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                    .foregroundStyle(store.deviceLoginError ? Color.orange : Color.green)
+                            }
+                            Text(store.deviceLoginStatus)
+                                .font(.caption)
+                                .foregroundStyle(store.deviceLoginError ? Color.orange : Color.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+
+            Section("RyuNET Server") {
+                TextField("Server Host", text: Binding(
+                    get: { store.gameIni.string("online_server") },
+                    set: { raw in
+                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty {
+                            store.gameIni.erase("online_server")
+                        } else {
+                            store.gameIni.set("online_server", trimmed)
+                        }
+                        store.saveGameIni()
+                        store.checkOnlineNicknameAvailability(debounced: true)
+                    }
+                ), prompt: Text(OnlineNicknameValidator.defaultServer))
+
+                TextField("HTTP Port", text: Binding(
+                    get: { store.gameIni.string("online_http_port") },
+                    set: { raw in
+                        let digits = raw.filter(\.isNumber)
+                        if digits.isEmpty {
+                            store.gameIni.erase("online_http_port")
+                        } else {
+                            store.gameIni.set("online_http_port", digits)
+                        }
+                        store.saveGameIni()
+                        store.checkOnlineNicknameAvailability(debounced: true)
+                    }
+                ), prompt: Text(OnlineNicknameValidator.defaultHTTPPort))
+
+                HStack(spacing: 12) {
+                    Button {
+                        store.testRyuNetConnection()
+                    } label: {
+                        if store.isTestingOnline {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Testing...")
+                            }
+                        } else {
+                            Label("Test Connection", systemImage: "network")
+                        }
+                    }
+                    .disabled(store.isTestingOnline)
+
+                    Button("Reset to Default") {
+                        store.gameIni.erase("online_server")
+                        store.gameIni.erase("online_http_port")
+                        store.saveGameIni()
+                        store.onlineTestOK = nil
+                        store.onlineTestStatus = ""
+                    }
+
+                    Spacer()
+                }
+
+                if !store.onlineTestStatus.isEmpty {
+                    HStack(spacing: 8) {
+                        if let ok = store.onlineTestOK {
+                            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                .foregroundStyle(ok ? .green : .red)
+                        }
+                        Text(store.onlineTestStatus)
+                            .font(.caption)
+                            .foregroundStyle(store.onlineTestOK == false ? .red : .secondary)
+                    }
+                }
+            }
+
+            Section("Multiplayer & Pit Stop") {
+                Picker("Pit Stop Inventory", selection: Binding(
+                    get: {
+                        OnlineInventoryMode(rawValue: store.gameIni.string("online_inventory", default: "server").lowercased()) ?? .server
+                    },
+                    set: { mode in
+                        store.gameIni.set("online_inventory", mode.rawValue)
+                        store.saveGameIni()
+                    }
+                )) {
+                    ForEach(OnlineInventoryMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { store.gameIni.bool("party_server", default: true) },
+                    set: { enabled in
+                        store.gameIni.setBool("party_server", enabled)
+                        store.saveGameIni()
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Server-Backed Private Rooms")
+                        Text("Keeps private rooms synchronized via RyuNET when players join or disconnect.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                TextField("UPnP UDP Port (optional, blank = auto)", text: Binding(
+                    get: { store.gameIni.string("upnp_port") },
+                    set: { raw in
+                        let digits = raw.filter(\.isNumber)
+                        if digits.isEmpty {
+                            store.gameIni.erase("upnp_port")
+                        } else {
+                            store.gameIni.set("upnp_port", digits)
+                        }
+                        store.saveGameIni()
+                    }
+                ), prompt: Text("Auto"))
+            }
+
+            Section("Compatibility Notes") {
+                Label("Runs natively on Apple Silicon (arm64 JIT — zero Rosetta 2).", systemImage: "cpu")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Label("Automatically applies the RyuNET Demonware RSA-2048 patch (USA CUSA13795 & EU CUSA14876), server clock sync, and UDP NAT relay tunnel on launch.", systemImage: "lock.shield")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            if store.onlineNicknameValidation.isValid && store.onlineNickAvailability == .unchecked {
+                store.checkOnlineNicknameAvailability()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var nicknameAvailabilityView: some View {
+        switch store.onlineNickAvailability {
+        case .unchecked:
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.green)
+                Text("Valid RyuNET nickname format.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Checking '\(store.effectiveOnlineNickname)' on \(store.effectiveOnlineServer)...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .free(let host):
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.seal.fill")
+                    .foregroundStyle(Color.green)
+                Text("Available on \(host) — will be claimed automatically for this Mac when you launch online.")
+                    .font(.caption)
+                    .foregroundStyle(Color.green)
+            }
+        case .yours(let host, let linked, let discord, let keySwitched):
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "checkmark.seal.fill")
+                    .foregroundStyle(Color.green)
+                let recovered = keySwitched ? " (recovered from another saved key on this Mac)" : ""
+                let linkNote = linked ? (discord.isEmpty ? " • linked to account" : " • Discord: \(discord)") : ""
+                Text("Verified yours on \(host)\(recovered)\(linkNote).")
+                    .font(.caption)
+                    .foregroundStyle(Color.green)
+            }
+        case .taken(let host, let linked, _, _):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "xmark.octagon.fill")
+                        .foregroundStyle(Color.red)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("'\(store.effectiveOnlineNickname)' is already taken on \(host) by a different account key.")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.red)
+                        Text(linked
+                             ? "Pit Stop and Online Multiplayer will fail with HTTP 403 until you pick a different nickname, import your original ryunet_online.key, or use 'Sign in / Recover…' below."
+                             : "Pit Stop and Online Multiplayer will fail with HTTP 403 until you either choose a different available nickname, or click 'Import Key…' if you own this nickname on another PC.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(8)
+            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        case .reserved(let host), .invalid(let host):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Color.red)
+                Text("'\(store.effectiveOnlineNickname)' is not accepted by \(host) — choose a different nickname.")
+                    .font(.caption)
+                    .foregroundStyle(Color.red)
+            }
+        case .banned(let host, let reason):
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "hand.raised.fill")
+                    .foregroundStyle(Color.red)
+                Text("\(host) refused this account/Mac: \(reason)")
+                    .font(.caption)
+                    .foregroundStyle(Color.red)
+            }
+        case .unreachable(let host, let error):
+            HStack(spacing: 8) {
+                Image(systemName: "wifi.exclamationmark")
+                    .foregroundStyle(Color.orange)
+                Text("Could not check nickname on \(host): \(error)")
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+            }
+        }
     }
 }
 

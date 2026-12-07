@@ -4,6 +4,9 @@
 
 /* The settings menu of the GPU library restarts through probe.c, which tests do not link. */
 void runtime_restart(void) { abort(); }
+uintptr_t runtime_probe_image(uint64_t *size) { if (size) *size = 0; return 0; }
+void runtime_probe_read_image(uintptr_t a, void *d, uint64_t s) { (void)a; (void)d; (void)s; }
+int runtime_probe_write_image(uintptr_t a, const void *d, uint64_t s) { (void)a; (void)d; (void)s; return 0; }
 #include <assert.h>
 #include <pthread.h>
 #include <stdint.h>

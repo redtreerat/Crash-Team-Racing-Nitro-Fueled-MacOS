@@ -101,6 +101,7 @@ struct HwLocalRuntimeInfo {
 
 struct HwExportRuntimeInfo {
     u32 vertex_data_size;
+    bool emulate_gs{};
 
     bool operator==(const HwExportRuntimeInfo& other) const noexcept = default;
 };
@@ -167,6 +168,7 @@ struct HwGeometryRuntimeInfo {
     AmdGpu::GsScenario mode;
     std::span<const u32> vs_copy;
     u64 vs_copy_hash;
+    bool emulate_gs{};
 
     // sacredfire: every field the recompiler reads takes part. The ESGS item size
     // (in_vertex_data_size) decides which input vertex a ring slot belongs to
@@ -182,7 +184,7 @@ struct HwGeometryRuntimeInfo {
                out_vertex_data_size == other.out_vertex_data_size &&
                in_primitive == other.in_primitive &&
                std::ranges::equal(out_primitive, other.out_primitive) && mode == other.mode &&
-               vs_copy_hash == other.vs_copy_hash;
+               vs_copy_hash == other.vs_copy_hash && emulate_gs == other.emulate_gs;
     }
 };
 

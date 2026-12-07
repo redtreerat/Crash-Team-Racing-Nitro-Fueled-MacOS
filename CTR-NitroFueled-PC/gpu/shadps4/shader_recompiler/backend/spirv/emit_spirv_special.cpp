@@ -16,6 +16,29 @@ void EmitPrologue(EmitContext& ctx) {
         ctx.DefineWorkgroupIndex();
     }
     ctx.DefineBufferProperties();
+    if (ctx.IsEmulatedEs()) {
+        const Id p0 = ctx.OpLoad(
+            ctx.U32[4], ctx.OpAccessChain(ctx.esgs_params_ptr, ctx.esgs_params_buf,
+                                          ctx.u32_zero_value, ctx.u32_zero_value));
+        const Id p1 = ctx.OpLoad(
+            ctx.U32[4], ctx.OpAccessChain(ctx.esgs_params_ptr, ctx.esgs_params_buf,
+                                          ctx.u32_zero_value, ctx.u32_one_value));
+        const Id es_stride = ctx.OpCompositeExtract(ctx.U32[1], p0, 2u);
+        const Id vtx_bias = ctx.OpCompositeExtract(ctx.U32[1], p1, 0u);
+        const Id first_inst = ctx.OpCompositeExtract(ctx.U32[1], p1, 1u);
+        const Id inst_stride = ctx.OpCompositeExtract(ctx.U32[1], p1, 2u);
+        const Id max_verts = ctx.OpCompositeExtract(ctx.U32[1], p1, 3u);
+
+        const Id rel_vtx =
+            ctx.OpISub(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.vertex_index), vtx_bias);
+        const Id rel_inst =
+            ctx.OpISub(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.instance_id), first_inst);
+        const Id v_slot =
+            ctx.OpIAdd(ctx.U32[1], ctx.OpIMul(ctx.U32[1], rel_inst, inst_stride), rel_vtx);
+        const Id safe_slot = ctx.OpUMin(ctx.U32[1], v_slot, max_verts);
+        ctx.es_out_base = ctx.OpIMul(ctx.U32[1], safe_slot, es_stride);
+        ctx.OpStore(ctx.output_position, ctx.ConstF32(0.0f, 0.0f, 0.0f, 1.0f));
+    }
 }
 
 void ConvertDepthMode(EmitContext& ctx) {
@@ -218,10 +241,18 @@ void EmitDiscardCond(EmitContext& ctx, Id condition) {
 }
 
 void EmitEmitVertex(EmitContext& ctx) {
+    if (ctx.IsEmulatedGs()) {
+        ctx.OpFunctionCall(ctx.void_id, ctx.gs_emit_vertex_fn);
+        return;
+    }
     ctx.OpEmitVertex();
 }
 
 void EmitEmitPrimitive(EmitContext& ctx) {
+    if (ctx.IsEmulatedGs()) {
+        ctx.OpStore(ctx.gs_strip_len, ctx.u32_zero_value);
+        return;
+    }
     ctx.OpEndPrimitive();
 }
 

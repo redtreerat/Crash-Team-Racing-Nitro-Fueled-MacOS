@@ -17,7 +17,9 @@
 #include <ucontext.h>
 #include <unistd.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 
 namespace BbWriteLog {
 namespace {
@@ -117,6 +119,13 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
     // The loader passes EXCEPTION_POINTERS (see signal_context.cpp).
     const CONTEXT* c = static_cast<const EXCEPTION_POINTERS*>(ucontext)->ContextRecord;
     const std::uint64_t regs[] = {c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->R14, c->R15};
+#elif defined(__APPLE__) && defined(__aarch64__)
+    const auto* uc = static_cast<const ucontext_t*>(ucontext);
+    const auto& ss = uc->uc_mcontext->__ss;
+    const std::uint64_t regs[] = {std::uint64_t(ss.__x[0]), std::uint64_t(ss.__x[1]),
+                                  std::uint64_t(ss.__x[2]), std::uint64_t(ss.__x[3]),
+                                  std::uint64_t(ss.__x[4]), std::uint64_t(ss.__x[5]),
+                                  std::uint64_t(ss.__x[6]), std::uint64_t(ss.__x[7])};
 #elif defined(__APPLE__)
     const auto* uc = static_cast<const ucontext_t*>(ucontext);
     const auto& ss = uc->uc_mcontext->__ss;
