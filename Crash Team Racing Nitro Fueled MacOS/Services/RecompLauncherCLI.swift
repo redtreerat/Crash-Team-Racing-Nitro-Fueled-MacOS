@@ -92,10 +92,15 @@ nonisolated enum RecompLauncherCLI {
                 continue
             }
 
-            // Ignore macOS LaunchServices / Xcode runtime arguments
-            if arg.hasPrefix("-psn_") || arg == "-NSDocumentRevisionsDebugMode" || arg == "-ApplePersistenceIgnoreState" {
+            // Ignore macOS LaunchServices / Xcode runtime arguments. `-psn_<id>` is a single token;
+            // the NS/Apple user-default overrides may be followed by a value (e.g. `YES`).
+            if arg.hasPrefix("-psn_") {
                 index += 1
-                if arg != "-psn_" && !arg.hasPrefix("-psn_") && index < arguments.count && !arguments[index].hasPrefix("-") {
+                continue
+            }
+            if arg == "-NSDocumentRevisionsDebugMode" || arg == "-ApplePersistenceIgnoreState" {
+                index += 1
+                if index < arguments.count && !arguments[index].hasPrefix("-") {
                     index += 1
                 }
                 continue
@@ -112,7 +117,7 @@ nonisolated enum RecompLauncherCLI {
                     result.mode = .play
                 }
                 index += 1
-            } else if let value = optionValue(arg, prefix: "--game=", next: arguments, index: &index) {
+            } else if let value = optionValue(arg, prefix: "--game=", index: &index) {
                 result.gamePath = value
                 if result.mode == nil {
                     result.mode = .play
@@ -123,12 +128,12 @@ nonisolated enum RecompLauncherCLI {
                     result.mode = .play
                 }
                 index += 2
-            } else if let value = optionValue(arg, prefix: "--update=", next: arguments, index: &index) {
+            } else if let value = optionValue(arg, prefix: "--update=", index: &index) {
                 result.updatePath = value
             } else if arg == "--update", index + 1 < arguments.count {
                 result.updatePath = arguments[index + 1]
                 index += 2
-            } else if let value = optionValue(arg, prefix: "--data=", next: arguments, index: &index) {
+            } else if let value = optionValue(arg, prefix: "--data=", index: &index) {
                 result.dataPath = value
             } else if arg == "--data", index + 1 < arguments.count {
                 result.dataPath = arguments[index + 1]
@@ -141,10 +146,10 @@ nonisolated enum RecompLauncherCLI {
         return result
     }
 
+    /// Parses `--name=value` style options. Advances `index` past the token when it matches.
     private static func optionValue(
         _ arg: String,
         prefix: String,
-        next: [String],
         index: inout Int
     ) -> String? {
         guard arg.hasPrefix(prefix) else { return nil }
@@ -314,7 +319,7 @@ nonisolated enum RecompLauncherCLI {
         }
 
         let pyEnv: [String: String] = [
-            "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": LauncherDefaults.childProcessPATH,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -453,11 +458,11 @@ nonisolated enum RecompLauncherCLI {
 
         var gameIniDirty = false
         if gameIni.string("fps_limit").isEmpty {
-            gameIni.set("fps_limit", "60")
+            gameIni.set("fps_limit", LauncherDefaults.fpsLimit)
             gameIniDirty = true
         }
         if gameIni.string("temporal").isEmpty {
-            gameIni.set("temporal", "fsr3")
+            gameIni.set("temporal", LauncherDefaults.temporalUpscaler)
             gameIniDirty = true
         }
         if gameIniDirty {
@@ -468,7 +473,7 @@ nonisolated enum RecompLauncherCLI {
             launcherIni.set("graphics_driver", GraphicsDriverChoice.automatic.rawValue)
         }
         if launcherIni.string("present_mode").isEmpty {
-            launcherIni.set("present_mode", "Mailbox")
+            launcherIni.set("present_mode", LauncherDefaults.presentMode)
         }
 
         // Resolve effective game directory (using merged-game from --prepare when present)
@@ -519,11 +524,13 @@ nonisolated enum RecompLauncherCLI {
             ? savedLanguage
             : (isEuropean ? "18" : "1")
 
-        let renderRes = gameIni.string("render_res", default: "1080")
+        let renderRes = gameIni.string("render_res", default: LauncherDefaults.renderResolution)
+        let unlockedFPS = gameIni.bool("unlocked_fps", default: false)
+        let effectivePresentMode = launcherIni.string("present_mode", default: LauncherDefaults.presentMode)
         let driverChoice = GraphicsDriverChoice(rawValue: launcherIni.string("graphics_driver", default: "auto")) ?? .automatic
 
         var env: [String: String] = [
-            "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": LauncherDefaults.childProcessPATH,
             "BB_ARCH": "arm64",
             "BB_GAME_DIR": gameURL.path,
             "BB_DATA_DIR": dataRoot.path,
@@ -535,7 +542,8 @@ nonisolated enum RecompLauncherCLI {
             "BB_MODS_CONFIG": dataRoot.appendingPathComponent("mods.json").path,
             "BB_NEO": renderRes != "1080" ? "1" : "0",
             "BB_LANGUAGE": effectiveLanguage,
-            "BB_PRESENT_MODE": launcherIni.string("present_mode", default: "Mailbox"),
+            "BB_PRESENT_MODE": effectivePresentMode,
+            "BB_UNLOCKED_FPS": unlockedFPS ? "1" : "0",
             "BB_MENU_LANGUAGE": "en",
             "BB_DLC": launcherIni.bool("dlc", default: true) ? "1" : "0",
             "BB_DLC_DISABLED": launcherIni.string("dlc_disabled"),
@@ -718,15 +726,17 @@ nonisolated enum RecompLauncherCLI {
         }
         try fm.createDirectory(at: tempTarget, withIntermediateDirectories: true)
 
-        var allEntries: [(source: URL, relativePath: String)] = []
-        for source in sources {
-            allEntries.append(contentsOf: LauncherStore.collectLayoutFiles(in: source))
-        }
+        // Deduplicate overlapping base/update entries so replaced files aren't linked or copied twice.
+        let allEntries = LauncherStore.deduplicatedLayoutEntries(for: sources)
 
+        var createdDirs: Set<String> = [tempTarget.path]
         let total = max(1, allEntries.count)
         for (index, item) in allEntries.enumerated() {
             let dest = tempTarget.appendingPathComponent(item.relativePath)
-            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let destDir = dest.deletingLastPathComponent()
+            if createdDirs.insert(destDir.path).inserted {
+                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            }
             if fm.fileExists(atPath: dest.path) {
                 try fm.removeItem(at: dest)
             }

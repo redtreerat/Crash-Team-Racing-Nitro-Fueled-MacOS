@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #ifdef __APPLE__
+#include <chrono>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
+#include <thread>
 #endif
 #include <limits>
 #include "common/assert.h"
@@ -159,14 +161,30 @@ void Swapchain::SetHDR(bool hdr) {
 
 void Swapchain::WaitForFrameSlot() {
 #ifdef __APPLE__
-    if (frame_index < present_complete_fences.size() && present_complete_pending[frame_index]) {
+    // Wait for any pending present-blit submissions on this swapchain before vkAcquireNextImageKHR.
+    // CAMetalLayer can recycle drawables out of frame_index order (e.g. 0, 1, 0), and KosmicKrisp's
+    // WSI acquire resets/re-records the returned image's internal blit command buffer immediately.
+    // On Metal 4, the fence (MTLSharedEvent) signals in hardware slightly before Apple's
+    // com.Metal4.CompletionQueue finishes returnCommandBufferStorage:. Ensure at least 2 ms have
+    // elapsed since present submission (0 ms overhead on normal 60/120 Hz frames >= 8.3 ms).
+    constexpr auto kMinPresentCooldown = std::chrono::milliseconds(2);
+    for (std::size_t i = 0; i < present_complete_fences.size(); ++i) {
+        if (!present_complete_pending[i]) {
+            continue;
+        }
         const auto wait_res = instance.GetDevice().waitForFences(
-            present_complete_fences[frame_index], vk::True, std::numeric_limits<u64>::max());
+            present_complete_fences[i], vk::True, std::numeric_limits<u64>::max());
         if (wait_res != vk::Result::eSuccess) {
             LOG_WARNING(Render_Vulkan, "Swapchain present fence wait returned {}",
                         vk::to_string(wait_res));
         }
-        present_complete_pending[frame_index] = false;
+        if (i < present_submitted_at.size()) {
+            const auto elapsed = std::chrono::steady_clock::now() - present_submitted_at[i];
+            if (elapsed < kMinPresentCooldown) {
+                std::this_thread::sleep_for(kMinPresentCooldown - elapsed);
+            }
+        }
+        present_complete_pending[i] = false;
     }
 #endif
 }
@@ -220,6 +238,7 @@ bool Swapchain::Present() {
             if (instance.GetPresentQueue().submit(
                     0, nullptr, present_complete_fences[frame_index]) == vk::Result::eSuccess) {
                 present_complete_pending[frame_index] = true;
+                present_submitted_at[frame_index] = std::chrono::steady_clock::now();
             }
         }
     }
@@ -269,36 +288,102 @@ void Swapchain::FindPresentFormat() {
     UNREACHABLE_MSG("Unable to find required swapchain format!");
 }
 
+vk::PresentModeKHR Swapchain::ResolvePresentMode(
+    const std::vector<vk::PresentModeKHR>& modes) const {
+    const auto has = [&](vk::PresentModeKHR m) {
+        return std::ranges::find(modes, m) != modes.cend();
+    };
+    const auto& settings = BbSettings::Get();
+    const bool unlocked = settings.unlocked_fps.load(std::memory_order_relaxed);
+    const int fps_limit = settings.fps_limit.load(std::memory_order_relaxed);
+
+    const auto requested_mode = EmulatorSettings.GetPresentMode();
+
+#ifdef __APPLE__
+    // On macOS (especially 120 Hz ProMotion Retina displays), Immediate disables
+    // CAMetalLayer.displaySyncEnabled, causing severe tearing and refresh flicker.
+    // Fifo syncs cleanly to the display's full native refresh rate (120 Hz+ on ProMotion)
+    // with zero tearing; only use Immediate if the user explicitly requested it.
+    (void)unlocked;
+    (void)fps_limit;
+    if (requested_mode == "Immediate" && has(vk::PresentModeKHR::eImmediate)) {
+        return vk::PresentModeKHR::eImmediate;
+    }
+    if (requested_mode == "FifoRelaxed" && has(vk::PresentModeKHR::eFifoRelaxed)) {
+        return vk::PresentModeKHR::eFifoRelaxed;
+    }
+    if (requested_mode == "Mailbox" && has(vk::PresentModeKHR::eMailbox)) {
+        return vk::PresentModeKHR::eMailbox;
+    }
+    return vk::PresentModeKHR::eFifo;
+#else
+    // Unlocked frame rate mode bypasses display VSync via Immediate presentation when supported.
+    if (unlocked) {
+        if (has(vk::PresentModeKHR::eImmediate)) {
+            return vk::PresentModeKHR::eImmediate;
+        }
+        if (has(vk::PresentModeKHR::eMailbox)) {
+            return vk::PresentModeKHR::eMailbox;
+        }
+        return vk::PresentModeKHR::eFifo;
+    }
+
+    vk::PresentModeKHR desired = vk::PresentModeKHR::eMailbox;
+    if (requested_mode == "Mailbox") {
+        desired = vk::PresentModeKHR::eMailbox;
+    } else if (requested_mode == "Fifo") {
+        desired = vk::PresentModeKHR::eFifo;
+    } else if (requested_mode == "FifoRelaxed") {
+        desired = vk::PresentModeKHR::eFifoRelaxed;
+    } else if (requested_mode == "Immediate") {
+        desired = vk::PresentModeKHR::eImmediate;
+    } else {
+        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.", requested_mode);
+        desired = vk::PresentModeKHR::eMailbox;
+    }
+
+    if (has(desired)) {
+        return desired;
+    }
+    if (desired == vk::PresentModeKHR::eMailbox && fps_limit == 0 &&
+        has(vk::PresentModeKHR::eImmediate)) {
+        return vk::PresentModeKHR::eImmediate;
+    }
+    return vk::PresentModeKHR::eFifo;
+#endif
+}
+
+bool Swapchain::NeedsPresentModeChange() const {
+    if (available_present_modes.empty() || !IsPresentable()) {
+        return false;
+    }
+    return ResolvePresentMode(available_present_modes) != present_mode;
+}
+
 void Swapchain::FindPresentMode() {
     const auto [modes_result, modes] =
         instance.GetPhysicalDevice().getSurfacePresentModesKHR(surface);
     if (modes_result != vk::Result::eSuccess) {
         LOG_ERROR(Render, "Failed to query available present modes, falling back to Fifo as "
                           "guaranteed supported option.");
+        available_present_modes.clear();
         present_mode = vk::PresentModeKHR::eFifo;
         return;
     }
 
+    available_present_modes = modes;
+    const vk::PresentModeKHR resolved = ResolvePresentMode(modes);
     const auto requested_mode = EmulatorSettings.GetPresentMode();
-    if (requested_mode == "Mailbox") {
-        present_mode = vk::PresentModeKHR::eMailbox;
-    } else if (requested_mode == "Fifo") {
-        present_mode = vk::PresentModeKHR::eFifo;
-    } else if (requested_mode == "Immediate") {
-        present_mode = vk::PresentModeKHR::eImmediate;
-    } else {
-        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.",
-                  EmulatorSettings.GetPresentMode());
-        present_mode = vk::PresentModeKHR::eMailbox;
-    }
-
-    if (std::ranges::find(modes, present_mode) == modes.cend()) {
-        // FIFO is guaranteed to be supported by the Vulkan spec.
-        constexpr auto fallback = vk::PresentModeKHR::eFifo;
+    const bool unlocked = BbSettings::Get().unlocked_fps.load(std::memory_order_relaxed);
+    if (unlocked) {
+        std::printf("Swapchain: Unlocked frame rate mode -> present mode %s\n",
+                    vk::to_string(resolved).c_str());
+        std::fflush(stdout);
+    } else if (vk::to_string(resolved) != requested_mode) {
         LOG_WARNING(Render, "Requested present mode {} is not supported, falling back to {}.",
-                    vk::to_string(present_mode), vk::to_string(fallback));
-        present_mode = fallback;
+                    requested_mode, vk::to_string(resolved));
     }
+    present_mode = resolved;
 }
 
 void Swapchain::SetSurfaceProperties() {
@@ -343,6 +428,13 @@ void Swapchain::Destroy() {
         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
                     vk::to_string(wait_result));
     }
+#ifdef __APPLE__
+    // KosmicKrisp's waitIdle() waits on MTLSharedEvent, which signals before Apple's
+    // com.Metal4.CompletionQueue finishes returnCommandBufferStorage: and releasing
+    // IOGPUMetalResources. Give the completion queue time to drain before tearing down
+    // swapchain images, views, and internal WSI command allocators.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
 
     for (auto& image_view : images_view) {
         device.destroyImageView(image_view);
@@ -382,6 +474,7 @@ void Swapchain::Destroy() {
     }
     present_complete_fences.clear();
     present_complete_pending.clear();
+    present_submitted_at.clear();
 #endif
 
     image_acquired.clear();
@@ -414,6 +507,7 @@ void Swapchain::RefreshSemaphores() {
 #ifdef __APPLE__
     present_complete_fences.resize(image_count);
     present_complete_pending.assign(image_count, false);
+    present_submitted_at.assign(image_count, std::chrono::steady_clock::time_point::min());
     for (u32 i = 0; i < image_count; ++i) {
         auto [fence_result, fence] = device.createFence({});
         ASSERT_MSG(fence_result == vk::Result::eSuccess,

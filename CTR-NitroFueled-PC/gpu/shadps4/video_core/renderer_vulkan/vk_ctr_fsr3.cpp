@@ -310,7 +310,11 @@ vk::Format Linear(vk::Format format) {
 CtrFsr3::CtrFsr3(const Instance& instance_, Scheduler& scheduler_,
                  VideoCore::TextureCache& texture_cache_, Runtime& runtime_)
     : instance{instance_}, scheduler{scheduler_}, texture_cache{texture_cache_},
-      runtime{runtime_}, fsr4{instance_, scheduler_} {}
+      runtime{runtime_},
+#ifdef __APPLE__
+      metalfx{instance_},
+#endif
+      fsr4{instance_, scheduler_} {}
 
 CtrFsr3::~CtrFsr3() {
     if (fsr4_preload_thread.joinable()) {
@@ -324,7 +328,17 @@ CtrFsr3::~CtrFsr3() {
 bool CtrFsr3::Enabled() const {
     const int temporal = BbSettings::Get().temporal;
     return !failed && (temporal == BbSettings::TemporalFsr3 || temporal == BbSettings::TemporalDlss ||
-                         temporal == BbSettings::TemporalFsr4);
+                         temporal == BbSettings::TemporalFsr4
+#ifdef __APPLE__
+                         || temporal == BbSettings::TemporalMetalFx ||
+                         temporal == BbSettings::TemporalMetalFxSpatial
+#endif
+                      );
+}
+
+bool CtrFsr3::UsesTemporalJitter() const {
+    const int temporal = BbSettings::Get().temporal;
+    return Enabled() && temporal != BbSettings::TemporalMetalFxSpatial;
 }
 
 void CtrFsr3::OnGBufferPass(VideoCore::ImageId depth, VideoCore::ImageId velocity_,
@@ -347,7 +361,7 @@ void CtrFsr3::OnCameraConstants(const float* data) {
 
 void CtrFsr3::OnFrameEnd() {
     frame_jitter = jitter;
-    if (!Enabled()) {
+    if (!UsesTemporalJitter()) {
         jitter = {};
         reset = true;
         return;
@@ -360,7 +374,7 @@ void CtrFsr3::OnFrameEnd() {
 }
 
 std::array<float, 2> CtrFsr3::DrawJitter(VideoCore::ImageId depth, bool full_screen) const {
-    if (full_screen || !depth || depth != scene_depth || !Enabled()) {
+    if (full_screen || !depth || depth != scene_depth || !UsesTemporalJitter()) {
         return {};
     }
     return jitter;
@@ -634,7 +648,7 @@ bool CtrFsr3::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, vk::Format format) {
     }
     make(output_image, nullptr, format, ow, oh,
          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-             vk::ImageUsageFlagBits::eTransferSrc,
+             vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
          &list, vk::ImageCreateFlagBits::eMutableFormat);
     {
         const vk::ImageViewUsageCreateInfo storage{.usage = vk::ImageUsageFlagBits::eStorage};
@@ -757,6 +771,60 @@ vk::ImageView CtrFsr3::Upscale(VideoCore::ImageId source_id, vk::Format view_for
         reset = true;
         return {};
     }
+#ifdef __APPLE__
+    // Apple MetalFX Spatial needs only the finished color frame (no depth/motion vectors and
+    // works even on menus/loading screens when upscaling).
+    if (BbSettings::Get().temporal == BbSettings::TemporalMetalFxSpatial && !metalfx_failed &&
+        source_id && metalfx.IsAvailable(MetalFxUpscaler::Mode::Spatial)) {
+        auto& source = texture_cache.GetImage(source_id);
+        const u32 w = source.info.size.width, h = source.info.size.height;
+        const vk::Format frame_format = Linear(source.info.pixel_format);
+        if (out.width >= w && out.height >= h && w * 4 >= out.width &&
+            std::abs(double(w) / h - double(out.width) / out.height) <= 0.02 &&
+            (frame_format == vk::Format::eR8G8B8A8Unorm ||
+             frame_format == vk::Format::eB8G8R8A8Unorm)) {
+            scheduler.EndRendering();
+            if (EnsureResources(w, h, out.width, out.height, frame_format)) {
+                if (last_metalfx_mode != 2) {
+                    last_metalfx_mode = 2;
+                    reset = true;
+                    std::printf("Upscaling: Apple MetalFX Spatial (%ux%u -> %ux%u)\n", w, h,
+                                out.width, out.height);
+                    std::fflush(stdout);
+                }
+                runtime.Transit(&source, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                vk::PipelineStageFlagBits2::eTransfer,
+                                vk::AccessFlagBits2::eTransferRead);
+                runtime.FlushBarriers();
+                const MetalFxUpscaler::DispatchParams mfx_params{
+                    .mode = MetalFxUpscaler::Mode::Spatial,
+                    .color_image = source.GetImage(),
+                    .color_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    .output_image = vk::Image(output_image),
+                    .format = frame_format,
+                    .render_width = w,
+                    .render_height = h,
+                    .output_width = out.width,
+                    .output_height = out.height,
+                };
+                if (metalfx.Upscale(scheduler, mfx_params)) {
+                    scheduler.GetDynamicState().Invalidate();
+                    reset = false;
+                    if (last_skip) {
+                        last_skip = nullptr;
+                        std::printf("MetalFX Spatial: upscaling again\n");
+                    }
+                    layout = vk::ImageLayout::eGeneral;
+                    return OutputView(view_format, mapping);
+                }
+                metalfx_failed = true;
+                std::printf("MetalFX Spatial: failed (%s); falling back to FSR 3\n",
+                            metalfx.Problem().c_str());
+                std::fflush(stdout);
+            }
+        }
+    }
+#endif
     if (!scene || !source_id || !scene_depth || !velocity) {
         Skip("no 3D scene this frame");
         return {};
@@ -865,7 +933,10 @@ vk::ImageView CtrFsr3::Upscale(VideoCore::ImageId source_id, vk::Format view_for
     runtime.Transit(&vel, vk::ImageLayout::eShaderReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
-    const auto cmdbuf = scheduler.CommandBuffer();
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
+    auto cmdbuf = scheduler.CommandBuffer();
 
     // 1. Inputs: sample 0 of the depth and the motion.
     const int dump_frame = DumpFrame();
@@ -1026,6 +1097,71 @@ vk::ImageView CtrFsr3::Upscale(VideoCore::ImageId source_id, vk::Format view_for
         }
     }
 
+#ifdef __APPLE__
+    encode_lock.unlock();
+    // 1b. Apple MetalFX Temporal: native Apple Silicon temporal upscaling/AA using CTR's
+    // color, R32F depth, RG16F motion vectors, and Halton sub-pixel jitter.
+    const bool want_metalfx_temporal =
+        BbSettings::Get().temporal == BbSettings::TemporalMetalFx && !metalfx_failed;
+    if (want_metalfx_temporal) {
+        if (metalfx.IsAvailable(MetalFxUpscaler::Mode::Temporal)) {
+            if (last_metalfx_mode != 1) {
+                last_metalfx_mode = 1;
+                reset = true;
+                std::printf("Temporal upscaling: Apple MetalFX Temporal\n");
+                std::fflush(stdout);
+            }
+            const float sign = std::getenv("BB_METALFX_JITTER_FLIP") ? -1.0f : 1.0f;
+            const bool depth_reversed = std::getenv("BB_FSR3_DEPTH_INVERTED") != nullptr;
+            const MetalFxUpscaler::DispatchParams mfx_params{
+                .mode = MetalFxUpscaler::Mode::Temporal,
+                .color_image = source.GetImage(),
+                .color_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .depth_image = vk::Image(depth_image),
+                .motion_image = vk::Image(motion_image),
+                .output_image = vk::Image(output_image),
+                .format = frame_format,
+                .render_width = w,
+                .render_height = h,
+                .output_width = out.width,
+                .output_height = out.height,
+                .jitter_x = sign * frame_jitter[0],
+                .jitter_y = sign * frame_jitter[1],
+                .depth_reversed = depth_reversed,
+                .reset = reset,
+            };
+            if (metalfx.Upscale(scheduler, mfx_params)) {
+                scheduler.GetDynamicState().Invalidate();
+                reset = false;
+                if (last_skip) {
+                    last_skip = nullptr;
+                    std::printf("MetalFX Temporal: upscaling again\n");
+                }
+                layout = vk::ImageLayout::eGeneral;
+                return OutputView(view_format, mapping);
+            }
+            metalfx_failed = true;
+            last_metalfx_mode = 0;
+            std::printf("MetalFX Temporal: failed (%s); falling back to FSR 3\n",
+                        metalfx.Problem().c_str());
+            std::fflush(stdout);
+        } else if (!metalfx_warned) {
+            metalfx_warned = true;
+            std::printf("MetalFX: not available (%s); FSR 3 instead\n",
+                        metalfx.Problem().c_str());
+            std::fflush(stdout);
+        }
+    } else if (last_metalfx_mode != 0 &&
+               BbSettings::Get().temporal != BbSettings::TemporalMetalFxSpatial) {
+        last_metalfx_mode = 0;
+        reset = true;
+    }
+#endif
+
+#ifdef __APPLE__
+    encode_lock = scheduler.LockDirectEncode();
+    cmdbuf = scheduler.CommandBuffer();
+#endif
     // 2. DLSS: its inputs in shader-read layout, the output in General.
     if (use_dlss) {
         const auto transition = [&](vk::Image image, vk::ImageLayout from, vk::ImageLayout to) {

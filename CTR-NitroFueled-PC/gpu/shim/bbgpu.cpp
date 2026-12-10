@@ -292,9 +292,8 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     std::thread gpu_init_thread([&gpu_init_done] {
         Common::SetCurrentThreadName("bb:gpu-init");
         Core::Loader::SymbolsResolver resolver;
-        // GnmDriver creates the presenter that the VideoOut present thread uses.
+        // GnmDriver creates the presenter and warms the shader cache while Thread 0 pumps events.
         Libraries::GnmDriver::RegisterLib(&resolver);
-        Libraries::VideoOut::RegisterLib(&resolver);
         gpu_init_done.store(true, std::memory_order_release);
     });
     while (!gpu_init_done.load(std::memory_order_acquire)) {
@@ -306,7 +305,22 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         SDL_Delay(2);
     }
     gpu_init_thread.join();
+    // Show the window (and initiate fullscreen if configured) and pump initial Cocoa resize events
+    // BEFORE VideoOut::RegisterLib starts PresentThread/SwapThread, so SwapThread never presents
+    // to a hidden CAMetalLayer or races with SDL_ShowWindow.
     window->Reveal();
+    for (int i = 0; i < 5; ++i) {
+        if (!window->PollEvents()) {
+            LOG_INFO(Frontend, "Window closed by user during window reveal");
+            std::fflush(stdout);
+            std::_Exit(0);
+        }
+        SDL_Delay(2);
+    }
+    {
+        Core::Loader::SymbolsResolver vo_resolver;
+        Libraries::VideoOut::RegisterLib(&vo_resolver);
+    }
     return 0;
 #else
     g_window_thread = std::thread([title, width, height, icon] {

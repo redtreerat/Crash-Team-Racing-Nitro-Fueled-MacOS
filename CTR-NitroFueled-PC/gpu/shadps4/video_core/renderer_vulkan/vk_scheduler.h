@@ -994,7 +994,7 @@ public:
     /// Will be run when submitting or calling PopPendingOperations.
     void DeferOperation(Common::UniqueFunction<void>&& func) {
         std::unique_lock lk(pending_ops_mutex);
-        pending_ops.emplace(std::move(func), CurrentTick());
+        pending_ops.emplace_back(PendingOp{std::move(func), CurrentTick()});
         num_pending_ops.fetch_add(1, std::memory_order_release);
     }
 
@@ -1008,7 +1008,22 @@ public:
         priority_pending_ops_cv.notify_one();
     }
 
+#ifdef __APPLE__
+    /// On macOS/KosmicKrisp (Metal 4 / AGXMetalG17X), IOGPUResourceList is not safe under
+    /// concurrent command encoding (vkCmdBeginRendering / vkCmdBlitImage / vkAcquireNextImageKHR)
+    /// across threads. submit_mutex is recursive on Apple so callers holding it during direct
+    /// encoding can safely Flush() or render overlays without self-deadlock.
+    static std::recursive_mutex submit_mutex;
+
+    /// Drains deferred recording BEFORE acquiring submit_mutex so RecorderThread cannot deadlock
+    /// waiting on submit_mutex while SyncRecording() waits for RecorderThread.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> LockDirectEncode() {
+        SyncRecording();
+        return std::unique_lock<std::recursive_mutex>{submit_mutex};
+    }
+#else
     static std::mutex submit_mutex;
+#endif
 
 private:
     static constexpr u32 MaxSegments = SubmissionBatch::MaxSegments;
@@ -1133,8 +1148,11 @@ private:
     struct PendingOp {
         Common::UniqueFunction<void> callback;
         u64 gpu_tick;
+#ifdef __APPLE__
+        std::chrono::steady_clock::time_point completed_at{};
+#endif
     };
-    std::queue<PendingOp> pending_ops;
+    std::deque<PendingOp> pending_ops;
     std::recursive_mutex pending_ops_mutex;
     u32 pending_polls = 0; // bbport
     std::atomic<u32> num_pending_ops{0}; ///< bbport: pending_ops.size(), checked without the lock

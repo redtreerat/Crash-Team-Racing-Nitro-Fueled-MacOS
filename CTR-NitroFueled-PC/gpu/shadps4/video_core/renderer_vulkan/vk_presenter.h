@@ -43,6 +43,9 @@ struct Frame {
     /// SacredFire: frame generation recorded a generated frame to show before this one
     /// (CtrFrameGen::OutputImage(id)); set while preparing, read when presenting.
     bool fg_ready{false};
+    /// Apple MetalFX pipelined path: Stage 1 inputs were queued on draw_scheduler and must be
+    /// finalized on PresentThread via CtrFrameGen::ExecuteAsync() (even on reset frames).
+    bool fg_async{false};
     bool fg_hudless{false}; ///< it had a HUD-less frame (BB_FG_DUMP_TRIGGER dumps)
     /// The smoothed time between game frames when it was prepared (frame pacing).
     float fg_interval_ms{16.6f};
@@ -126,7 +129,7 @@ private:
     /// SacredFire: presents the generated frame recorded for `frame` (the half-way image
     /// between the previous game frame and this one), before the frame itself. False when it
     /// could not be presented (the frame then goes out alone).
-    bool PresentGenerated(Frame* frame);
+    bool PresentGenerated(Frame* frame, bool async_metalfx = false);
 
 private:
     float expected_ratio{1920.0 / 1080.0f};

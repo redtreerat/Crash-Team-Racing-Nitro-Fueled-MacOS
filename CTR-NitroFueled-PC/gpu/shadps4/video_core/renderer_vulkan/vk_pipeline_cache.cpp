@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <ranges>
@@ -406,10 +408,44 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
     };
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    driver_cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "vk_pipeline_cache.bin";
+    std::vector<u8> initial_cache_data;
+    {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(driver_cache_path, ec)) {
+            std::ifstream in(driver_cache_path, std::ios::binary | std::ios::ate);
+            if (in) {
+                const auto sz = in.tellg();
+                if (sz > 0 && sz <= 256 * 1024 * 1024) {
+                    initial_cache_data.resize(static_cast<size_t>(sz));
+                    in.seekg(0, std::ios::beg);
+                    if (!in.read(reinterpret_cast<char*>(initial_cache_data.data()), sz)) {
+                        initial_cache_data.clear();
+                    }
+                }
+            }
+        }
+    }
+    vk::PipelineCacheCreateInfo cache_ci{};
+    if (!initial_cache_data.empty()) {
+        cache_ci.initialDataSize = initial_cache_data.size();
+        cache_ci.pInitialData = initial_cache_data.data();
+    }
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_ci);
+    if (cache_result != vk::Result::eSuccess && !initial_cache_data.empty()) {
+        initial_cache_data.clear();
+        auto fallback = instance.GetDevice().createPipelineCacheUnique({});
+        cache_result = fallback.result;
+        cache = std::move(fallback.value);
+    }
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    driver_cache_saved_size = initial_cache_data.size();
+    if (!initial_cache_data.empty()) {
+        std::printf("GPU: loaded Vulkan driver pipeline cache (%.1f MB)\n",
+                    double(initial_cache_data.size()) / (1024.0 * 1024.0));
+    }
 
     const std::array<vk::DescriptorSetLayoutBinding, 4> esgs_bindings = {{
         {0u, vk::DescriptorType::eStorageBuffer, 1u,
@@ -432,6 +468,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     esgs_set1_layout = std::move(esgs_layout);
 
     WarmUp();
+    SaveDriverPipelineCache();
 }
 
 vk::ShaderModule PipelineCache::GetOrCreateEsGsPassthroughVS(u32 num_attrs) {
@@ -474,7 +511,39 @@ struct PipelineCache::PendingPipeline {
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
 };
 
-PipelineCache::~PipelineCache() = default;
+void PipelineCache::SaveDriverPipelineCache() {
+    if (!pipeline_cache || driver_cache_path.empty()) {
+        return;
+    }
+    auto [res, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (res != vk::Result::eSuccess || data.empty()) {
+        return;
+    }
+    if (data.size() == driver_cache_saved_size && num_new_pipelines == 0) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(driver_cache_path.parent_path(), ec);
+    auto tmp = driver_cache_path;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    out.close();
+    if (!out.fail()) {
+        std::filesystem::rename(tmp, driver_cache_path, ec);
+        if (!ec) {
+            driver_cache_saved_size = data.size();
+        }
+    }
+}
+
+PipelineCache::~PipelineCache() {
+    compiler.reset(); // join background pipeline workers before saving/destroying pipeline_cache
+    SaveDriverPipelineCache();
+}
 
 // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
 std::atomic<u64> g_bb_compile_ns;
@@ -620,12 +689,50 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (skippable) {
         if (!compiler) {
             const char* env = std::getenv("BB_ASYNC_PIPELINE_THREADS");
-            const u32 threads = env && *env ? u32(std::strtoul(env, nullptr, 10))
-                                            : std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+#ifdef __APPLE__
+            const u32 default_threads = std::clamp(std::thread::hardware_concurrency() / 4, 2u, 4u);
+#else
+            const u32 default_threads = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+#endif
+            const u32 threads = env && *env ? u32(std::strtoul(env, nullptr, 10)) : default_threads;
             compiler = std::make_unique<PipelineCompiler>(std::max(threads, 1u));
             std::printf("GPU: new pipelines of passes drawn every frame compile on %u threads "
-                        "(BB_ASYNC_PIPELINES=1; unset: on the GPU thread, the game waits)\n",
+                        "(async pipeline compilation)\n",
                         std::max(threads, 1u));
+        }
+        // Snapshot vertex input descriptors on this thread when VK_EXT_vertex_input_dynamic_state
+        // is absent (e.g. macOS KosmicKrisp) so the worker thread never reads live guest V#s.
+        GraphicsPipeline::SerializationSupport pre_sdata{};
+        if (!instance.IsVertexInputDynamicState() && sel.fetch_shader &&
+            !sel.fetch_shader->attributes.empty() && sel.infos[u32(SwStage::Vertex)]) {
+            const auto& vs_info = *sel.infos[u32(SwStage::Vertex)];
+            const auto& vs_rt = sel.runtime_infos[u32(SwStage::Vertex)].sw.vs;
+            using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+            for (const auto& attrib : sel.fetch_shader->attributes) {
+                const auto step_rate = attrib.GetStepRate();
+                const auto buffer = attrib.GetSharp(vs_info);
+                pre_sdata.vertex_attributes.push_back(vk::VertexInputAttributeDescription{
+                    .location = attrib.semantic,
+                    .binding = attrib.semantic,
+                    .format = LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt()),
+                    .offset = 0,
+                });
+                pre_sdata.vertex_bindings.push_back(vk::VertexInputBindingDescription{
+                    .binding = attrib.semantic,
+                    .stride = buffer.GetStride(),
+                    .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
+                                                                   : vk::VertexInputRate::eInstance,
+                });
+                if (step_rate != InstanceIdType::None) {
+                    const u32 divisor = step_rate == InstanceIdType::OverStepRate0
+                                            ? vs_rt.step_rate_0
+                                            : (step_rate == InstanceIdType::OverStepRate1 ? vs_rt.step_rate_1 : 1);
+                    pre_sdata.divisors.push_back(vk::VertexInputBindingDivisorDescriptionEXT{
+                        .binding = attrib.semantic,
+                        .divisor = divisor,
+                    });
+                }
+            }
         }
         auto job = std::make_shared<PendingPipeline>();
         job->modules = sel.modules;
@@ -634,8 +741,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         ++g_bb_compiles;
         compiler->Submit([this, job, key = sel.graphics_key, infos = sel.infos,
                           runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
-                          modules = sel.modules]() mutable {
-            GraphicsPipeline::SerializationSupport sdata{};
+                          modules = sel.modules, sdata = std::move(pre_sdata)]() mutable {
             auto pipeline = std::make_unique<GraphicsPipeline>(
                 instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos,
                 runtime_infos, fetch, modules, sdata, false);
@@ -717,9 +823,20 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     static const char* const env = std::getenv("BB_ASYNC_PIPELINES");
     const bool enabled = env && *env ? env[0] == '1'
                                      : BbSettings::Get().async_pipelines.load(std::memory_order_relaxed);
-    if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs ||
-        selection.graphics_key.emulate_gs) {
+    if (!enabled || !selection.regs || selection.graphics_key.emulate_gs) {
         return false;
+    }
+    // Dynamic-index mip storage fallback reads guest T#s inside BuildDescSetLayout; compile those
+    // synchronously to avoid racing guest memory on a background compiler thread.
+    for (const auto* stage_info : selection.infos) {
+        if (!stage_info) {
+            continue;
+        }
+        for (const auto& img : stage_info->images) {
+            if (img.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
+                return false;
+            }
+        }
     }
     static u32 frame_seen = ~0u;
     static u64 draws_at_start = 0, last_frame_draws = 0;
@@ -740,7 +857,8 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
             async_started = async_skipped = async_waited = 0;
         }
     }
-    if (last_frame_draws < 300) {
+    const u64 cur_frame_draws = draws >= draws_at_start ? (draws - draws_at_start) : 0;
+    if (std::max(last_frame_draws, cur_frame_draws) < 300) {
         return false;
     }
     // A full-screen pass (one triangle or quad: lighting, fog, post-processing) waits for its

@@ -10,6 +10,9 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#ifdef __APPLE__
+#include "video_core/renderer_vulkan/vk_metalfx_framegen.h"
+#endif
 
 // The 3.1.6 frame-generation C ABI (MIT, FireBurn/FSR-Vulkan).
 #include "ffx_vk_fsr3_3_1_5_bridge.h"
@@ -73,11 +76,24 @@ constexpr auto ShaderRw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2
 } // namespace
 
 CtrFrameGen::CtrFrameGen(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_} {}
+    : instance{instance_}, scheduler{scheduler_}
+#ifdef __APPLE__
+      , metalfx{std::make_unique<MetalFxFrameGen>(instance_)}
+#endif
+{}
 
 CtrFrameGen::~CtrFrameGen() {
-    if (context) {
+    if (context
+#ifdef __APPLE__
+        || metalfx
+#endif
+    ) {
         scheduler.Finish();
+    }
+#ifdef __APPLE__
+    metalfx.reset();
+#endif
+    if (context) {
         ffxVkFsr3_3_1_6FrameGenerationContextDestroy(context);
         context = nullptr;
     }
@@ -96,15 +112,26 @@ void CtrFrameGen::Fail(const char* reason) {
 }
 
 void CtrFrameGen::Reset() {
-    if (!context && !rgba_image) {
+    if (!context && !rgba_image
+#ifdef __APPLE__
+        && active_backend == 0
+#endif
+    ) {
         return;
     }
     scheduler.Finish();
     RetireCompleted(true);
+#ifdef __APPLE__
+    if (metalfx) {
+        metalfx->Reset();
+    }
+    active_backend = 0;
+#endif
     if (context) {
         ffxVkFsr3_3_1_6FrameGenerationContextDestroy(context);
         context = nullptr;
     }
+    announced = false;
     rgba_view.reset();
     generated_view.reset();
     hudless_rgba_view.reset();
@@ -276,6 +303,9 @@ bool CtrFrameGen::Ensure(u32 w, u32 h) {
 
     // Out of Undefined: the working images to General, the stand-ins cleared (far depth, no
     // motion) and left in SHADER_READ_ONLY, the layout every import declares for them.
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     const auto cmdbuf = scheduler.CommandBuffer();
     std::array<vk::ImageMemoryBarrier2, 5> first{};
     const std::array<vk::Image, 5> images{vk::Image(rgba_image), vk::Image(generated_image),
@@ -345,7 +375,7 @@ bool CtrFrameGen::EnsureOutput(u32 slot, u32 w, u32 h, vk::Format format) {
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
         .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
-                 vk::ImageUsageFlagBits::eSampled,
+                 vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     const vk::ImageViewUsageCreateInfo storage{.usage = vk::ImageUsageFlagBits::eStorage};
@@ -359,16 +389,56 @@ bool CtrFrameGen::EnsureOutput(u32 slot, u32 w, u32 h, vk::Format format) {
     output.width = w;
     output.height = h;
     output.format = format;
-    Barrier(scheduler.CommandBuffer(), vk::Image(output.image), vk::ImageLayout::eUndefined,
-            vk::ImageLayout::eGeneral, AllCommands, vk::AccessFlagBits2::eNone, AllCommands,
-            MemoryRw);
+    {
+        const vk::Image out_img = vk::Image(output.image);
+        scheduler.Record([out_img](vk::CommandBuffer cmdbuf) {
+            Barrier(cmdbuf, out_img, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
+                    AllCommands, vk::AccessFlagBits2::eNone, AllCommands, MemoryRw);
+        });
+    }
     return true;
 }
 
-bool CtrFrameGen::Record(const Inputs& in) {
+#ifdef __APPLE__
+bool CtrFrameGen::ExecuteAsync(u32 slot, bool produce_output) {
+    if (!metalfx) {
+        return false;
+    }
+    std::string err;
+    const bool produced = metalfx->ExecuteOnPresent(slot, produce_output, err);
+    if (!err.empty()) {
+        Fail(err.c_str());
+        return false;
+    }
+    return produced;
+}
+
+bool CtrFrameGen::RecordAsyncUpload(Scheduler& present_scheduler, vk::CommandBuffer cmdbuf,
+                                    vk::Image dst_image, u32 w, u32 h) {
+    if (!metalfx) {
+        return false;
+    }
+    return metalfx->RecordUploadOutput(present_scheduler, cmdbuf, dst_image, w, h);
+}
+
+void CtrFrameGen::DiscardAsync(u32 slot) {
+    if (metalfx) {
+        metalfx->DiscardSlot(slot);
+    }
+}
+#endif
+
+bool CtrFrameGen::Record(const Inputs& in, bool* out_async) {
+    if (out_async) {
+        *out_async = false;
+    }
     if (!Enabled()) {
-        if (context) {
-            Reset(); // turned off live: free the ~60 MB and start over when turned back on
+        if (context
+#ifdef __APPLE__
+            || active_backend != 0
+#endif
+        ) {
+            Reset(); // turned off live: free buffers and start over when turned back on
         }
         return false;
     }
@@ -377,6 +447,83 @@ bool CtrFrameGen::Record(const Inputs& in) {
         needs_reset = true; // the history no longer follows the presented frames
         return false;
     }
+    const int mode = BbSettings::Get().framegen.load(std::memory_order_relaxed);
+#ifdef __APPLE__
+    if (active_backend != 0 && active_backend != mode) {
+        Reset();
+    }
+    if (mode == BbSettings::FrameGenMetalFx) {
+        if (!EnsureOutput(in.slot, in.width, in.height, in.color_format)) {
+            return false;
+        }
+        if (!metalfx || !metalfx->IsSupported()) {
+            Fail("Apple MetalFX Frame Generation requires macOS 26+ on Apple Silicon");
+            return false;
+        }
+        const Vectors& vec = in.vectors;
+        const int motion_setting =
+            BbSettings::Get().framegen_motion.load(std::memory_order_relaxed);
+        const bool has_vectors = motion_setting == 1 && vec.fresh && vec.depth &&
+                                 vec.motion && vec.width == in.width &&
+                                 vec.height == in.height;
+        const bool reset = in.reset || needs_reset || has_vectors != last_vectors ||
+                           motion_setting != last_motion || active_backend != mode;
+        last_vectors = has_vectors;
+        last_motion = motion_setting;
+        needs_reset = false;
+        active_backend = mode;
+
+        const float jitter_sign = std::getenv("BB_FSR3_JITTER_FLIP") ? -1.0f : 1.0f;
+        const bool camera_ok = vec.near_plane > 0.0f && vec.far_plane > vec.near_plane &&
+                               vec.fov > 0.01f && vec.fov < 3.1f;
+        MetalFxFrameGen::Params p{};
+        p.color_image = in.color;
+        p.hudless_image = in.hudless;
+        p.depth_image = has_vectors ? vec.depth : vk::Image{};
+        p.motion_image = has_vectors ? vec.motion : vk::Image{};
+        p.color_format = in.color_format;
+        p.width = in.width;
+        p.height = in.height;
+        p.jitter_x = has_vectors ? jitter_sign * vec.jitter[0] : 0.0f;
+        p.jitter_y = has_vectors ? jitter_sign * vec.jitter[1] : 0.0f;
+        p.delta_time_s = std::clamp(in.frame_ms, 1.0f, 100.0f) * 0.001f;
+        p.near_plane = camera_ok ? vec.near_plane : 16.0f;
+        p.far_plane = camera_ok ? vec.far_plane : 150000.0f;
+        p.fov_degrees = (camera_ok ? vec.fov : 1.2870f) * (180.0f / 3.14159265f);
+        p.aspect_ratio = float(in.width) / float(in.height);
+        p.has_vectors = has_vectors;
+        p.depth_reversed = true;
+        p.reset = reset;
+
+        std::string err;
+        if (!metalfx->RecordInputs(scheduler, in.slot, p, err)) {
+            Fail(err.empty() ? "MetalFX FrameGen input recording failed" : err.c_str());
+            return false;
+        }
+        if (out_async) {
+            *out_async = true;
+        }
+
+        ++stats.frames;
+        stats.resets += reset ? 1 : 0;
+        stats.game_vectors += has_vectors ? 1 : 0;
+        stats.hudless += in.hudless ? 1 : 0;
+        if (!announced) {
+            announced = true;
+            std::printf("FrameGen: Apple MetalFX generating async at %ux%u (%s, %s)\n", in.width,
+                        in.height,
+                        has_vectors ? "game motion + optical flow" : "optical flow",
+                        in.hudless ? "HUD kept out" : "no HUD-less frame yet");
+            std::fflush(stdout);
+        }
+        if (reset) {
+            return false;
+        }
+        ++stats.generated;
+        return true;
+    }
+    active_backend = mode;
+#endif
     if (!Ensure(in.width, in.height) || !EnsureOutput(in.slot, in.width, in.height,
                                                       in.color_format)) {
         return false;
@@ -396,6 +543,9 @@ bool CtrFrameGen::Record(const Inputs& in) {
     last_motion = motion_setting;
     needs_reset = false;
 
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     const vk::CommandBuffer cmdbuf = scheduler.CommandBuffer();
     const auto usage = static_cast<VkImageUsageFlags>(
         vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |

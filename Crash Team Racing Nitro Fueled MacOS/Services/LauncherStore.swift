@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 @Observable
 final class LauncherStore {
@@ -40,7 +41,9 @@ final class LauncherStore {
     var isBuildingEngine: Bool = false
     var mergeCompletedFiles: Int = 0
     var mergeTotalFiles: Int = 0
-    var consoleLines: [String] = []
+    private(set) var consoleLines: [ConsoleLogLine] = []
+    @ObservationIgnored private var nextConsoleLineID: Int = 0
+    private static let maxConsoleLines = 2000
     var lastStatusLine: String = "Ready"
 
     // Patches, Saves & DLC
@@ -61,10 +64,14 @@ final class LauncherStore {
     var deviceLoginStatus: String = ""
     var deviceLoginError: Bool = false
 
-    private var activeProcess: Process?
-    private var activeProcessGroupID: pid_t = 0
-    private var nickCheckTask: Task<Void, Never>?
-    private var deviceLoginTask: Task<Void, Never>?
+    @ObservationIgnored private var activeProcess: Process?
+    @ObservationIgnored private var activeProcessGroupID: pid_t = 0
+    @ObservationIgnored private var nickCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var deviceLoginTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var patchesReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var savesReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var dlcReloadTask: Task<Void, Never>?
 
     init(dataRootOverride: URL? = nil) {
         let resolvedDataRoot = Self.resolveDefaultDataRoot(override: dataRootOverride)
@@ -74,6 +81,34 @@ final class LauncherStore {
         Self.ensureDataDirectories(at: resolvedDataRoot)
 
         loadConfigurations()
+    }
+
+    // MARK: - Display & Aspect Ratio Helpers
+
+    var activeAspectRatio: String {
+        DisplayResolutionCatalog.normalizedAspect(gameIni.string("aspect_ratio", default: "16:9"))
+    }
+
+    var activeOutputResolution: String {
+        DisplayResolutionCatalog.normalizedOutputRes(gameIni.string("output_res", default: "1920x1080"))
+    }
+
+    func setAspectRatio(_ rawAspect: String) {
+        let normalized = DisplayResolutionCatalog.normalizedAspect(rawAspect)
+        gameIni.set("aspect_ratio", normalized)
+        let currentOut = activeOutputResolution
+        if DisplayResolutionCatalog.aspectRatio(forOutputRes: currentOut) != normalized {
+            gameIni.set("output_res", DisplayResolutionCatalog.defaultOutputRes(forAspect: normalized))
+        }
+        saveGameIni()
+    }
+
+    func setOutputResolution(_ outputRes: String) {
+        let normalizedOut = DisplayResolutionCatalog.normalizedOutputRes(outputRes)
+        gameIni.set("output_res", normalizedOut)
+        let matchingAspect = DisplayResolutionCatalog.aspectRatio(forOutputRes: normalizedOut)
+        gameIni.set("aspect_ratio", matchingAspect)
+        saveGameIni()
     }
 
     // MARK: - Path Discovery & Configuration Persistence
@@ -123,14 +158,44 @@ final class LauncherStore {
     var launcherIniURL: URL { dataRootURL.appendingPathComponent("launcher.ini") }
     var patchesJsonURL: URL { dataRootURL.appendingPathComponent("patches.json") }
 
-    /// Returns true if the Mach-O binary at `path` is a native 64-bit Apple Silicon (arm64) image.
+    /// Returns true if the Mach-O binary at `path` can run natively on Apple Silicon: either a thin
+    /// 64-bit arm64 image, or a universal (fat) binary that contains an arm64 slice.
     nonisolated static func isArm64MachO(atPath path: String) -> Bool {
+        let cpuTypeARM64: UInt32 = 0x0100_000C   // CPU_TYPE_ARM | CPU_ARCH_ABI64
+        let machOMagic64: UInt32 = 0xFEED_FACF   // MH_MAGIC_64 (little-endian on disk)
+        let fatMagic: UInt32 = 0xCAFE_BABE       // FAT_MAGIC (big-endian on disk)
+        let fatMagic64: UInt32 = 0xCAFE_BABF     // FAT_MAGIC_64 (big-endian on disk)
+
         guard let handle = FileHandle(forReadingAtPath: path) else { return false }
         defer { try? handle.close() }
         guard let header = try? handle.read(upToCount: 8), header.count == 8 else { return false }
-        let magic = header.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
-        let cpuType = header.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
-        return magic == 0xfeedfacf && cpuType == 0x0100000c
+
+        func readUInt32(_ data: Data, at offset: Int, bigEndian: Bool) -> UInt32 {
+            let bytes = data.subdata(in: offset..<(offset + 4))
+            let value = bytes.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+            return bigEndian ? UInt32(bigEndian: value) : UInt32(littleEndian: value)
+        }
+
+        // Thin Mach-O: magic and cputype are stored in the host (little-endian) byte order.
+        if readUInt32(header, at: 0, bigEndian: false) == machOMagic64 {
+            return readUInt32(header, at: 4, bigEndian: false) == cpuTypeARM64
+        }
+
+        // Universal binary: big-endian header followed by `nfat_arch` architecture records.
+        let fatHeaderMagic = readUInt32(header, at: 0, bigEndian: true)
+        guard fatHeaderMagic == fatMagic || fatHeaderMagic == fatMagic64 else { return false }
+        let archCount = Int(readUInt32(header, at: 4, bigEndian: true))
+        // Guard against Java .class files, which share the 0xCAFEBABE magic.
+        guard archCount > 0, archCount < 32 else { return false }
+
+        let archRecordSize = fatHeaderMagic == fatMagic64 ? 32 : 20
+        guard let archTable = try? handle.read(upToCount: archCount * archRecordSize),
+              archTable.count == archCount * archRecordSize else { return false }
+        for index in 0..<archCount
+        where readUInt32(archTable, at: index * archRecordSize, bigEndian: true) == cpuTypeARM64 {
+            return true
+        }
+        return false
     }
 
     /// Returns true if the current process is executing under Rosetta 2 translation.
@@ -167,16 +232,16 @@ final class LauncherStore {
 
         // Apply sensible Apple Silicon defaults on first run
         if gameIni.string("fps_limit").isEmpty {
-            gameIni.set("fps_limit", "60")
+            gameIni.set("fps_limit", LauncherDefaults.fpsLimit)
         }
         if gameIni.string("temporal").isEmpty {
-            gameIni.set("temporal", "fsr3")
+            gameIni.set("temporal", LauncherDefaults.temporalUpscaler)
         }
         if launcherIni.string("graphics_driver").isEmpty {
             launcherIni.set("graphics_driver", GraphicsDriverChoice.automatic.rawValue)
         }
         if launcherIni.string("present_mode").isEmpty {
-            launcherIni.set("present_mode", "Mailbox")
+            launcherIni.set("present_mode", LauncherDefaults.presentMode)
         }
 
         gameDirPath = launcherIni.string("game_dir")
@@ -194,6 +259,30 @@ final class LauncherStore {
         if !gameIni.save(to: gameIniURL, headerComment: "# CTR Nitro-Fueled macOS settings (bbport.ini)") {
             postNotice("Could not save bbport.ini in \(dataRootURL.path).", isError: true)
         }
+    }
+
+    var isUnlockedFrameRateEnabled: Bool {
+        gameIni.bool("unlocked_fps", default: false)
+    }
+
+    func setUnlockedFrameRateMode(_ enabled: Bool) {
+        gameIni.setBool("unlocked_fps", enabled)
+        if enabled {
+            gameIni.setBool("patch_60fps", true)
+            gameIni.set("fps_limit", "0")
+            // Keep display-synced FIFO (tear-free up to 120 Hz+ ProMotion on macOS) unless
+            // the user explicitly selects Immediate in Graphics settings.
+            if launcherIni.string("present_mode").isEmpty {
+                launcherIni.set("present_mode", LauncherDefaults.presentMode)
+            }
+        } else {
+            if gameIni.string("fps_limit") == "0" {
+                gameIni.set("fps_limit", LauncherDefaults.fpsLimit)
+            }
+        }
+        saveGameIni()
+        saveLauncherIni()
+        reloadPatches()
     }
 
     func saveLauncherIni() {
@@ -217,12 +306,28 @@ final class LauncherStore {
     // MARK: - Refresh Everything
 
     func refreshAllState() {
-        Task {
-            await probeEnvironment()
-            await inspectGameFolders()
-            reloadPatches()
-            reloadSaves()
-            reloadDLC()
+        refreshTask?.cancel()
+        refreshTask = Task {
+            // Probe host tools and scan game folders concurrently — folder analysis does not depend
+            // on the toolchain probe, and only the final python game_check needs `envStatus.pythonPath`.
+            async let envWork: Void = probeEnvironment()
+            async let folderWork: Void = inspectGameFolders(verifyAndReload: false)
+            _ = await (envWork, folderWork)
+            guard !Task.isCancelled else { return }
+
+            if gameInfo.kind == .complete && !gameInfo.isSplitPkgLayout {
+                await verifyCompleteGameFolder(reloadRelated: false)
+            } else {
+                gameCheckPassed = false
+                gameCheckMessage = gameInfo.statusSummary
+            }
+            guard !Task.isCancelled else { return }
+
+            // Load patches, saves, and DLC concurrently off the main thread (single pass, no duplicates).
+            async let patchesWork: Void = reloadPatchesAsync()
+            async let savesWork: Void = reloadSavesAsync()
+            async let dlcWork: Void = reloadDLCAsync()
+            _ = await (patchesWork, savesWork, dlcWork)
         }
     }
 
@@ -243,7 +348,7 @@ final class LauncherStore {
         let engineRoot = engineRootURL
         let bundleRootPath = Bundle.main.bundleURL.standardizedFileURL.path
         let bundledResourceURL = Bundle.main.resourceURL
-        let result = await Task.detached(priority: .utility) { () -> (MacEnvironmentStatus, [SettingChoice]) in
+        let result = await Task.detached(priority: .utility) { () async -> (MacEnvironmentStatus, [SettingChoice]) in
             var status = MacEnvironmentStatus()
             let osVer = ProcessInfo.processInfo.operatingSystemVersion
             status.macOSMajorVersion = osVer.majorVersion
@@ -275,13 +380,6 @@ final class LauncherStore {
                 status.arm64SacredfireBinaryPath = candidate.path
                 break
             }
-            if let arm64BinPath = status.arm64SacredfireBinaryPath, status.isSupportedNativeHost {
-                let cpuRes = Self.runCommandSync(
-                    executable: arm64BinPath,
-                    arguments: ["--cpu-features"]
-                )
-                status.arm64CpuFeaturesReport = cpuRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
 
             // Locate native arm64 KosmicKrisp & MoltenVK ICD manifests (zero x86_64 / /usr/local paths)
             let arm64ICDCandidates = [
@@ -308,7 +406,7 @@ final class LauncherStore {
                 break
             }
 
-            // Locate Python 3 — prefer the standalone arm64 Python 3 runtime built into the app bundle
+            // Locate bundled Python 3 path before spawning subprocess probes
             var bundledPythonCandidates = [
                 engineRoot.appendingPathComponent("python/bin/python3"),
                 engineRoot.appendingPathComponent("out/python/bin/python3"),
@@ -325,27 +423,6 @@ final class LauncherStore {
                 break
             }
 
-            if status.pythonPath == nil {
-                // Only accept /usr/bin/python3 if Xcode / CLT is actually installed (otherwise it is an xcrun stub)
-                let cltInstalled = Self.runCommandSync(executable: "/usr/bin/xcode-select", arguments: ["-p"]).exitCode == 0
-                var pythonDirs = ["/opt/homebrew/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"]
-                if cltInstalled {
-                    pythonDirs.append("/usr/bin")
-                }
-                status.pythonPath = Self.findExecutable(named: "python3", extraDirs: pythonDirs)
-            }
-
-            if let pyPath = status.pythonPath {
-                let verRes = Self.runCommandSync(
-                    executable: pyPath,
-                    arguments: ["-B", "--version"],
-                    environmentOverrides: ["PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"]
-                )
-                if verRes.exitCode == 0 {
-                    status.pythonVersionString = verRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
-
             // Locate optional developer build tools (arm64 Homebrew CMake, Ninja)
             status.cmakePath = Self.findExecutable(
                 named: "cmake",
@@ -356,35 +433,81 @@ final class LauncherStore {
                 extraDirs: ["/opt/homebrew/bin"]
             )
 
-            // Probe gamepads natively with arm64 bb-gpu-capabilities (zero Rosetta 2)
-            var pads: [SettingChoice] = []
             let arm64CapCandidates = [
                 engineRoot.appendingPathComponent("out/arm64/bb-gpu-capabilities"),
                 engineRoot.appendingPathComponent("bin/arm64/bb-gpu-capabilities"),
             ]
-            if status.isSupportedNativeHost,
-               let arm64CapBin = arm64CapCandidates.first(where: { fm.isExecutableFile(atPath: $0.path) && Self.isArm64MachO(atPath: $0.path) }) {
+            let arm64CapBinPath: String? = status.isSupportedNativeHost
+                ? arm64CapCandidates.first(where: { fm.isExecutableFile(atPath: $0.path) && Self.isArm64MachO(atPath: $0.path) })?.path
+                : nil
+
+            // Run the independent subprocess probes (CPU features, Python version, gamepads) concurrently
+            // so startup latency is bounded by the slowest probe rather than their sum.
+            let sacredfireBin = status.isSupportedNativeHost ? status.arm64SacredfireBinaryPath : nil
+            let prelocatedPython = status.pythonPath
+            let kkICD = status.arm64KosmicKrispICDPath
+
+            async let cpuFeaturesProbe: String = Task.detached(priority: .utility) {
+                guard let arm64BinPath = sacredfireBin else { return "" }
+                let cpuRes = Self.runCommandSync(
+                    executable: arm64BinPath,
+                    arguments: ["--cpu-features"]
+                )
+                return cpuRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.value
+
+            async let pythonProbe: (path: String?, version: String) = Task.detached(priority: .utility) {
+                var resolvedPath = prelocatedPython
+                if resolvedPath == nil {
+                    // Only accept /usr/bin/python3 if Xcode / CLT is actually installed (otherwise it is an xcrun stub)
+                    let cltInstalled = Self.runCommandSync(executable: "/usr/bin/xcode-select", arguments: ["-p"]).exitCode == 0
+                    var pythonDirs = ["/opt/homebrew/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"]
+                    if cltInstalled {
+                        pythonDirs.append("/usr/bin")
+                    }
+                    resolvedPath = Self.findExecutable(named: "python3", extraDirs: pythonDirs)
+                }
+                guard let pyPath = resolvedPath else { return (nil, "") }
+                let verRes = Self.runCommandSync(
+                    executable: pyPath,
+                    arguments: ["-B", "--version"],
+                    environmentOverrides: ["PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"]
+                )
+                let version = verRes.exitCode == 0 ? verRes.output.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                return (pyPath, version)
+            }.value
+
+            async let gamepadsProbe: [SettingChoice] = Task.detached(priority: .utility) {
+                guard let capPath = arm64CapBinPath else { return [] }
                 var capEnv: [String: String] = [:]
-                if let kkICD = status.arm64KosmicKrispICDPath {
+                if let kkICD {
                     capEnv["VK_DRIVER_FILES"] = kkICD
                     capEnv["VK_ICD_FILENAMES"] = kkICD
                 }
                 let padOut = Self.runCommandSync(
-                    executable: arm64CapBin.path,
+                    executable: capPath,
                     arguments: ["--gamepads"],
                     environmentOverrides: capEnv
                 )
+                var pads: [SettingChoice] = []
                 for line in padOut.output.components(separatedBy: .newlines) {
                     let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
                     if parts.count == 2 {
                         pads.append(SettingChoice(label: parts[1], value: parts[0]))
                     }
                 }
-            }
+                return pads
+            }.value
+
+            let (cpuReport, pyResult, pads) = await (cpuFeaturesProbe, pythonProbe, gamepadsProbe)
+            status.arm64CpuFeaturesReport = cpuReport
+            status.pythonPath = pyResult.path
+            status.pythonVersionString = pyResult.version
 
             return (status, pads)
         }.value
 
+        guard !Task.isCancelled else { return }
         self.envStatus = result.0
         self.connectedGamepads = result.1
     }
@@ -413,6 +536,11 @@ final class LauncherStore {
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
+        // Restrict the panel itself so unsupported files are greyed out instead of silently dropped.
+        let contentTypes = allowedExtensions.compactMap { UTType(filenameExtension: $0) }
+        if !contentTypes.isEmpty {
+            panel.allowedContentTypes = contentTypes
+        }
         return panel.runModal() == .OK
             ? panel.urls.filter { allowedExtensions.isEmpty || allowedExtensions.contains($0.pathExtension.lowercased()) }
             : []
@@ -571,24 +699,53 @@ final class LauncherStore {
         case update
     }
 
-    func inspectGameFolders() async {
+    func inspectGameFolders(verifyAndReload: Bool = true) async {
         let gPath = gameDirPath
         let bPath = baseDirPath
         let uPath = updateDirPath
         let allowPre = isPreExtractedInstall
 
-        let (gInfo, bInfo, uInfo) = await Task.detached(priority: .utility) {
-            (
-                gPath.isEmpty ? GameFolderInfo() : Self.analyzeDumpFolder(URL(fileURLWithPath: gPath), allowPreExtracted: allowPre),
-                bPath.isEmpty ? GameFolderInfo() : Self.analyzeDumpFolder(URL(fileURLWithPath: bPath)),
-                uPath.isEmpty ? GameFolderInfo() : Self.analyzeDumpFolder(URL(fileURLWithPath: uPath))
+        let (gInfo, bInfo, uInfo) = await Task.detached(priority: .utility) { () async -> (GameFolderInfo, GameFolderInfo, GameFolderInfo) in
+            struct FolderRequest: Hashable {
+                let path: String
+                let allowPreExtracted: Bool
+            }
+
+            let gKey = gPath.isEmpty ? nil : FolderRequest(path: gPath, allowPreExtracted: allowPre)
+            let bKey = bPath.isEmpty ? nil : FolderRequest(path: bPath, allowPreExtracted: false)
+            let uKey = uPath.isEmpty ? nil : FolderRequest(path: uPath, allowPreExtracted: false)
+
+            // Deduplicate identical paths and walk distinct dump folders in parallel.
+            let uniqueKeys = Set([gKey, bKey, uKey].compactMap { $0 })
+            var results: [FolderRequest: GameFolderInfo] = [:]
+            await withTaskGroup(of: (FolderRequest, GameFolderInfo).self) { group in
+                for key in uniqueKeys {
+                    group.addTask {
+                        let info = Self.analyzeDumpFolder(
+                            URL(fileURLWithPath: key.path),
+                            allowPreExtracted: key.allowPreExtracted
+                        )
+                        return (key, info)
+                    }
+                }
+                for await (key, info) in group {
+                    results[key] = info
+                }
+            }
+
+            return (
+                gKey.flatMap { results[$0] } ?? GameFolderInfo(),
+                bKey.flatMap { results[$0] } ?? GameFolderInfo(),
+                uKey.flatMap { results[$0] } ?? GameFolderInfo()
             )
         }.value
 
+        guard !Task.isCancelled else { return }
         gameInfo = gInfo
         baseInfo = bInfo
         updateInfo = uInfo
 
+        guard verifyAndReload else { return }
         if gInfo.kind == .complete && !gInfo.isSplitPkgLayout {
             await verifyCompleteGameFolder()
         } else {
@@ -597,7 +754,7 @@ final class LauncherStore {
         }
     }
 
-    func verifyCompleteGameFolder() async {
+    func verifyCompleteGameFolder(reloadRelated: Bool = true) async {
         guard !gameDirPath.isEmpty else {
             gameCheckPassed = false
             gameCheckMessage = "Select your CTR Nitro-Fueled v1.21 folder to begin."
@@ -627,6 +784,7 @@ final class LauncherStore {
             )
         }.value
 
+        guard !Task.isCancelled else { return }
         if result.exitCode == 0 || (preExtracted && gameInfo.kind == .complete) {
             gameCheckPassed = true
             let profile = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -637,8 +795,10 @@ final class LauncherStore {
             gameCheckPassed = false
             gameCheckMessage = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        reloadPatches()
-        reloadSaves()
+        if reloadRelated {
+            reloadPatches()
+            reloadSaves()
+        }
     }
 
     var canMergeBaseAndUpdate: Bool {
@@ -672,21 +832,25 @@ final class LauncherStore {
 
         let outcome = await Task.detached(priority: .userInitiated) { () -> Result<(URL, Int, Int), Error> in
             let fm = FileManager.default
-            var allEntries: [(source: URL, relativePath: String)] = []
-            for source in sources {
-                allEntries.append(contentsOf: Self.collectLayoutFiles(in: source))
-            }
+            // Deduplicate overlapping base/update entries so replaced files aren't linked or copied twice.
+            let allEntries = Self.deduplicatedLayoutEntries(for: sources)
 
             let total = allEntries.count
             await MainActor.run {
                 self.mergeTotalFiles = total
             }
 
+            var createdDirs: Set<String> = []
             var copiedCount = 0
+            let clock = ContinuousClock()
+            var lastProgressUpdate = clock.now
             do {
                 for (index, item) in allEntries.enumerated() {
                     let dest = target.appendingPathComponent(item.relativePath)
-                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let destDir = dest.deletingLastPathComponent()
+                    if createdDirs.insert(destDir.path).inserted {
+                        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                    }
                     if fm.fileExists(atPath: dest.path) {
                         try fm.removeItem(at: dest)
                     }
@@ -696,8 +860,10 @@ final class LauncherStore {
                         try fm.copyItem(at: item.source, to: dest)
                         copiedCount += 1
                     }
-                    if index % 25 == 0 || index + 1 == total {
-                        let done = index + 1
+                    let done = index + 1
+                    let now = clock.now
+                    if done == total || now - lastProgressUpdate >= .milliseconds(50) {
+                        lastProgressUpdate = now
                         await MainActor.run {
                             self.mergeCompletedFiles = done
                         }
@@ -733,14 +899,14 @@ final class LauncherStore {
         }
         isBuildingEngine = true
         selectedSection = .logs
-        consoleLines.removeAll()
+        clearConsole()
         let scriptName = installDepsFirst ? "tools/setup_mac_deps.sh" : "build.sh"
         appendLog("=== Running \(scriptName) [native Apple Silicon arm64] in \(engineRootURL.path) ===")
 
         let scriptURL = engineRootURL.appendingPathComponent(scriptName)
         let rootURL = engineRootURL
         let buildEnv: [String: String] = [
-            "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": LauncherDefaults.childProcessPATH,
             "BB_ARCH": "arm64",
         ]
 
@@ -816,15 +982,17 @@ final class LauncherStore {
         }
 
         clearNotice()
-        consoleLines.removeAll()
+        clearConsole()
         isGameRunning = true
         lastStatusLine = "Launching CTR Nitro-Fueled (Native Apple Silicon arm64 JIT)..."
 
-        let renderRes = gameIni.string("render_res", default: "1080")
+        let renderRes = gameIni.string("render_res", default: LauncherDefaults.renderResolution)
+        let unlockedFPS = isUnlockedFrameRateEnabled
+        let effectivePresentMode = launcherIni.string("present_mode", default: LauncherDefaults.presentMode)
         let driverChoice = GraphicsDriverChoice(rawValue: launcherIni.string("graphics_driver", default: "auto")) ?? .automatic
 
         var env: [String: String] = [
-            "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": LauncherDefaults.childProcessPATH,
             "BB_ARCH": "arm64",
             "BB_GAME_DIR": gameDirPath,
             "BB_DATA_DIR": dataRootURL.path,
@@ -836,7 +1004,8 @@ final class LauncherStore {
             "BB_MODS_CONFIG": dataRootURL.appendingPathComponent("mods.json").path,
             "BB_NEO": renderRes != "1080" ? "1" : "0",
             "BB_LANGUAGE": effectiveGameLanguageCode(),
-            "BB_PRESENT_MODE": launcherIni.string("present_mode", default: "Mailbox"),
+            "BB_PRESENT_MODE": effectivePresentMode,
+            "BB_UNLOCKED_FPS": unlockedFPS ? "1" : "0",
             "BB_MENU_LANGUAGE": "en",
             "BB_DLC": launcherIni.bool("dlc", default: true) ? "1" : "0",
             "BB_DLC_DISABLED": launcherIni.string("dlc_disabled"),
@@ -949,24 +1118,24 @@ final class LauncherStore {
 
     // MARK: - Language Choices
 
+    private static let europeanLanguages: [SettingChoice] = [
+        SettingChoice(label: "English (UK)", value: "18"),
+        SettingChoice(label: "Spanish (Spain)", value: "3"),
+        SettingChoice(label: "French", value: "2"),
+        SettingChoice(label: "German", value: "4"),
+        SettingChoice(label: "Italian", value: "5"),
+        SettingChoice(label: "Arabic", value: "21"),
+    ]
+
+    private static let americasLanguages: [SettingChoice] = [
+        SettingChoice(label: "English (US)", value: "1"),
+        SettingChoice(label: "Spanish (Latin America)", value: "20"),
+        SettingChoice(label: "French", value: "2"),
+        SettingChoice(label: "Portuguese (Brazil)", value: "17"),
+    ]
+
     var availableGameLanguages: [SettingChoice] {
-        if isEuropeanEdition {
-            return [
-                SettingChoice(label: "English (UK)", value: "18"),
-                SettingChoice(label: "Spanish (Spain)", value: "3"),
-                SettingChoice(label: "French", value: "2"),
-                SettingChoice(label: "German", value: "4"),
-                SettingChoice(label: "Italian", value: "5"),
-                SettingChoice(label: "Arabic", value: "21"),
-            ]
-        } else {
-            return [
-                SettingChoice(label: "English (US)", value: "1"),
-                SettingChoice(label: "Spanish (Latin America)", value: "20"),
-                SettingChoice(label: "French", value: "2"),
-                SettingChoice(label: "Portuguese (Brazil)", value: "17"),
-            ]
-        }
+        isEuropeanEdition ? Self.europeanLanguages : Self.americasLanguages
     }
 
     func effectiveGameLanguageCode() -> String {
@@ -1570,72 +1739,87 @@ final class LauncherStore {
     ]
 
     func reloadPatches() {
-        let patchesDir = engineRootURL.appendingPathComponent("patches")
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: patchesDir.path) else {
-            patches = []
-            return
+        patchesReloadTask?.cancel()
+        patchesReloadTask = Task {
+            await reloadPatchesAsync()
         }
+    }
 
-        let (enabledSet, disabledSet) = readPatchesJson()
+    private func reloadPatchesAsync() async {
+        let patchesDir = engineRootURL.appendingPathComponent("patches")
+        let patchesURL = patchesJsonURL
         let titleID = activeTitleID
-        var loaded: [PatchEntry] = []
+        let iniSnapshot = gameIni
+        let iniBacked = Self.iniBackedPatches
 
-        for file in files.filter({ $0.lowercased().hasSuffix(".xml") }).sorted() {
-            let fileURL = patchesDir.appendingPathComponent(file)
-            guard let xml = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
-            let ids = Self.extractXmlTagContents(tag: "ID", in: xml)
-            if !ids.isEmpty && !ids.contains(titleID) {
-                continue
+        let loaded = await Task.detached(priority: .utility) { () -> [PatchEntry] in
+            guard let files = try? FileManager.default.contentsOfDirectory(atPath: patchesDir.path) else {
+                return []
             }
+            let (enabledSet, disabledSet) = Self.readPatchesJson(from: patchesURL)
+            var result: [PatchEntry] = []
 
-            let fileName = fileURL.lastPathComponent
-            let canonicalFile: String
-            switch fileName {
-            case "CrashTeamRacingEU.xml":
-                canonicalFile = "CrashTeamRacing.xml"
-            case "CrashTeamRacingOnlineEU.xml":
-                canonicalFile = "CrashTeamRacingOnline.xml"
-            default:
-                canonicalFile = fileName
-            }
-
-            for attrs in Self.extractMetadataAttributes(in: xml) {
-                let appVer = attrs["AppVer"] ?? ""
-                let appElf = attrs["AppElf"] ?? ""
-                guard appVer == CTRConstants.requiredUpdateVersion,
-                      appElf.isEmpty || appElf == "eboot.bin" else {
+            for file in files.filter({ $0.lowercased().hasSuffix(".xml") }).sorted() {
+                if Task.isCancelled { return [] }
+                let fileURL = patchesDir.appendingPathComponent(file)
+                guard let xml = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+                let ids = Self.extractXmlTagContents(tag: "ID", in: xml)
+                if !ids.isEmpty && !ids.contains(titleID) {
                     continue
                 }
-                let name = attrs["Name"] ?? "Unnamed Patch"
-                let key = "\(canonicalFile)/\(name)"
-                let defaultOn = (attrs["isEnabled"] ?? "").lowercased() == "true"
-                let iniKey = Self.iniBackedPatches[key]
 
-                let isEnabled: Bool
-                if let iniKey {
-                    isEnabled = gameIni.bool(iniKey, default: defaultOn)
-                } else if enabledSet.contains(key) {
-                    isEnabled = true
-                } else if disabledSet.contains(key) {
-                    isEnabled = false
-                } else {
-                    isEnabled = defaultOn
+                let fileName = fileURL.lastPathComponent
+                let canonicalFile: String
+                switch fileName {
+                case "CrashTeamRacingEU.xml":
+                    canonicalFile = "CrashTeamRacing.xml"
+                case "CrashTeamRacingOnlineEU.xml":
+                    canonicalFile = "CrashTeamRacingOnline.xml"
+                default:
+                    canonicalFile = fileName
                 }
 
-                loaded.append(
-                    PatchEntry(
-                        key: key,
-                        name: name,
-                        author: attrs["Author"] ?? "",
-                        note: attrs["Note"] ?? "",
-                        version: attrs["PatchVer"] ?? "",
-                        defaultOn: defaultOn,
-                        iniKey: iniKey,
-                        isEnabled: isEnabled
+                for attrs in Self.extractMetadataAttributes(in: xml) {
+                    let appVer = attrs["AppVer"] ?? ""
+                    let appElf = attrs["AppElf"] ?? ""
+                    guard appVer == CTRConstants.requiredUpdateVersion,
+                          appElf.isEmpty || appElf == "eboot.bin" else {
+                        continue
+                    }
+                    let name = attrs["Name"] ?? "Unnamed Patch"
+                    let key = "\(canonicalFile)/\(name)"
+                    let defaultOn = (attrs["isEnabled"] ?? "").lowercased() == "true"
+                    let iniKey = iniBacked[key]
+
+                    let isEnabled: Bool
+                    if let iniKey {
+                        isEnabled = iniSnapshot.bool(iniKey, default: defaultOn)
+                    } else if enabledSet.contains(key) {
+                        isEnabled = true
+                    } else if disabledSet.contains(key) {
+                        isEnabled = false
+                    } else {
+                        isEnabled = defaultOn
+                    }
+
+                    result.append(
+                        PatchEntry(
+                            key: key,
+                            name: name,
+                            author: attrs["Author"] ?? "",
+                            note: attrs["Note"] ?? "",
+                            version: attrs["PatchVer"] ?? "",
+                            defaultOn: defaultOn,
+                            iniKey: iniKey,
+                            isEnabled: isEnabled
+                        )
                     )
-                )
+                }
             }
-        }
+            return result
+        }.value
+
+        guard !Task.isCancelled else { return }
         patches = loaded
     }
 
@@ -1647,7 +1831,7 @@ final class LauncherStore {
             gameIni.setBool(iniKey, enabled)
             saveGameIni()
         } else {
-            var (enabledList, disabledList) = readPatchesJson()
+            var (enabledList, disabledList) = Self.readPatchesJson(from: patchesJsonURL)
             enabledList.remove(patch.key)
             disabledList.remove(patch.key)
             if enabled != patch.defaultOn {
@@ -1661,8 +1845,8 @@ final class LauncherStore {
         }
     }
 
-    private func readPatchesJson() -> (Set<String>, Set<String>) {
-        guard let data = try? Data(contentsOf: patchesJsonURL),
+    nonisolated private static func readPatchesJson(from url: URL) -> (Set<String>, Set<String>) {
+        guard let data = try? Data(contentsOf: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ([], [])
         }
@@ -1683,17 +1867,21 @@ final class LauncherStore {
 
     // MARK: - Save Data Management
 
-    var activeSaveRootURL: URL {
-        let base = dataRootURL.appendingPathComponent("user/savedata", isDirectory: true)
+    nonisolated private static func resolveSaveRootURL(dataRoot: URL, titleID: String) -> URL {
+        let base = dataRoot.appendingPathComponent("user/savedata", isDirectory: true)
         if let users = try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) {
             for userURL in users {
-                let candidate = userURL.appendingPathComponent(activeTitleID, isDirectory: true)
+                let candidate = userURL.appendingPathComponent(titleID, isDirectory: true)
                 if FileManager.default.fileExists(atPath: candidate.path) {
                     return candidate
                 }
             }
         }
-        return base.appendingPathComponent("1/\(activeTitleID)", isDirectory: true)
+        return base.appendingPathComponent("1/\(titleID)", isDirectory: true)
+    }
+
+    var activeSaveRootURL: URL {
+        Self.resolveSaveRootURL(dataRoot: dataRootURL, titleID: activeTitleID)
     }
 
     var backupsRootURL: URL {
@@ -1701,54 +1889,82 @@ final class LauncherStore {
     }
 
     func reloadSaves() {
-        let fm = FileManager.default
-        let saveRoot = activeSaveRootURL
-        var slots: [SaveSlotEntry] = []
-
-        if let items = try? fm.contentsOfDirectory(at: saveRoot, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey]) {
-            for item in items {
-                let name = item.lastPathComponent
-                guard !name.hasSuffix(".sce_sys"), !name.hasSuffix(".memory"), !name.hasPrefix(".") else { continue }
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue else { continue }
-
-                let metaParam = saveRoot.appendingPathComponent("\(name).sce_sys/param.bin")
-                let (title, subtitle, detail) = Self.readOrbisSaveParam(from: metaParam)
-                let bytes = Self.directorySize(at: item)
-                let modified = Self.formattedModificationDate(for: item)
-
-                slots.append(
-                    SaveSlotEntry(
-                        directoryName: name,
-                        title: title.isEmpty ? name : title,
-                        subtitle: subtitle,
-                        detail: detail,
-                        modifiedDate: modified,
-                        bytes: bytes,
-                        path: item
-                    )
-                )
-            }
+        savesReloadTask?.cancel()
+        savesReloadTask = Task {
+            await reloadSavesAsync()
         }
-        saveSlots = slots.sorted { $0.directoryName < $1.directoryName }
-
-        var backups: [SaveBackupEntry] = []
-        if let items = try? fm.contentsOfDirectory(at: backupsRootURL, includingPropertiesForKeys: nil) {
-            for item in items where item.lastPathComponent.hasPrefix("saves-") {
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                backups.append(
-                    SaveBackupEntry(
-                        name: item.lastPathComponent,
-                        modifiedDate: Self.formattedModificationDate(for: item),
-                        bytes: Self.directorySize(at: item),
-                        path: item
-                    )
-                )
-            }
-        }
-        saveBackups = backups.sorted { $0.name > $1.name }
     }
+
+    private func reloadSavesAsync() async {
+        let dataRoot = dataRootURL
+        let titleID = activeTitleID
+        let backupsRoot = backupsRootURL
+
+        let (slots, backups) = await Task.detached(priority: .utility) { () -> ([SaveSlotEntry], [SaveBackupEntry]) in
+            let fm = FileManager.default
+            let saveRoot = Self.resolveSaveRootURL(dataRoot: dataRoot, titleID: titleID)
+            var loadedSlots: [SaveSlotEntry] = []
+
+            if let items = try? fm.contentsOfDirectory(at: saveRoot, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey]) {
+                for item in items {
+                    if Task.isCancelled { return ([], []) }
+                    let name = item.lastPathComponent
+                    guard !name.hasSuffix(".sce_sys"), !name.hasSuffix(".memory"), !name.hasPrefix(".") else { continue }
+                    let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+                    guard vals?.isDirectory == true else { continue }
+
+                    let metaParam = saveRoot.appendingPathComponent("\(name).sce_sys/param.bin")
+                    let (title, subtitle, detail) = Self.readOrbisSaveParam(from: metaParam)
+                    let bytes = Self.directorySize(at: item)
+                    let modified = vals?.contentModificationDate.map(Self.formatModificationDate) ?? ""
+
+                    loadedSlots.append(
+                        SaveSlotEntry(
+                            directoryName: name,
+                            title: title.isEmpty ? name : title,
+                            subtitle: subtitle,
+                            detail: detail,
+                            modifiedDate: modified,
+                            bytes: bytes,
+                            path: item
+                        )
+                    )
+                }
+            }
+            loadedSlots.sort { $0.directoryName < $1.directoryName }
+
+            var loadedBackups: [SaveBackupEntry] = []
+            if let items = try? fm.contentsOfDirectory(at: backupsRoot, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey]) {
+                for item in items where item.lastPathComponent.hasPrefix("saves-") {
+                    if Task.isCancelled { return ([], []) }
+                    let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+                    guard vals?.isDirectory == true else { continue }
+                    loadedBackups.append(
+                        SaveBackupEntry(
+                            name: item.lastPathComponent,
+                            modifiedDate: vals?.contentModificationDate.map(Self.formatModificationDate) ?? "",
+                            bytes: Self.directorySize(at: item),
+                            path: item
+                        )
+                    )
+                }
+            }
+            loadedBackups.sort { $0.name > $1.name }
+
+            return (loadedSlots, loadedBackups)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        saveSlots = slots
+        saveBackups = backups
+    }
+
+    private static let backupStampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
 
     func createSaveBackup(label: String = "manual") {
         let fm = FileManager.default
@@ -1756,13 +1972,12 @@ final class LauncherStore {
             postNotice("No save data exists yet to back up.", isError: true)
             return
         }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = formatter.string(from: Date())
+        let stamp = Self.backupStampFormatter.string(from: Date())
+        let saveRoot = activeSaveRootURL
         let dest = backupsRootURL.appendingPathComponent("saves-\(stamp)-\(label)", isDirectory: true)
         do {
             try fm.createDirectory(at: backupsRootURL, withIntermediateDirectories: true)
-            try fm.copyItem(at: activeSaveRootURL, to: dest)
+            try fm.copyItem(at: saveRoot, to: dest)
             reloadSaves()
             postNotice("Created save backup '\(dest.lastPathComponent)'.")
         } catch {
@@ -1775,12 +1990,13 @@ final class LauncherStore {
         if !saveSlots.isEmpty {
             createSaveBackup(label: "pre-restore")
         }
+        let saveRoot = activeSaveRootURL
         do {
-            if fm.fileExists(atPath: activeSaveRootURL.path) {
-                try fm.removeItem(at: activeSaveRootURL)
+            if fm.fileExists(atPath: saveRoot.path) {
+                try fm.removeItem(at: saveRoot)
             }
-            try fm.createDirectory(at: activeSaveRootURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.copyItem(at: backup.path, to: activeSaveRootURL)
+            try fm.createDirectory(at: saveRoot.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: backup.path, to: saveRoot)
             reloadSaves()
             postNotice("Restored save backup '\(backup.name)'.")
         } catch {
@@ -1803,6 +2019,7 @@ final class LauncherStore {
         }
         let fm = FileManager.default
         let sfoURL = picked.appendingPathComponent("sce_sys/param.sfo")
+        let saveRoot = activeSaveRootURL
 
         if fm.fileExists(atPath: sfoURL.path) {
             let sfo = SfoParser.parse(url: sfoURL)
@@ -1813,8 +2030,8 @@ final class LauncherStore {
             if !saveSlots.isEmpty {
                 createSaveBackup(label: "pre-import")
             }
-            let target = activeSaveRootURL.appendingPathComponent(slotDir, isDirectory: true)
-            let meta = activeSaveRootURL.appendingPathComponent("\(slotDir).sce_sys", isDirectory: true)
+            let target = saveRoot.appendingPathComponent(slotDir, isDirectory: true)
+            let meta = saveRoot.appendingPathComponent("\(slotDir).sce_sys", isDirectory: true)
             do {
                 try? fm.removeItem(at: target)
                 try? fm.removeItem(at: meta)
@@ -1845,9 +2062,9 @@ final class LauncherStore {
                 createSaveBackup(label: "pre-import")
             }
             do {
-                try? fm.removeItem(at: activeSaveRootURL)
-                try fm.createDirectory(at: activeSaveRootURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.copyItem(at: picked, to: activeSaveRootURL)
+                try? fm.removeItem(at: saveRoot)
+                try fm.createDirectory(at: saveRoot.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: picked, to: saveRoot)
                 reloadSaves()
                 postNotice("Imported save folder '\(picked.lastPathComponent)'.")
             } catch {
@@ -1863,7 +2080,14 @@ final class LauncherStore {
     }
 
     func reloadDLC() {
-        let fm = FileManager.default
+        dlcReloadTask?.cancel()
+        dlcReloadTask = Task {
+            await reloadDLCAsync()
+        }
+    }
+
+    private func reloadDLCAsync() async {
+        let dlcRoot = dlcRootURL
         let disabledLabels = Set(
             launcherIni.string("dlc_disabled")
                 .split(separator: ",")
@@ -1871,26 +2095,30 @@ final class LauncherStore {
                 .filter { !$0.isEmpty }
         )
 
-        guard let items = try? fm.contentsOfDirectory(at: dlcRootURL, includingPropertiesForKeys: nil) else {
-            dlcPackages = []
-            return
-        }
-
-        var entries: [DlcPackageEntry] = []
-        for item in items.filter({ $0.pathExtension.lowercased() == "pkg" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let (valid, label, note) = Self.inspectPkgHeader(at: item)
-            let key = label.isEmpty ? item.lastPathComponent : label
-            entries.append(
-                DlcPackageEntry(
-                    fileName: item.lastPathComponent,
-                    contentLabel: label,
-                    statusNote: note,
-                    isValid: valid,
-                    path: item,
-                    isEnabled: !disabledLabels.contains(key)
+        let entries = await Task.detached(priority: .utility) { () -> [DlcPackageEntry] in
+            guard let items = try? FileManager.default.contentsOfDirectory(at: dlcRoot, includingPropertiesForKeys: nil) else {
+                return []
+            }
+            var result: [DlcPackageEntry] = []
+            for item in items.filter({ $0.pathExtension.lowercased() == "pkg" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if Task.isCancelled { return [] }
+                let (valid, label, note) = Self.inspectPkgHeader(at: item)
+                let key = label.isEmpty ? item.lastPathComponent : label
+                result.append(
+                    DlcPackageEntry(
+                        fileName: item.lastPathComponent,
+                        contentLabel: label,
+                        statusNote: note,
+                        isValid: valid,
+                        path: item,
+                        isEnabled: !disabledLabels.contains(key)
+                    )
                 )
-            )
-        }
+            }
+            return result
+        }.value
+
+        guard !Task.isCancelled else { return }
         dlcPackages = entries
     }
 
@@ -1912,6 +2140,9 @@ final class LauncherStore {
     }
 
     func setDlcPackageEnabled(_ pkg: DlcPackageEntry, enabled: Bool) {
+        if let index = dlcPackages.firstIndex(where: { $0.id == pkg.id }) {
+            dlcPackages[index].isEnabled = enabled
+        }
         var disabled = Set(
             launcherIni.string("dlc_disabled")
                 .split(separator: ",")
@@ -1926,7 +2157,6 @@ final class LauncherStore {
         }
         launcherIni.set("dlc_disabled", disabled.sorted().joined(separator: ","))
         saveLauncherIni()
-        reloadDLC()
     }
 
     func removeDlcPackage(_ pkg: DlcPackageEntry) {
@@ -1941,13 +2171,38 @@ final class LauncherStore {
     // MARK: - Streaming Subprocess Runner
 
     func appendLog(_ line: String) {
-        consoleLines.append(line)
-        if consoleLines.count > 2000 {
-            consoleLines.removeFirst(consoleLines.count - 2000)
+        appendLogLines([line])
+    }
+
+    /// Appends a batch of lines with one append and at most one trim, instead of invalidating
+    /// observers (and doing an O(n) `removeFirst`) once per line while the game streams output.
+    func appendLogLines(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        var entries: [ConsoleLogLine] = []
+        entries.reserveCapacity(lines.count)
+        for text in lines {
+            entries.append(ConsoleLogLine(id: nextConsoleLineID, text: text))
+            nextConsoleLineID += 1
         }
-        if !line.trimmingCharacters(in: .whitespaces).isEmpty {
-            lastStatusLine = line
+        consoleLines.append(contentsOf: entries)
+        let overflow = consoleLines.count - Self.maxConsoleLines
+        if overflow > 0 {
+            consoleLines.removeFirst(overflow)
         }
+        if let latest = lines.last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            lastStatusLine = latest
+        }
+    }
+
+    func clearConsole() {
+        consoleLines.removeAll()
+    }
+
+    /// Splits decoded process output into non-empty lines (handles `\n`, `\r\n` and bare `\r`).
+    nonisolated private static func splitLogLines(_ data: Data) -> [String] {
+        String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
     }
 
     /// Strips Xcode/debugger/Metal-validation instrumentation from inherited environment variables
@@ -2023,18 +2278,39 @@ final class LauncherStore {
         process.standardError = pipe
         process.standardInput = FileHandle.nullDevice
 
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        // Funnel raw pipe chunks through an ordered stream into a single background consumer so
+        // UTF-8 decoding, line reassembly, and splitting happen off the main actor, and each batch
+        // hops to MainActor once.
+        let (chunkStream, chunkContinuation) = AsyncStream<Data>.makeStream()
+        pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
-                return
+                chunkContinuation.finish()
+            } else {
+                chunkContinuation.yield(data)
             }
-            let chunk = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
-            let lines = chunk.components(separatedBy: "\n")
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                for line in lines where !line.isEmpty {
-                    self.appendLog(line)
+        }
+        let logConsumer = Task.detached(priority: .utility) { [weak self] in
+            var pending = Data()
+            for await chunk in chunkStream {
+                pending.append(chunk)
+                guard let lastNewline = pending.lastIndex(of: UInt8(ascii: "\n")) else { continue }
+                let complete = Data(pending[pending.startIndex...lastNewline])
+                pending = Data(pending[pending.index(after: lastNewline)...])
+                let lines = Self.splitLogLines(complete)
+                if !lines.isEmpty {
+                    await MainActor.run { [weak self] in
+                        self?.appendLogLines(lines)
+                    }
+                }
+            }
+            if !pending.isEmpty {
+                let lines = Self.splitLogLines(pending)
+                if !lines.isEmpty {
+                    await MainActor.run { [weak self] in
+                        self?.appendLogLines(lines)
+                    }
                 }
             }
         }
@@ -2047,6 +2323,7 @@ final class LauncherStore {
             self.activeProcessGroupID = pid
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
+            chunkContinuation.finish()
             appendLog("Failed to start \(executable): \(error.localizedDescription)")
             return -1
         }
@@ -2057,6 +2334,8 @@ final class LauncherStore {
         }.value
 
         pipe.fileHandleForReading.readabilityHandler = nil
+        chunkContinuation.finish()
+        await logConsumer.value
         self.activeProcess = nil
         self.activeProcessGroupID = 0
         return exitCode
@@ -2268,21 +2547,33 @@ final class LauncherStore {
     nonisolated static func collectLayoutFiles(in dir: URL) -> [(source: URL, relativePath: String)] {
         guard let layout = findDumpLayout(in: dir) else { return [] }
         var results: [(URL, String)] = []
+        let regularFileKey: Set<URLResourceKey> = [.isRegularFileKey]
 
         func walk(_ base: URL, prefix: String) {
-            let baseComponents = base.standardizedFileURL.pathComponents
+            let baseStd = base.standardizedFileURL
+            let basePath = baseStd.path
+            let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+            lazy var baseComponents = baseStd.pathComponents
+
             guard let enumerator = FileManager.default.enumerator(
-                at: base,
+                at: baseStd,
                 includingPropertiesForKeys: [.isRegularFileKey],
                 options: [.skipsHiddenFiles]
             ) else { return }
 
             for case let fileURL as URL in enumerator {
-                guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
+                guard let vals = try? fileURL.resourceValues(forKeys: regularFileKey),
                       vals.isRegularFile == true else { continue }
-                let comps = fileURL.standardizedFileURL.pathComponents
-                guard comps.count > baseComponents.count else { continue }
-                let rel = comps.dropFirst(baseComponents.count).joined(separator: "/")
+                let filePath = fileURL.standardizedFileURL.path
+                let rel: String
+                if filePath.hasPrefix(basePrefix) {
+                    rel = String(filePath.dropFirst(basePrefix.count))
+                } else {
+                    let comps = fileURL.standardizedFileURL.pathComponents
+                    guard comps.count > baseComponents.count else { continue }
+                    rel = comps.dropFirst(baseComponents.count).joined(separator: "/")
+                }
+                guard !rel.isEmpty else { continue }
                 let fullRel = prefix.isEmpty ? rel : "\(prefix)/\(rel)"
                 results.append((fileURL, fullRel))
             }
@@ -2295,7 +2586,29 @@ final class LauncherStore {
         return results
     }
 
+    /// Collects files across `sources` (e.g. Base + Update 01.21) and deduplicates by relative path
+    /// so later sources win without linking or copying overwritten base files first.
+    nonisolated static func deduplicatedLayoutEntries(for sources: [URL]) -> [(source: URL, relativePath: String)] {
+        guard sources.count > 1 else {
+            return sources.first.map { collectLayoutFiles(in: $0) } ?? []
+        }
+        var entries: [(source: URL, relativePath: String)] = []
+        var indexByPath: [String: Int] = [:]
+        for source in sources {
+            for item in collectLayoutFiles(in: source) {
+                if let existing = indexByPath[item.relativePath] {
+                    entries[existing] = item
+                } else {
+                    indexByPath[item.relativePath] = entries.count
+                    entries.append(item)
+                }
+            }
+        }
+        return entries
+    }
+
     nonisolated private static func directorySize(at url: URL) -> UInt64 {
+        let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
         guard let enumerator = FileManager.default.enumerator(
             at: url,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
@@ -2303,7 +2616,7 @@ final class LauncherStore {
         ) else { return 0 }
         var total: UInt64 = 0
         for case let fileURL as URL in enumerator {
-            if let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+            if let vals = try? fileURL.resourceValues(forKeys: resourceKeys),
                vals.isRegularFile == true,
                let size = vals.fileSize {
                 total += UInt64(max(0, size))
@@ -2312,13 +2625,8 @@ final class LauncherStore {
         return total
     }
 
-    nonisolated private static func formattedModificationDate(for url: URL) -> String {
-        let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-        guard let date = vals?.contentModificationDate else { return "" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+    nonisolated private static func formatModificationDate(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .shortened)
     }
 
     nonisolated private static func readOrbisSaveParam(from url: URL) -> (String, String, String) {

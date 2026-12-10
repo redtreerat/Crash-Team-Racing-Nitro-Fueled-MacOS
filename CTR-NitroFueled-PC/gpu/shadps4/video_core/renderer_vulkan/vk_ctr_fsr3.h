@@ -22,6 +22,9 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
+#ifdef __APPLE__
+#include "video_core/renderer_vulkan/vk_metalfx.h"
+#endif
 #include "video_core/texture_cache/image.h"
 
 struct FfxVkPortableUpscaleContext;
@@ -42,8 +45,10 @@ public:
             Runtime& runtime);
     ~CtrFsr3();
 
-    /// The setting is on and FSR 3 has not failed in this session.
+    /// The setting is on and the active upscaler has not failed in this session.
     [[nodiscard]] bool Enabled() const;
+    /// True when the active upscaler uses temporal sub-pixel jitter (false for spatial-only).
+    [[nodiscard]] bool UsesTemporalJitter() const;
 
     /// The G-buffer pass's viewport transform: pixels = offset + scale * ndc, depth = zoffset +
     /// zscale * ndc z.
@@ -165,6 +170,11 @@ private:
     std::array<SourceViewEntry, 3> source_views{}; ///< depth, velocity, the frame (DLSS)
     vk::UniqueImageView output_storage_view;       ///< DLSS writes the output through it
     bool dlss_failed = false, dlss_warned = false, last_dlss = false;
+#ifdef __APPLE__
+    MetalFxUpscaler metalfx;
+    bool metalfx_failed = false, metalfx_warned = false;
+    int last_metalfx_mode = 0; ///< 0=off, 1=temporal, 2=spatial
+#endif
     FrameVectors last_vectors{};
     u64 vector_generation = 0;
     u64 vector_sequence = 0;

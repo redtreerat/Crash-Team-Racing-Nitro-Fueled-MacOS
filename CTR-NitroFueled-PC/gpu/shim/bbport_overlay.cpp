@@ -731,10 +731,18 @@ void Menu() {
     {
         // Labels by setting value (BbSettings::Temporal); the list shows them in `order`.
         static constexpr const char* labels[BbSettings::TemporalCount] = {
-            "Off", "AMD FSR 1", "AMD FSR 3", "NVIDIA DLSS", "AMD FSR 4 (experimental)"};
-        static constexpr int order[BbSettings::TemporalCount] = {
+            "Off", "AMD FSR 1", "AMD FSR 3", "NVIDIA DLSS", "AMD FSR 4 (experimental)",
+            "Apple MetalFX (Temporal)", "Apple MetalFX (Spatial)"};
+#ifdef __APPLE__
+        static constexpr int order[] = {
+            BbSettings::TemporalOff, BbSettings::TemporalMetalFx,
+            BbSettings::TemporalMetalFxSpatial, BbSettings::TemporalFsr3,
+            BbSettings::TemporalFsr1};
+#else
+        static constexpr int order[] = {
             BbSettings::TemporalOff, BbSettings::TemporalFsr1, BbSettings::TemporalFsr3,
             BbSettings::TemporalFsr4, BbSettings::TemporalDlss};
+#endif
         const int current = std::clamp(s.temporal.load(), 0, BbSettings::TemporalCount - 1);
         if (ImGui::BeginCombo(BbSettings::MenuText("Upscaling", "Апскейл"), BbSettings::Label(labels[current]))) {
             for (const int t : order) {
@@ -756,11 +764,18 @@ void Menu() {
     // between each pair of game frames, shown halfway between them. Live.
     {
         static constexpr const char* fg_modes[BbSettings::FrameGenCount] = {
-            "Off", "AMD FSR 3 (experimental)"};
+            "Off", "AMD FSR 3 (experimental)", "Apple MetalFX (Native)"};
+#ifdef __APPLE__
+        static constexpr int fg_order[] = {
+            BbSettings::FrameGenOff, BbSettings::FrameGenMetalFx, BbSettings::FrameGenFsr3};
+#else
+        static constexpr int fg_order[] = {
+            BbSettings::FrameGenOff, BbSettings::FrameGenFsr3};
+#endif
         const int fg = std::clamp(s.framegen.load(), 0, BbSettings::FrameGenCount - 1);
         if (ImGui::BeginCombo(BbSettings::MenuText("Frame generation", "Генерация кадров"),
                               BbSettings::Label(fg_modes[fg]))) {
-            for (int i = 0; i < BbSettings::FrameGenCount; ++i) {
+            for (const int i : fg_order) {
                 if (ImGui::Selectable(BbSettings::Label(fg_modes[i]), i == fg)) {
                     Store(s.framegen, i, i != fg);
                 }
@@ -927,6 +942,35 @@ void Menu() {
     if (ImGui::BeginTabItem(BbSettings::MenuText("Performance", "Производительность"))) {
     MenuSection(BbSettings::MenuText("Performance", "Производительность"));
     {
+        {
+            bool unlocked = s.unlocked_fps.load();
+            if (ImGui::Checkbox(BbSettings::MenuText("Unlocked frame rate mode",
+                                                     "Режим без ограничения FPS"),
+                                &unlocked)) {
+                Store(s.unlocked_fps, unlocked, true);
+                if (unlocked) {
+                    Store(s.fps_limit, 0, true);
+                    // Ensure the 60 FPS unlock patch is enabled so the game isn't locked to 30 FPS.
+                    if (BbSettings::GamePatchCount > 0 && !s.game_patches[0].load()) {
+                        Store(s.game_patches[0], true, true);
+                    }
+                } else if (s.fps_limit.load() == 0) {
+                    Store(s.fps_limit, 60, true);
+                }
+            }
+            Hint(BbSettings::MenuText(
+#ifdef __APPLE__
+                "Uncaps the frame limiter (up to display refresh / 120 Hz ProMotion without tearing) "
+                "and enables the 60 FPS unlock patch. Applies live when the 60 FPS patch is already "
+                "active (otherwise restart once).",
+#else
+                "Uncaps the frame limiter, switches swapchain presentation to Immediate (bypasses "
+                "VSync), and enables the FPS unlock patch. Applies live when the 60 FPS patch is "
+                "already active (otherwise restart once).",
+#endif
+                "Снимает лимит FPS и включает патч разблокировки FPS. Применяется сразу, если патч "
+                "60 FPS уже активен."));
+        }
         static constexpr int limits[] = {0, 30, 60, 72, 90, 120, 144, 240};
         const char* names[] = {BbSettings::MenuText("No limit", "Без ограничения"), "30", "60",
                                BbSettings::MenuText("72 (half of 144 Hz)", "72 (половина 144 Гц)"),
@@ -940,15 +984,20 @@ void Menu() {
         }
         char other[32];
         std::snprintf(other, sizeof(other), "%d", current);
+        ImGui::BeginDisabled(s.unlocked_fps.load());
         if (ImGui::BeginCombo(BbSettings::MenuText("FPS limit", "Ограничение FPS"),
                               index >= 0 ? names[index] : other)) {
             for (int i = 0; i < int(std::size(limits)); ++i) {
                 if (ImGui::Selectable(names[i], i == index)) {
                     Store(s.fps_limit, limits[i], true);
+                    if (limits[i] != 0 && s.unlocked_fps.load()) {
+                        Store(s.unlocked_fps, false, true);
+                    }
                 }
             }
             ImGui::EndCombo();
         }
+        ImGui::EndDisabled();
         Hint(BbSettings::MenuText(
             "With the 60 FPS patch the game runs as fast as your PC allows. 60 is the pace it was "
             "made for; on a 144 Hz screen without G-Sync/FreeSync, 72 divides the refresh evenly "
@@ -1063,13 +1112,23 @@ void FpsCounter() {
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
     const auto& s = BbSettings::Get();
-    ImGui::Text(BbSettings::MenuText("%.0f FPS  %.1f ms  %s", "%.0f FPS  %.1f мс  %s"),
-                frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f, frame_ms_avg,
-                s.upscaler == BbSettings::UpscalerFsr3     ? "FSR 3.1"
-                : s.upscaler == BbSettings::UpscalerFsr4   ? "FSR 4"
-                : s.upscaler == BbSettings::UpscalerFsr411 ? "FSR 4.1.1"
-                : s.upscaler == BbSettings::UpscalerTaa    ? "TAA"
-                                                           : "");
+    const char* tag =
+        s.temporal == BbSettings::TemporalMetalFx          ? "MetalFX"
+        : s.temporal == BbSettings::TemporalMetalFxSpatial ? "MetalFX Spatial"
+        : s.temporal == BbSettings::TemporalFsr3           ? "FSR 3.1"
+        : s.temporal == BbSettings::TemporalFsr4           ? "FSR 4"
+        : s.temporal == BbSettings::TemporalDlss           ? "DLSS"
+        : s.temporal == BbSettings::TemporalFsr1           ? "FSR 1"
+                                                           : "";
+    const int fg = s.framegen.load(std::memory_order_relaxed);
+    const char* fg_tag =
+        fg == BbSettings::FrameGenMetalFx ? "  FG MetalFX"
+        : fg == BbSettings::FrameGenFsr3  ? "  FG FSR 3"
+                                          : "";
+    const char* mode = s.unlocked_fps.load() ? "  UNLOCKED" : "";
+    ImGui::Text(BbSettings::MenuText("%.0f FPS  %.1f ms  %s%s%s", "%.0f FPS  %.1f мс  %s%s%s"),
+                frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f, frame_ms_avg, tag, fg_tag,
+                mode);
     ImGui::End();
 }
 

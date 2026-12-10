@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef __APPLE__
+#include <chrono>
+#endif
 #include <cstddef>
 #include <optional>
 
@@ -11,13 +14,49 @@
 
 namespace Vulkan {
 
+#ifdef __APPLE__
+// On macOS 26 / KosmicKrisp (Metal 4), the GPU signals MTLSharedEvent (timeline semaphore /
+// fence) slightly before Apple's com.Metal4.CompletionQueue GCD thread runs
+// -[IOGPUMetal4CommandQueue commandBufferComplete:] ->
+// -[IOGPUMetal4CommandAllocator returnCommandBufferStorage:commandAllocatorGeneration:].
+// Resetting an MTL4CommandAllocator (via vkBeginCommandBuffer) or VkDescriptorPool immediately
+// when gpu_tick advances races with returnCommandBufferStorage: and crashes in
+// IOGPUResourceListReset or IOGPUMemoryInfo::removeResourceFromList:.
+// Wait for a non-blocking post-completion cooldown before recycling any slot.
+constexpr auto APPLE_METAL4_COMPLETION_COOLDOWN = std::chrono::milliseconds(50);
+#endif
+
 ResourcePool::ResourcePool(Semaphore* work_semaphore_, std::size_t grow_step_)
     : work_semaphore{work_semaphore_}, grow_step{grow_step_} {}
 
 std::size_t ResourcePool::CommitResource() {
     u64 gpu_tick = work_semaphore->KnownGpuTick();
-    const auto search = [this, gpu_tick](std::size_t begin,
-                                         std::size_t end) -> std::optional<std::size_t> {
+#ifdef __APPLE__
+    const auto now = std::chrono::steady_clock::now();
+    static constexpr auto never_used = std::chrono::steady_clock::time_point::min();
+    static constexpr auto in_flight = std::chrono::steady_clock::time_point::max();
+    const auto search = [this, &gpu_tick, now](std::size_t begin,
+                                               std::size_t end) -> std::optional<std::size_t> {
+        for (std::size_t iterator = begin; iterator < end; ++iterator) {
+            if (gpu_tick >= ticks[iterator]) {
+                if (completed_at[iterator] == in_flight) {
+                    completed_at[iterator] = now;
+                    continue;
+                }
+                if (completed_at[iterator] != never_used &&
+                    now - completed_at[iterator] < APPLE_METAL4_COMPLETION_COOLDOWN) {
+                    continue;
+                }
+                completed_at[iterator] = in_flight;
+                ticks[iterator] = work_semaphore->CurrentTick();
+                return iterator;
+            }
+        }
+        return std::nullopt;
+    };
+#else
+    const auto search = [this, &gpu_tick](std::size_t begin,
+                                          std::size_t end) -> std::optional<std::size_t> {
         for (std::size_t iterator = begin; iterator < end; ++iterator) {
             if (gpu_tick >= ticks[iterator]) {
                 ticks[iterator] = work_semaphore->CurrentTick();
@@ -26,6 +65,7 @@ std::size_t ResourcePool::CommitResource() {
         }
         return std::nullopt;
     };
+#endif
 
     // Try to find a free resource from the hinted position to the end.
     auto found = search(hint_iterator, ticks.size());
@@ -42,6 +82,9 @@ std::size_t ResourcePool::CommitResource() {
             // Both searches failed, the pool is full; handle it.
             const std::size_t free_resource = ManageOverflow();
 
+#ifdef __APPLE__
+            completed_at[free_resource] = in_flight;
+#endif
             ticks[free_resource] = work_semaphore->CurrentTick();
             found = free_resource;
         }
@@ -55,11 +98,18 @@ std::size_t ResourcePool::CommitResource() {
 std::size_t ResourcePool::ManageOverflow() {
     const std::size_t old_capacity = ticks.size();
     ticks.resize(old_capacity + grow_step);
+#ifdef __APPLE__
+    completed_at.resize(old_capacity + grow_step, std::chrono::steady_clock::time_point::min());
+#endif
     Allocate(old_capacity, old_capacity + grow_step);
     return old_capacity;
 }
 
+#ifdef __APPLE__
+constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 32;
+#else
 constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 4;
+#endif
 
 CommandPool::CommandPool(const Instance& instance, Semaphore* work_semaphore)
     : ResourcePool{work_semaphore, COMMAND_BUFFER_POOL_SIZE}, instance{instance} {
@@ -112,9 +162,9 @@ DescriptorHeap::DescriptorHeap(const Instance& instance, Semaphore* work_semapho
 
 DescriptorHeap::~DescriptorHeap() {
     device.destroyDescriptorPool(curr_pool);
-    for (const auto [pool, tick] : pending_pools) {
-        work_semaphore->Wait(tick);
-        device.destroyDescriptorPool(pool);
+    for (const auto& entry : pending_pools) {
+        work_semaphore->Wait(entry.tick);
+        device.destroyDescriptorPool(entry.pool);
     }
 }
 
@@ -152,15 +202,41 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     ASSERT_MSG(result == vk::Result::eErrorOutOfPoolMemory ||
                    result == vk::Result::eErrorFragmentedPool,
                "Unexpected error during descriptor set allocation: {}", vk::to_string(result));
-    pending_pools.emplace_back(curr_pool, work_semaphore->CurrentTick());
-    if (const auto [pool, tick] = pending_pools.front(); work_semaphore->IsFree(tick)) {
-        curr_pool = pool;
+    pending_pools.push_back(PendingPool{curr_pool, work_semaphore->CurrentTick()});
+    bool recycled = false;
+#ifdef __APPLE__
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& entry : pending_pools) {
+        if (!work_semaphore->IsFree(entry.tick)) {
+            break;
+        }
+        if (entry.completed_at.time_since_epoch().count() == 0) {
+            entry.completed_at = now;
+        }
+    }
+    if (auto& front = pending_pools.front();
+        work_semaphore->IsFree(front.tick) &&
+        front.completed_at.time_since_epoch().count() != 0 &&
+        now - front.completed_at >= APPLE_METAL4_COMPLETION_COOLDOWN) {
+        curr_pool = front.pool;
+        pending_pools.pop_front();
+        const auto reset_result = device.resetDescriptorPool(curr_pool);
+        ASSERT_MSG(reset_result == vk::Result::eSuccess,
+                   "Unexpected error resetting descriptor pool: {}", vk::to_string(reset_result));
+        recycled = true;
+    }
+#else
+    if (const auto& front = pending_pools.front(); work_semaphore->IsFree(front.tick)) {
+        curr_pool = front.pool;
         pending_pools.pop_front();
 
         const auto reset_result = device.resetDescriptorPool(curr_pool);
         ASSERT_MSG(reset_result == vk::Result::eSuccess,
                    "Unexpected error resetting descriptor pool: {}", vk::to_string(reset_result));
-    } else {
+        recycled = true;
+    }
+#endif
+    if (!recycled) {
         CreateDescriptorPool();
     }
 

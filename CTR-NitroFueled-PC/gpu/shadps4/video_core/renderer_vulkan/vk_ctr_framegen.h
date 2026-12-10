@@ -13,15 +13,17 @@
 // otherwise flat far depth and zero motion stand in and the optical flow carries the motion
 // alone (like driver-level frame generation), so it works with every upscaler and in menus.
 //
-// Threading: everything here runs on the GPU thread that calls Presenter::PrepareFrame (the
-// recording threads are drained by Scheduler::CommandBuffer first); OutputImage() is read by
-// the swap thread for a frame whose generation was recorded and submitted before.
+// Threading: Record() runs on the GPU thread that calls Presenter::PrepareFrame; on Apple
+// Silicon MetalFX FrameGen, Stage 1 (copy inputs to MTLHeap) is queued non-blockingly on
+// draw_scheduler in Record(), while Stage 2 (MTLFXFrameInterpolator) and Stage 3 (upload to
+// swapchain/output) run on PresentThread via ExecuteAsync() and RecordAsyncUpload().
 
 #pragma once
 
 #include <array>
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <utility>
 
 #include "common/types.h"
@@ -34,6 +36,9 @@ namespace Vulkan {
 
 class Instance;
 class Scheduler;
+#ifdef __APPLE__
+class MetalFxFrameGen;
+#endif
 
 class CtrFrameGen {
 public:
@@ -76,11 +81,25 @@ public:
     };
 
     /// Records conversion, preparation and interpolation for this real frame into the draw
-    /// scheduler's command buffer. True when OutputImage(slot) now holds the generated frame
-    /// to present before this one (General layout, the frame's format and size). False on
-    /// a history reset (the first frame, a size or mode change), with the setting off or for
-    /// frames it cannot take (10-bit HDR); on a failure it also turns itself off.
-    bool Record(const Inputs& in);
+    /// scheduler's command buffer. True when a generated frame will be available to present
+    /// before this one. When `out_async` is set to true (Apple MetalFX pipelined path), the
+    /// caller MUST invoke ExecuteAsync() (or DiscardAsync()) on PresentThread for this slot
+    /// even when Record() returned false (a reset frame that seeds MetalFX history).
+    bool Record(const Inputs& in, bool* out_async = nullptr);
+
+#ifdef __APPLE__
+    /// PresentThread (after draw_scheduler ready_tick completed): executes MetalFX FrameGen
+    /// for `slot`. Returns true if an interpolated frame is ready for RecordAsyncUpload().
+    bool ExecuteAsync(u32 slot, bool produce_output);
+
+    /// PresentThread: records vkCmdCopyBufferToImage from the completed MetalFX output buffer
+    /// into `dst_image` (already in TransferDstOptimal layout).
+    bool RecordAsyncUpload(Scheduler& present_scheduler, vk::CommandBuffer cmdbuf,
+                           vk::Image dst_image, u32 width, u32 height);
+
+    /// PresentThread: drops a skipped async slot (e.g. minimized window) and resets history.
+    void DiscardAsync(u32 slot);
+#endif
 
     /// The generated image of `slot` (valid after Record returned true for it).
     [[nodiscard]] vk::Image OutputImage(u32 slot) const {
@@ -113,6 +132,10 @@ private:
     Scheduler& scheduler;
 
     FfxVkFsr3_3_1_6FrameGenerationContext* context = nullptr;
+#ifdef __APPLE__
+    std::unique_ptr<MetalFxFrameGen> metalfx;
+    int active_backend = 0;
+#endif
     u32 width = 0, height = 0;
     std::atomic<bool> failed{false};
     bool announced = false;

@@ -492,6 +492,9 @@ void CameraMotion::Overlay(VideoCore::ImageId frame) {
          .descriptorType = vk::DescriptorType::eStorageBuffer,
          .pBufferInfo = &next_info},
     }};
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     const auto cmdbuf = scheduler.CommandBuffer();
     const Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "motion overlay"};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *overlay_pipeline);

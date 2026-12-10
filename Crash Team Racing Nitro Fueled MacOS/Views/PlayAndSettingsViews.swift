@@ -384,16 +384,25 @@ struct PlaySectionView: View {
 
     private var quickLaunchOptionsSection: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 24) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 18) {
                     Toggle("60 FPS Unlock Patch", isOn: Binding(
                         get: { store.gameIni.bool("patch_60fps", default: false) },
                         set: { newValue in
                             store.gameIni.setBool("patch_60fps", newValue)
+                            if !newValue && store.isUnlockedFrameRateEnabled {
+                                store.gameIni.setBool("unlocked_fps", false)
+                            }
                             store.saveGameIni()
                             store.reloadPatches()
                         }
                     ))
+
+                    Toggle("Unlocked Frame Rate", isOn: Binding(
+                        get: { store.isUnlockedFrameRateEnabled },
+                        set: { store.setUnlockedFrameRateMode($0) }
+                    ))
+                    .help("Removes the FPS cap and enables the 60 FPS unlock patch with 480 Hz virtual vblank. Uses tear-free display-synced presentation (up to 120 Hz+ on ProMotion) by default.")
 
                     Toggle("Fullscreen", isOn: Binding(
                         get: { store.gameIni.bool("fullscreen", default: false) },
@@ -403,13 +412,14 @@ struct PlaySectionView: View {
                         }
                     ))
 
-                    Toggle("Show FPS Overlay", isOn: Binding(
+                    Toggle("FPS Counter", isOn: Binding(
                         get: { store.gameIni.bool("show_fps", default: false) },
                         set: { newValue in
                             store.gameIni.setBool("show_fps", newValue)
                             store.saveGameIni()
                         }
                     ))
+                    .help("Displays live FPS, frame time (ms), upscaler, and Frame Generation status in the top-right corner.")
 
                     Spacer()
 
@@ -419,7 +429,41 @@ struct PlaySectionView: View {
                     .controlSize(.small)
                 }
 
-                Text("Tip: Press Shift + W, F1, or L3 + R3 in-game to open the live SacredFire overlay.")
+                Divider()
+
+                HStack(spacing: 20) {
+                    Picker("Upscaling", selection: Binding(
+                        get: { store.gameIni.string("temporal", default: "metalfx") },
+                        set: {
+                            store.gameIni.set("temporal", $0)
+                            store.saveGameIni()
+                        }
+                    )) {
+                        Text("MetalFX Temporal").tag("metalfx")
+                        Text("MetalFX Spatial").tag("metalfx_spatial")
+                        Text("AMD FSR 3.1").tag("fsr3")
+                        Text("AMD FSR 1.0").tag("fsr1")
+                        Text("Off").tag("off")
+                    }
+                    .frame(maxWidth: 250)
+
+                    Picker("Frame Gen", selection: Binding(
+                        get: { store.gameIni.string("framegen", default: "off") },
+                        set: {
+                            store.gameIni.set("framegen", $0)
+                            store.saveGameIni()
+                        }
+                    )) {
+                        Text("Off").tag("off")
+                        Text("Apple MetalFX (2×)").tag("metalfx")
+                        Text("AMD FSR 3.1 (2×)").tag("fsr3")
+                    }
+                    .frame(maxWidth: 250)
+
+                    Spacer()
+                }
+
+                Text("Tip: Press Shift + W, F1, or L3 + R3 in-game to open the live SacredFire overlay and toggle FPS counter, MetalFX upscaling, or Frame Generation at runtime.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -463,42 +507,36 @@ private struct StatusBadgeCard: View {
 struct GraphicsSectionView: View {
     @Bindable var store: LauncherStore
 
-    private let renderResChoices: [SettingChoice] = [
-        .init(label: "480p (854×480 — Performance)", value: "480"),
-        .init(label: "720p (1280×720 — HD)", value: "720"),
-        .init(label: "1080p (1920×1080 — Base PS4 Native)", value: "1080"),
-        .init(label: "1440p (2560×1440 — PS4 Pro Path)", value: "1440"),
-        .init(label: "1620p (2880×1620 — PS4 Pro High)", value: "1620"),
-        .init(label: "2160p (3840×2160 — 4K UHD, 7 GiB Heap)", value: "2160"),
-    ]
+    private let renderResChoices: [SettingChoice] = DisplayResolutionCatalog.renderChoices
 
-    private let outputResChoices: [SettingChoice] = [
-        .init(label: "1280×720 (16:9)", value: "1280x720"),
-        .init(label: "1920×1080 (16:9)", value: "1920x1080"),
-        .init(label: "2560×1440 (16:9)", value: "2560x1440"),
-        .init(label: "3840×2160 (16:9 4K)", value: "3840x2160"),
-        .init(label: "2560×1080 (21:9 UltraWide)", value: "2560x1080"),
-        .init(label: "3440×1440 (21:9 UltraWide)", value: "3440x1440"),
-        .init(label: "5120×1440 (32:9 Super UltraWide)", value: "5120x1440"),
-    ]
+    private let outputResChoices: [SettingChoice] = DisplayResolutionCatalog.outputChoices
 
-    private let aspectChoices: [SettingChoice] = [
-        .init(label: "16:9 (Standard Widescreen)", value: "16:9"),
-        .init(label: "21:9 (UltraWide)", value: "21:9"),
-        .init(label: "32:9 (Super UltraWide)", value: "32:9"),
-    ]
+    private let aspectChoices: [SettingChoice] = DisplayResolutionCatalog.aspectChoices
 
     private let upscalerChoices: [SettingChoice] = [
-        .init(label: "AMD FSR 3.1 (Temporal AA + Upscaling — Recommended)", value: "fsr3"),
+        .init(label: "Apple MetalFX Temporal (Native Apple Silicon — Recommended)", value: "metalfx"),
+        .init(label: "Apple MetalFX Spatial (Zero-Ghosting Spatial)", value: "metalfx_spatial"),
+        .init(label: "AMD FSR 3.1 (Temporal AA + Upscaling)", value: "fsr3"),
         .init(label: "AMD FSR 1.0 (Spatial EASU + RCAS)", value: "fsr1"),
         .init(label: "Off (Native Stretch)", value: "off"),
     ]
 
+    private let frameGenChoices: [SettingChoice] = [
+        .init(label: "Off", value: "off"),
+        .init(label: "Apple MetalFX Frame Generation (Native 2× — macOS 26+)", value: "metalfx"),
+        .init(label: "AMD FSR 3.1 Frame Generation (2× Output Rate)", value: "fsr3"),
+    ]
+
+    private let frameGenMotionChoices: [SettingChoice] = [
+        .init(label: "Optical Flow (Recommended)", value: "flow"),
+        .init(label: "Game Motion + Optical Flow", value: "game"),
+    ]
+
     private let presentModes: [SettingChoice] = [
-        .init(label: "Mailbox (Low-Latency Triple Buffered — Recommended)", value: "Mailbox"),
-        .init(label: "FIFO (Strict VSync)", value: "Fifo"),
+        .init(label: "FIFO (Tear-Free VSync / 120 Hz ProMotion — Recommended)", value: "Fifo"),
+        .init(label: "Mailbox (Falls back to tear-free FIFO on macOS)", value: "Mailbox"),
         .init(label: "FIFO Relaxed", value: "FifoRelaxed"),
-        .init(label: "Immediate (Uncapped Tear)", value: "Immediate"),
+        .init(label: "Immediate (Unsynced — May Tear / Flicker on macOS)", value: "Immediate"),
     ]
 
     private let fpsLimits: [SettingChoice] = [
@@ -545,11 +583,8 @@ struct GraphicsSectionView: View {
                 }
 
                 Picker("Output Resolution", selection: Binding(
-                    get: { store.gameIni.string("output_res", default: "1920x1080") },
-                    set: {
-                        store.gameIni.set("output_res", $0)
-                        store.saveGameIni()
-                    }
+                    get: { store.activeOutputResolution },
+                    set: { store.setOutputResolution($0) }
                 )) {
                     ForEach(outputResChoices) { item in
                         Text(item.label).tag(item.value)
@@ -557,11 +592,8 @@ struct GraphicsSectionView: View {
                 }
 
                 Picker("Aspect Ratio", selection: Binding(
-                    get: { store.gameIni.string("aspect_ratio", default: "16:9") },
-                    set: {
-                        store.gameIni.set("aspect_ratio", $0)
-                        store.saveGameIni()
-                    }
+                    get: { store.activeAspectRatio },
+                    set: { store.setAspectRatio($0) }
                 )) {
                     ForEach(aspectChoices) { item in
                         Text(item.label).tag(item.value)
@@ -578,8 +610,9 @@ struct GraphicsSectionView: View {
             }
 
             Section("Upscaling & Frame Pacing") {
+                let activeUpscaler = store.gameIni.string("temporal", default: "metalfx")
                 Picker("Upscaler / Anti-Aliasing", selection: Binding(
-                    get: { store.gameIni.string("temporal", default: "fsr3") },
+                    get: { activeUpscaler },
                     set: {
                         store.gameIni.set("temporal", $0)
                         store.saveGameIni()
@@ -590,38 +623,107 @@ struct GraphicsSectionView: View {
                     }
                 }
 
-                HStack {
-                    Text("FSR Sharpness")
-                    Spacer()
-                    Slider(
-                        value: Binding(
-                            get: { store.gameIni.double("fsr3_sharpness", default: 0.3) },
-                            set: {
-                                store.gameIni.set("fsr3_sharpness", String(format: "%.2f", $0))
-                                store.saveGameIni()
-                            }
-                        ),
-                        in: 0.0...1.0,
-                        step: 0.05
-                    )
-                    .frame(width: 200)
-                    Text(String(format: "%.2f", store.gameIni.double("fsr3_sharpness", default: 0.3)))
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 36, alignment: .trailing)
+                if activeUpscaler == "metalfx" || activeUpscaler == "metalfx_spatial" {
+                    Text(activeUpscaler == "metalfx"
+                        ? "Apple MetalFX Temporal reconstructs crisp high-resolution detail on Apple Silicon using CTR's depth buffer, motion vectors, and sub-pixel jitter via zero-copy Metal heap sharing."
+                        : "Apple MetalFX Spatial performs fast single-frame spatial upscaling on Apple Silicon with zero temporal ghosting — works across both races and menus.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
-                Toggle("AMD FSR 3.1 Frame Generation (2× Output Rate)", isOn: Binding(
-                    get: { store.gameIni.string("framegen", default: "off") == "fsr3" },
+                if activeUpscaler == "fsr3" || activeUpscaler == "fsr4" {
+                    HStack {
+                        Text("FSR Sharpness")
+                        Spacer()
+                        Slider(
+                            value: Binding(
+                                get: { store.gameIni.double("fsr3_sharpness", default: 0.3) },
+                                set: {
+                                    store.gameIni.set("fsr3_sharpness", String(format: "%.2f", $0))
+                                    store.saveGameIni()
+                                }
+                            ),
+                            in: 0.0...1.0,
+                            step: 0.05
+                        )
+                        .frame(width: 200)
+                        Text(String(format: "%.2f", store.gameIni.double("fsr3_sharpness", default: 0.3)))
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
+
+                let activeFrameGen = store.gameIni.string("framegen", default: "off")
+                Picker("Frame Generation", selection: Binding(
+                    get: { activeFrameGen },
                     set: {
-                        store.gameIni.set("framegen", $0 ? "fsr3" : "off")
+                        store.gameIni.set("framegen", $0)
                         store.saveGameIni()
                     }
-                ))
+                )) {
+                    ForEach(frameGenChoices) { item in
+                        Text(item.label).tag(item.value)
+                    }
+                }
+
+                if activeFrameGen == "metalfx" {
+                    Text("Native Apple MetalFX Frame Interpolation (MTLFXFrameInterpolator on macOS 26+) generates an intermediate frame on Apple Silicon GPUs for up to 2× output smoothness on 120 Hz+ ProMotion displays, with HUD decompositing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if activeFrameGen == "fsr3" {
+                    Text("AMD FSR 3.1 Frame Generation inserts an interpolated frame between each pair of game frames (2× display rate).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if activeFrameGen != "off" {
+                    Picker("Frame Generation Motion", selection: Binding(
+                        get: { store.gameIni.string("framegen_motion", default: "flow") },
+                        set: {
+                            store.gameIni.set("framegen_motion", $0)
+                            store.saveGameIni()
+                        }
+                    )) {
+                        ForEach(frameGenMotionChoices) { item in
+                            Text(item.label).tag(item.value)
+                        }
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { store.gameIni.bool("show_fps", default: false) },
+                    set: {
+                        store.gameIni.setBool("show_fps", $0)
+                        store.saveGameIni()
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Show In-Game FPS Counter")
+                        Text("Displays live FPS, frame time (ms), active upscaler, and Frame Generation status in the top-right corner.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { store.isUnlockedFrameRateEnabled },
+                    set: { store.setUnlockedFrameRateMode($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Unlocked Frame Rate Mode")
+                        Text("Enables the 60 FPS unlock patch, uncaps the frame limiter (0), and uses 480 Hz virtual vblank. Keeps tear-free display sync (up to 120 Hz+ on ProMotion) while pacing loading screens automatically so tracks load at full speed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 Picker("Frame Rate Limit", selection: Binding(
                     get: { store.gameIni.string("fps_limit", default: "60") },
                     set: {
                         store.gameIni.set("fps_limit", $0)
+                        if $0 != "0" && store.isUnlockedFrameRateEnabled {
+                            store.gameIni.setBool("unlocked_fps", false)
+                        }
                         store.saveGameIni()
                     }
                 )) {
@@ -629,9 +731,10 @@ struct GraphicsSectionView: View {
                         Text(item.label).tag(item.value)
                     }
                 }
+                .disabled(store.isUnlockedFrameRateEnabled)
 
                 Picker("Vulkan Present Mode", selection: Binding(
-                    get: { store.launcherIni.string("present_mode", default: "Mailbox") },
+                    get: { store.launcherIni.string("present_mode", default: "Fifo") },
                     set: {
                         store.launcherIni.set("present_mode", $0)
                         store.saveLauncherIni()
@@ -643,12 +746,15 @@ struct GraphicsSectionView: View {
                 }
 
                 Toggle("Asynchronous Shader Pipeline Compilation", isOn: Binding(
-                    get: { store.gameIni.bool("async_pipelines", default: false) },
+                    get: { store.gameIni.bool("async_pipelines", default: true) },
                     set: {
                         store.gameIni.setBool("async_pipelines", $0)
                         store.saveGameIni()
                     }
                 ))
+                Text("Compiles new Metal/Vulkan pipelines on background worker threads to prevent gameplay freezes on new tracks and effects.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Language") {

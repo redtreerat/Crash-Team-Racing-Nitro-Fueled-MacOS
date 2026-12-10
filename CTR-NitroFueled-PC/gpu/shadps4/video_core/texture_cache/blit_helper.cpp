@@ -100,6 +100,9 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
     state.depth_stencil_attachment.depth_clear = true;
     scheduler.BeginRendering(state);
 
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     const auto cmdbuf = scheduler.CommandBuffer();
     const Vulkan::Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "blit helper"};
     const vk::DescriptorImageInfo image_info = {
@@ -202,6 +205,9 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     state.color_attachments[0].is_clear = true;
     scheduler.BeginRendering(state);
 
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     const auto cmdbuf = scheduler.CommandBuffer();
     const Vulkan::Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "blit helper"};
     const vk::DescriptorImageInfo image_info = {

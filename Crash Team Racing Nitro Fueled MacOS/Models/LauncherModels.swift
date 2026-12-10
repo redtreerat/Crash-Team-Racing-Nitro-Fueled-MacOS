@@ -120,6 +120,18 @@ nonisolated enum CTRConstants {
     static let completeGameMinBytes: UInt64 = 10 * 1024 * 1024 * 1024 // 10 GiB
 }
 
+/// Single source of truth for first-run defaults and child-process environment shared by the
+/// SwiftUI launcher (`LauncherStore`) and the headless CLI (`RecompLauncherCLI`), so both
+/// launch paths behave identically.
+nonisolated enum LauncherDefaults {
+    static let fpsLimit = "60"
+    static let temporalUpscaler = "metalfx"
+    static let presentMode = "Fifo"
+    static let renderResolution = "1080"
+    /// arm64-only search path for child processes (no x86_64 `/usr/local` Homebrew prefix).
+    static let childProcessPATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+}
+
 nonisolated struct SettingChoice: Identifiable, Hashable, Sendable {
     let label: String
     let value: String
@@ -346,7 +358,7 @@ nonisolated struct GameFolderInfo: Sendable, Equatable {
     var isSplitPkgLayout: Bool = false
 
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        Int64(bytes).formatted(.byteCount(style: .file))
     }
 
     var regionBadge: String {
@@ -473,7 +485,7 @@ struct SaveSlotEntry: Identifiable, Sendable {
     var id: String { directoryName }
 
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        Int64(bytes).formatted(.byteCount(style: .file))
     }
 }
 
@@ -486,7 +498,7 @@ struct SaveBackupEntry: Identifiable, Sendable {
     var id: String { path.path }
 
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        Int64(bytes).formatted(.byteCount(style: .file))
     }
 }
 
@@ -500,3 +512,77 @@ struct DlcPackageEntry: Identifiable, Sendable {
 
     var id: String { fileName }
 }
+
+/// Stable-identity console line so trimming old lines off the front of the ring buffer
+/// doesn't shift SwiftUI row IDs and force every visible row to rebuild.
+nonisolated struct ConsoleLogLine: Identifiable, Sendable, Equatable {
+    let id: Int
+    let text: String
+}
+
+// MARK: - Display & Aspect Ratio Catalog
+
+/// Shared catalog for 16:9 and UltraWide display pairings.
+nonisolated enum DisplayResolutionCatalog {
+    static let outputChoices: [SettingChoice] = [
+        .init(label: "1280×720 (16:9)", value: "1280x720"),
+        .init(label: "1920×1080 (16:9)", value: "1920x1080"),
+        .init(label: "2560×1440 (16:9)", value: "2560x1440"),
+        .init(label: "3840×2160 (16:9 4K)", value: "3840x2160"),
+        .init(label: "2560×1080 (21:9 UltraWide)", value: "2560x1080"),
+        .init(label: "3440×1440 (21:9 UltraWide)", value: "3440x1440"),
+        .init(label: "5120×1440 (32:9 Super UltraWide)", value: "5120x1440"),
+    ]
+
+    static let aspectChoices: [SettingChoice] = [
+        .init(label: "16:9 (Standard Widescreen)", value: "16:9"),
+        .init(label: "21:9 (UltraWide)", value: "21:9"),
+        .init(label: "32:9 (Super UltraWide)", value: "32:9"),
+    ]
+
+    static let renderChoices: [SettingChoice] = [
+        .init(label: "480p (854×480 — Performance)", value: "480"),
+        .init(label: "720p (1280×720 — HD)", value: "720"),
+        .init(label: "1080p (1920×1080 — Base PS4 Native)", value: "1080"),
+        .init(label: "1440p (2560×1440 — PS4 Pro Path)", value: "1440"),
+        .init(label: "1620p (2880×1620 — PS4 Pro High)", value: "1620"),
+        .init(label: "2160p (3840×2160 — 4K UHD, 7 GiB Heap)", value: "2160"),
+    ]
+
+    static func normalizedAspect(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "21:9", "21x9": return "21:9"
+        case "32:9", "32x9": return "32:9"
+        default: return "16:9"
+        }
+    }
+
+    static func normalizedOutputRes(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if outputChoices.contains(where: { $0.value == trimmed }) {
+            return trimmed
+        }
+        return "1920x1080"
+    }
+
+    static func aspectRatio(forOutputRes outputRes: String) -> String {
+        switch outputRes {
+        case "2560x1080", "3440x1440":
+            return "21:9"
+        case "5120x1440":
+            return "32:9"
+        default:
+            return "16:9"
+        }
+    }
+
+    static func defaultOutputRes(forAspect aspect: String) -> String {
+        switch normalizedAspect(aspect) {
+        case "21:9": return "3440x1440"
+        case "32:9": return "5120x1440"
+        default: return "1920x1080"
+        }
+    }
+}
+
+

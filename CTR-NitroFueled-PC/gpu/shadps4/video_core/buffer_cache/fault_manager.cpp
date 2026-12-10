@@ -141,6 +141,9 @@ void FaultManager::ProcessFaultBuffer() {
         },
     }};
     scheduler.EndRendering();
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     const auto cmdbuf = scheduler.CommandBuffer();
     const Vulkan::Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "fault buffer"};
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{

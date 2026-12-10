@@ -793,6 +793,11 @@ def main():
                     env['VK_DRIVER_FILES'] = str(icd)
                     env['VK_ICD_FILENAMES'] = str(icd)
                     break
+        if not env.get('MESA_SHADER_CACHE_DIR'):
+            mesa_cache = data / 'user' / 'cache' / 'mesa_shader_cache'
+            mesa_cache.mkdir(parents=True, exist_ok=True)
+            env['MESA_SHADER_CACHE_DIR'] = str(mesa_cache)
+        env.setdefault('MESA_SHADER_CACHE_DISABLE', 'false')
     # Instruction sets this CPU lacks (MOVBE, BMI1, LZCNT): the ISA rewrite covers them; exit 20
     # is a set nothing covers.
     features = subprocess.run([str(probe), '--cpu-features'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -927,9 +932,18 @@ def main():
                        '--patches-config', env.get('BB_PATCHES_CONFIG', data / 'patches.json'),
                        '--app-version', app_version, '--title-id', title_id, '--out', out,
                        '--settings', uw_mode.render_config if uw_mode.enabled else config)
+            unlocked_mode = env.get('BB_UNLOCKED_FPS') == '1' or ini_has(config, 'unlocked_fps=1')
+            if unlocked_mode:
+                env['BB_UNLOCKED_FPS'] = '1'
+                if sys.platform != 'darwin':
+                    env['BB_PRESENT_MODE'] = 'Immediate'
             if user_vblank:
                 env['BB_VBLANK_HZ'] = user_vblank
-            elif ini_has(config, 'patch_60fps=1'):
+            elif unlocked_mode:
+                env['BB_VBLANK_HZ'] = '480'
+                mode_label = env.get('BB_PRESENT_MODE', 'Fifo') if sys.platform == 'darwin' else 'Immediate'
+                say(f'Unlocked frame rate mode on: virtual vblank 480 Hz, {mode_label} present')
+            elif ini_has(config, 'patch_60fps=1') or ini_has(config, 'fps_limit=0'):
                 # The game's own limiter paces frames; a 60 Hz vblank would quantize late frames.
                 env['BB_VBLANK_HZ'] = '480'
                 say('60 FPS patch on: virtual vblank 480 Hz')

@@ -64,7 +64,7 @@ GraphicsPipeline::GraphicsPipeline(
     pipeline_layout = std::move(layout);
     SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
 
-    if (!preloading) {
+    if (!preloading && sdata.vertex_attributes.empty() && sdata.vertex_bindings.empty()) {
         VertexInputs<AmdGpu::Buffer> guest_buffers;
         if (!instance.IsVertexInputDynamicState()) {
             const auto& vs_info = runtime_infos[u32(Shader::SwStage::Vertex)].sw.vs;
@@ -624,10 +624,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             (key.emulate_gs && stage->sw_stage == Shader::SwStage::Geometry)
                 ? vk::ShaderStageFlagBits::eCompute
                 : LogicalStageToStageBit[u32(stage->sw_stage)];
-        for (const auto& buffer : stage->buffers) {
-            const auto sharp =
-                preloading ? AmdGpu::Buffer{}
-                           : buffer.GetSharp(*stage); // See for the comment in compute PL creation
+        for ([[maybe_unused]] const auto& buffer : stage->buffers) {
             bindings.push_back({
                 .binding = binding++,
                 .descriptorType = vk::DescriptorType::eStorageBuffer,

@@ -71,9 +71,9 @@ DLSS_QUALITIES={'dlaa':1.0,'quality':2/3,'balanced':0.58,'performance':0.5,'ultr
 
 def render_plan(settings):
     """How the game renders, from bbport.ini: a dict with `label`, `scale` (the render scale
-    relative to 1920x1080 patched at 0x17aa662, None for the game's own), `pro` (the PS4 Pro path,
-    BB_NEO=1), `single` (the Pro path's output doubling removed: a 1080p picture) and `heap` (the
-    larger GPU heap, needed above a 1.5 scale), or None when nothing is set."""
+    patched at 0x17aa662, None for the game's own), `pro` (the PS4 Pro path, BB_NEO=1), `single`
+    (the Pro path's output doubling removed: a 1080p picture) and `heap` (the larger GPU heap,
+    needed above 1620p)."""
     s=settings or {}
     quality=s.get('dlss_quality')
     if s.get('temporal')=='dlss' and quality in DLSS_QUALITIES:
@@ -108,7 +108,7 @@ def render_patches(settings):
         lines.append(dict(Type='bytes',Address='0x017aa658',Value='909090',
                           Signature=OUTPUT_DOUBLE_SIGNATURE,SignatureOffset='0x10'))
     if plan['heap']:
-        # 960 MiB -> 1792 MiB (0x70000000): native 4K with 2x MSAA does not fit the Pro's heap.
+        # 960 MiB -> 1792 MiB (0x70000000): high-resolution targets do not fit the Pro's 960 MiB heap.
         lines.append(dict(Type='bytes',Address='0x01fbb93e',Value='70',
                           Signature=GPU_HEAP_SIGNATURE,SignatureOffset='0x6'))
     if not lines:
@@ -223,6 +223,10 @@ def external_selection(found, config, ini=None):
         online_patch=GAME_PATCH_KEYS['patch_online_key']
         enabled.add(online_patch)
         disabled.discard(online_patch)
+    if os.environ.get('BB_UNLOCKED_FPS', (ini or {}).get('unlocked_fps', '0'))=='1':
+        fps_patch=GAME_PATCH_KEYS['patch_60fps']
+        enabled.add(fps_patch)
+        disabled.discard(fps_patch)
     # The 1080p Pro patch follows render_res (Settings > Internal resolution, the in-game menu).
     pro_1080p=GAME_PATCH_KEYS['patch_pro_1080p']
     # With render_res the Pro mode follows it (run.py): 1080p runs the base PS4 path, so the

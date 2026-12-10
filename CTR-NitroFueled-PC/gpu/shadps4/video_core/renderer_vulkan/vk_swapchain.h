@@ -3,6 +3,9 @@
 
 #pragma once
 
+#ifdef __APPLE__
+#include <chrono>
+#endif
 #include <mutex>
 #include <vector>
 #include "common/types.h"
@@ -41,6 +44,9 @@ public:
     vk::PresentModeKHR GetPresentMode() const {
         return present_mode;
     }
+
+    /// True when live settings (e.g., Unlocked Frame Rate Mode) require switching present mode.
+    bool NeedsPresentModeChange() const;
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
@@ -131,7 +137,9 @@ private:
     vk::SurfaceKHR surface{};
     vk::SurfaceFormatKHR surface_format;
     vk::Format view_format;
-    vk::PresentModeKHR present_mode;
+    vk::PresentModeKHR present_mode{vk::PresentModeKHR::eFifo};
+    std::vector<vk::PresentModeKHR> available_present_modes;
+    vk::PresentModeKHR ResolvePresentMode(const std::vector<vk::PresentModeKHR>& modes) const;
     vk::Extent2D extent;
     vk::SurfaceTransformFlagBitsKHR transform;
     vk::CompositeAlphaFlagBitsKHR composite_alpha;
@@ -142,6 +150,7 @@ private:
 #ifdef __APPLE__
     std::vector<vk::Fence> present_complete_fences;
     std::vector<bool> present_complete_pending;
+    std::vector<std::chrono::steady_clock::time_point> present_submitted_at;
 #endif
     u32 width = 0;
     u32 height = 0;

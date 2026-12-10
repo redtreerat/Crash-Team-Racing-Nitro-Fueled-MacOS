@@ -66,13 +66,19 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps = i != 0;
     } else if (key == "fps_limit") {
         v.fps_limit = std::clamp(i, 0, 1000);
+    } else if (key == "unlocked_fps") {
+        v.unlocked_fps = i != 0;
     } else if (key == "framegen_motion") {
         v.framegen_motion = value == "game" ? 1 : 0;
     } else if (key == "framegen") {
-        // off | fsr3 (fsr, on and 1 from test builds). Anything else: off.
-        v.framegen = (value == "fsr3" || value == "fsr" || value == "on" || value == "1")
-                         ? FrameGenFsr3
-                         : FrameGenOff;
+        // off | fsr3 | metalfx (fsr, on and 1 from test builds). Anything else: off.
+        if (value == "metalfx" || value == "mfx") {
+            v.framegen = FrameGenMetalFx;
+        } else if (value == "fsr3" || value == "fsr" || value == "on" || value == "1") {
+            v.framegen = FrameGenFsr3;
+        } else {
+            v.framegen = FrameGenOff;
+        }
     } else if (key == "async_pipelines") {
         v.async_pipelines = i != 0;
     } else if (key == "msaa") {
@@ -126,9 +132,9 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             }
         }
     } else if (key == "aspect_ratio") {
-        if (value == "21:9" || value == "21x9") v.aspect_ratio = 1;
-        else if (value == "32:9" || value == "32x9") v.aspect_ratio = 2;
-        else v.aspect_ratio = 0;
+        if (value == "21:9" || value == "21x9") v.aspect_ratio = Aspect21x9;
+        else if (value == "32:9" || value == "32x9") v.aspect_ratio = Aspect32x9;
+        else v.aspect_ratio = Aspect16x9;
     } else {
         for (int e = 0; e < EffectCount; ++e) {
             if (key == Effects[e].key) {
@@ -216,6 +222,7 @@ void Load() {
         }
     }
     const std::pair<const char*, const char*> env_keys[] = {
+        {"BB_SHOW_FPS", "show_fps"},
         {"BB_FRAMEGEN", "framegen"},              {"BB_FRAMEGEN_MOTION", "framegen_motion"},
         {"BB_FSR_SHARPNESS", "sharpness"},        {"BB_JITTER", "jitter"},
         {"BB_REACTIVE", "reactive"},              {"BB_REACTIVE_SCALE", "reactive_scale"},
@@ -239,6 +246,12 @@ void Load() {
         for (int t = 0; t < TemporalCount; ++t) {
             if (std::strcmp(temporal, TemporalNames[t]) == 0) v.temporal = t;
         }
+    }
+    if (const char* unlocked = std::getenv("BB_UNLOCKED_FPS")) {
+        v.unlocked_fps = unlocked[0] == '1' || unlocked[0] == 'y' || unlocked[0] == 't';
+    }
+    if (v.unlocked_fps.load()) {
+        v.fps_limit = 0;
     }
     if (const char* full = std::getenv("BB_FULLSCREEN")) {
         v.fullscreen = full[0] == '1';
@@ -343,6 +356,7 @@ void Save() {
     put("debug_view", std::to_string(v.debug_view.load()));
     put("show_fps", flag(v.show_fps));
     put("fps_limit", std::to_string(v.fps_limit.load()));
+    put("unlocked_fps", flag(v.unlocked_fps));
     put("framegen", FrameGenNames[std::clamp(v.framegen.load(), 0, FrameGenCount - 1)]);
     put("framegen_motion", v.framegen_motion ? "game" : "flow");
     put("async_pipelines", flag(v.async_pipelines));
@@ -364,11 +378,15 @@ void Save() {
     put("dlss_output", std::to_string(DlssOutputHeights[v.dlss_output ? 1 : 0]));
     put("dlss_model", DlssModelNames[v.dlss_model ? 1 : 0]);
     put("fsr3_sharpness", fixed(v.fsr3_sharpness, 2));
-    put("output_res", std::to_string(OutputWidths[v.output_res]) + "x" +
-                          std::to_string(OutputHeights[v.output_res]));
+    const int out_idx = std::clamp(v.output_res.load(), 0, OutputCount - 1);
+    put("output_res", std::to_string(OutputWidths[out_idx]) + "x" +
+                          std::to_string(OutputHeights[out_idx]));
     {
-        const int aspect = std::clamp(v.aspect_ratio.load(), 0, 2);
-        put("aspect_ratio", aspect == 1 ? "21:9" : aspect == 2 ? "32:9" : "16:9");
+        const int aspect = std::clamp(v.aspect_ratio.load(), 0, AspectCount - 1);
+        const char* aspect_str = aspect == Aspect21x9   ? "21:9"
+                                 : aspect == Aspect32x9 ? "32:9"
+                                                        : "16:9";
+        put("aspect_ratio", aspect_str);
     }
     // Read by run.sh at start.
     put("live_resolution", v.live_resolution < 0 ? "auto" : flag(v.live_resolution != 0));

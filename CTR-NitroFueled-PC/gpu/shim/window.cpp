@@ -99,7 +99,7 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     // Keep the window hidden (and out of macOS fullscreen space) until Vulkan & shader cache
     // warmup complete, then Reveal() brings it up right before rendering starts.
     deferred_fullscreen = fullscreen;
-    shown = false;
+    shown.store(false, std::memory_order_release);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
 #else
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, fullscreen);
@@ -275,10 +275,10 @@ void WindowSDL::UpdateTextTitle() {
 }
 
 void WindowSDL::Reveal() {
-    if (!window || shown) {
+    if (!window || shown.load(std::memory_order_acquire)) {
         return;
     }
-    shown = true;
+    shown.store(true, std::memory_order_release);
     SDL_ShowWindow(window);
     if (deferred_fullscreen) {
         if (!SDL_SetWindowFullscreen(window, true)) {
@@ -296,7 +296,7 @@ void WindowSDL::Reveal() {
 
 bool WindowSDL::PollEvents() {
     // SacredFire: the menu's fullscreen switch applies here, on the window thread.
-    if (shown) {
+    if (shown.load(std::memory_order_acquire)) {
         // A failure is logged once per requested state, not on every poll.
         static int failed_for = -1;
         const bool want = BbSettings::Get().fullscreen.load(std::memory_order_relaxed);

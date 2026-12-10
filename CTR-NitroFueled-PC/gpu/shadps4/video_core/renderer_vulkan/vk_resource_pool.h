@@ -3,6 +3,9 @@
 
 #pragma once
 
+#ifdef __APPLE__
+#include <chrono>
+#endif
 #include <deque>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -47,6 +50,11 @@ protected:
     std::size_t grow_step = 0;     ///< Number of new resources created after an overflow
     std::size_t hint_iterator = 0; ///< Hint to where the next free resources is likely to be found
     std::vector<u64> ticks;        ///< Ticks for each resource
+#ifdef __APPLE__
+    /// Timestamp when each resource's GPU tick was first observed complete.
+    /// min() = never used, max() = currently in-flight, otherwise steady_clock timestamp.
+    std::vector<std::chrono::steady_clock::time_point> completed_at;
+#endif
 };
 
 class CommandPool final : public ResourcePool {
@@ -84,7 +92,14 @@ private:
     u32 descriptor_heap_count;
     std::span<const vk::DescriptorPoolSize> pool_sizes;
     vk::DescriptorPool curr_pool;
-    std::deque<std::pair<vk::DescriptorPool, u64>> pending_pools;
+    struct PendingPool {
+        vk::DescriptorPool pool;
+        u64 tick;
+#ifdef __APPLE__
+        std::chrono::steady_clock::time_point completed_at{};
+#endif
+    };
+    std::deque<PendingPool> pending_pools;
     using DescSetBatch = boost::container::static_vector<vk::DescriptorSet, DescriptorSetBatch>;
     tsl::robin_map<u64, DescSetBatch> descriptor_sets;
 };

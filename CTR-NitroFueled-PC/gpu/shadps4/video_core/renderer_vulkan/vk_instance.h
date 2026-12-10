@@ -505,6 +505,11 @@ public:
         return image_view_min_lod;
     }
 
+    /// Returns whether VK_EXT_external_memory_metal is enabled (macOS KosmicKrisp MetalFX interop).
+    bool IsExternalMemoryMetalSupported() const {
+        return external_memory_metal;
+    }
+
     /// Returns whether the device can report memory usage.
     bool CanReportMemoryUsage() const {
         return supports_memory_budget;
@@ -607,6 +612,7 @@ private:
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
     bool cooperative_matrix{};      // bbport: VK_KHR_cooperative_matrix (FSR 4.1.1 FP8 variant)
     bool shader_float8{};           // bbport: VK_EXT_shader_float8 with FP8 matrices (RDNA4)
+    bool external_memory_metal{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};

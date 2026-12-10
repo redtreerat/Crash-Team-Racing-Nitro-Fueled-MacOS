@@ -164,7 +164,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 }
 
 Presenter::~Presenter() {
-    framegen.Reset(); // SacredFire: before the schedulers stop
+    draw_scheduler.Finish();
+    present_scheduler.Finish();
+    flip_scheduler.Finish();
+    framegen.Reset(); // SacredFire: after both draw & present schedulers are idle
     if (fg_hudless_view) {
         draw_scheduler.Finish();
         instance.GetDevice().destroyImageView(fg_hudless_view);
@@ -193,12 +196,36 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
 
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
+#ifdef __APPLE__
+    // Defer destruction of the old frame image/view through draw_scheduler (50 ms Metal 4
+    // completion cooldown + submit_mutex) so com.Metal4.CompletionQueue cannot race on
+    // IOGPUMetalResource dealloc while releasing the previous Present command buffer.
+    if (frame->image_view || frame->image) {
+        const vk::ImageView old_view = frame->image_view;
+        const vk::Image old_image = frame->image;
+        const VmaAllocation old_alloc = frame->allocation;
+        const VmaAllocator allocator = instance.GetAllocator();
+        draw_scheduler.DeferOperation([device, allocator, old_view, old_image, old_alloc] {
+            if (old_view) {
+                device.destroyImageView(old_view);
+            }
+            if (old_image) {
+                vmaDestroyImage(allocator, old_image, old_alloc);
+            }
+        });
+        frame->image_view = nullptr;
+        frame->image = nullptr;
+        frame->allocation = nullptr;
+    }
+    std::scoped_lock submit_lk{Scheduler::submit_mutex};
+#else
     if (frame->image_view) {
         device.destroyImageView(frame->image_view);
     }
     if (frame->image) {
         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
     }
+#endif
 
     const vk::Format format = swapchain.GetSurfaceFormat().format;
     const vk::ImageCreateInfo image_info = {
@@ -279,6 +306,9 @@ Frame* Presenter::PrepareLastFrame() {
     }
 
     auto& scheduler = flip_scheduler;
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     scheduler.EndRendering();
     const auto cmdbuf = scheduler.CommandBuffer();
 
@@ -497,8 +527,12 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     // Request a free presentation frame.
     Frame* frame = GetRenderFrame();
     frame->fg_ready = false;
+    frame->fg_async = false;
 
     auto& scheduler = present_thread ? present_scheduler : draw_scheduler;
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     scheduler.EndRendering();
 
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -570,6 +604,8 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // Free the frame for reuse
     const auto free_frame = [&] {
+        frame->fg_ready = false;
+        frame->fg_async = false;
         if (!is_reusing_frame) {
             last_submit_frame = frame;
             std::scoped_lock fl{free_mutex};
@@ -578,8 +614,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
     };
 
-    // bbport: nothing to present to while the window is minimised (a 0x0 surface, issue #31).
-    if (window.GetWidth() == 0 || window.GetHeight() == 0) {
+    // bbport: nothing to present to while the window is minimised (a 0x0 surface, issue #31)
+    // or not yet revealed on macOS.
+    if (!window.IsShown() || window.GetWidth() == 0 || window.GetHeight() == 0) {
+#ifdef __APPLE__
+        if (frame->fg_async) {
+            framegen.DiscardAsync(frame->id);
+        }
+#endif
         free_frame();
         return;
     }
@@ -588,10 +630,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // the recording threads submit concurrently (submit_mutex). Unlocked, switching to
     // fullscreen in game corrupted the heap on NVIDIA (0xc0000374).
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight() ||
-        !swapchain.IsPresentable()) {
+        !swapchain.IsPresentable() || swapchain.NeedsPresentModeChange()) {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.IsPresentable()) {
+#ifdef __APPLE__
+            if (frame->fg_async) {
+                framegen.DiscardAsync(frame->id);
+            }
+#endif
             free_frame();
             return;
         }
@@ -600,11 +647,41 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // SacredFire: frame generation. The generated frame lies halfway between the previous game
     // frame and this one: it goes out first, this frame half a game frame later. FIFO paces
     // the two presents by itself (one per refresh); Mailbox and Immediate need the wait.
-    if (is_game_frame && !is_reusing_frame && framegen.Enabled()) {
+    const bool fg_was_async = frame->fg_async;
+    bool fg_waited_draw = false;
+    if (is_game_frame && !is_reusing_frame && (framegen.Enabled() || fg_was_async)) {
         ++fg_flips;
+#ifdef __APPLE__
+        if (fg_was_async) {
+            // Wait for Liverpool's draw submission (including copyImageToBuffer into MTLHeap)
+            // WITHOUT holding submit_mutex so Liverpool + RecorderThread keep recording Frame N+1!
+            if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
+                draw_scheduler.WaitSubmitted(frame->ready_tick);
+                draw_scheduler.GetWorkSemaphore()->Wait(frame->ready_tick);
+                fg_waited_draw = true;
+            }
+            const bool want_output = frame->fg_ready && framegen.Enabled() && !BbOverlay::MenuOpen();
+            const bool produced = framegen.ExecuteAsync(frame->id, want_output);
+            if (!frame->fg_ready) {
+                // History reset frame: ExecuteAsync seeded MetalFX history; real frame goes alone.
+            } else if (produced && PresentGenerated(frame, true)) {
+                ++fg_presented;
+                if (swapchain.GetPresentMode() != vk::PresentModeKHR::eFifo &&
+                    swapchain.GetPresentMode() != vk::PresentModeKHR::eFifoRelaxed) {
+                    const auto half = std::chrono::duration<float, std::milli>(
+                        std::clamp(frame->fg_interval_ms * 0.5f, 0.0f, 25.0f));
+                    std::this_thread::sleep_until(
+                        std::chrono::steady_clock::now() +
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(half));
+                }
+            } else {
+                ++fg_skipped;
+            }
+        } else
+#endif
         if (!frame->fg_ready) {
             // A history reset (first frame, a load, a size change): the frame goes out alone.
-        } else if (!BbOverlay::MenuOpen() && PresentGenerated(frame)) {
+        } else if (!BbOverlay::MenuOpen() && PresentGenerated(frame, false)) {
             ++fg_presented;
             if (swapchain.GetPresentMode() != vk::PresentModeKHR::eFifo &&
                 swapchain.GetPresentMode() != vk::PresentModeKHR::eFifoRelaxed) {
@@ -638,12 +715,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
         // The generated present may have recreated the swapchain (resize, lost surface).
         if (window.GetWidth() == 0 || window.GetHeight() == 0 || !swapchain.IsPresentable()) {
-            frame->fg_ready = false;
             free_frame();
             return;
         }
     }
     frame->fg_ready = false;
+    frame->fg_async = false;
 
     // On macOS / KosmicKrisp (Metal 4), vkAcquireNextImageKHR records an internal WSI blit
     // command buffer on the device/queue. Wait for the previous present on this slot unlocked,
@@ -672,7 +749,18 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     ASSERT_MSG(reset_result == vk::Result::eSuccess,
                "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
 
-    // bbport: the game frame is blitted (letterboxed) straight into the swapchain image.
+    // bbport: the frame's submission goes out from a recording thread (BB_ASYNC_SUBMIT); this
+    // one, waiting for it on the same queue, must not get there first. Wait BEFORE locking
+    // submit_mutex on macOS so we never hold submit_mutex across a WaitSubmitted wait.
+    if (!fg_waited_draw && frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
+        draw_scheduler.WaitSubmitted(frame->ready_tick);
+    }
+
+#ifdef __APPLE__
+    std::scoped_lock present_encode_lock{Scheduler::submit_mutex};
+#endif
+
+    // bbport: the game frame is copied (1:1) or blitted (letterboxed) straight into the swapchain.
     const vk::Image swapchain_image = swapchain.Image();
     auto& scheduler = present_scheduler;
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -688,6 +776,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     {
         const vk::Extent2D extent = swapchain.GetExtent();
         SetExpectedGameSize(s32(extent.width), s32(extent.height));
+        const vk::Rect2D dst_rect =
+            FitImage(s32(frame->width), s32(frame->height), s32(extent.width), s32(extent.height));
+        const bool full_cover = dst_rect.offset.x == 0 && dst_rect.offset.y == 0 &&
+                                dst_rect.extent.width == extent.width &&
+                                dst_rect.extent.height == extent.height;
+        const bool exact_copy = full_cover && frame->width == extent.width &&
+                                frame->height == extent.height && !frame->is_hdr &&
+                                !swapchain.GetHDR();
+
         const vk::ImageSubresourceRange color_range{
             .aspectMask = vk::ImageAspectFlagBits::eColor,
             .baseMipLevel = 0,
@@ -720,18 +817,36 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
-        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-        cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
-        const vk::MemoryBarrier clear_done{
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
-        cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                         vk::ImageLayout::eTransferDstOptimal,
-                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
-                         vk::Filter::eLinear);
+        if (!full_cover) {
+            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
+                                   color_range);
+            const vk::MemoryBarrier clear_done{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        }
+        if (exact_copy) {
+            const vk::ImageCopy copy_region{
+                .srcSubresource = MakeImageSubresourceLayers(),
+                .srcOffset = {0, 0, 0},
+                .dstSubresource = MakeImageSubresourceLayers(),
+                .dstOffset = {0, 0, 0},
+                .extent = {extent.width, extent.height, 1},
+            };
+            cmdbuf.copyImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                             vk::ImageLayout::eTransferDstOptimal, copy_region);
+        } else {
+            cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                             vk::ImageLayout::eTransferDstOptimal,
+                             MakeImageBlit(s32(frame->width), s32(frame->height),
+                                           s32(dst_rect.extent.width), s32(dst_rect.extent.height),
+                                           dst_rect.offset.x, dst_rect.offset.y),
+                             vk::Filter::eLinear);
+        }
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         const bool overlay = BbOverlay::Visible();
         const std::array post_barriers{
@@ -784,15 +899,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
 
     // Flush vulkan commands.
-
-    // bbport: the frame's submission goes out from a recording thread (BB_ASYNC_SUBMIT); this
-    // one, waiting for it on the same queue, must not get there first.
-    if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
-        draw_scheduler.WaitSubmitted(frame->ready_tick);
-    }
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
-    info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    if (!fg_waited_draw) {
+        info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    }
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
     scheduler.Flush(info);
@@ -954,6 +1065,7 @@ vk::Image Presenter::PrepareHudless(Frame* frame, VAddr cpu_address, vk::Extent2
 
 void Presenter::GenerateFrame(Frame* frame, vk::Image hudless) {
     frame->fg_ready = false;
+    frame->fg_async = false;
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = 100.0f;
     if (fg_last_prepare.time_since_epoch().count() != 0) {
@@ -997,13 +1109,13 @@ void Presenter::GenerateFrame(Frame* frame, vk::Image hudless) {
             out.forward[i] = v.forward[i];
         }
     }
-    frame->fg_ready = framegen.Record(in);
+    frame->fg_ready = framegen.Record(in, &frame->fg_async);
     frame->fg_hudless = bool(hudless);
 }
 
-bool Presenter::PresentGenerated(Frame* frame) {
+bool Presenter::PresentGenerated(Frame* frame, bool async_metalfx) {
     const vk::Image image = framegen.OutputImage(frame->id);
-    if (!image || window.GetWidth() == 0 || window.GetHeight() == 0) {
+    if ((!async_metalfx && !image) || window.GetWidth() == 0 || window.GetHeight() == 0) {
         return false;
     }
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight() ||
@@ -1020,82 +1132,282 @@ bool Presenter::PresentGenerated(Frame* frame) {
             return false;
         }
     }
+    // The generated image was written by this frame's draw submission (non-async path).
+    // Wait BEFORE acquiring submit_mutex on macOS.
+    if (!async_metalfx && frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
+        draw_scheduler.WaitSubmitted(frame->ready_tick);
+    }
+#ifdef __APPLE__
+    std::scoped_lock present_encode_lock{Scheduler::submit_mutex};
+#endif
     const vk::Image swapchain_image = swapchain.Image();
     const vk::Extent2D extent = swapchain.GetExtent();
     auto& scheduler = present_scheduler;
     const auto cmdbuf = scheduler.CommandBuffer();
-    DumpFrameGenIfDue(instance, scheduler, cmdbuf, image, frame->image,
-                      frame->fg_hudless ? vk::Image(fg_hudless_image) : vk::Image{},
-                      frame->width, frame->height, swapchain.GetSurfaceFormat().format);
     const vk::ImageSubresourceRange color_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-    const std::array pre_barriers{
-        vk::ImageMemoryBarrier{
-            .srcAccessMask = vk::AccessFlagBits::eNone,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .oldLayout = vk::ImageLayout::eUndefined,
-            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = swapchain_image,
-            .subresourceRange = color_range,
-        },
-        vk::ImageMemoryBarrier{
-            .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
-            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = color_range,
-        },
-    };
-    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-                           {}, {}, pre_barriers);
-    const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-    cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
-                           color_range);
-    const vk::MemoryBarrier clear_done{
-        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-    };
-    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-                           clear_done, {}, {});
-    cmdbuf.blitImage(image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                     vk::ImageLayout::eTransferDstOptimal,
-                     MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
-                     vk::Filter::eLinear);
+    const vk::Rect2D dst_rect =
+        FitImage(s32(frame->width), s32(frame->height), s32(extent.width), s32(extent.height));
+    const bool full_cover = dst_rect.offset.x == 0 && dst_rect.offset.y == 0 &&
+                            dst_rect.extent.width == extent.width &&
+                            dst_rect.extent.height == extent.height;
+    const bool exact_copy = full_cover && frame->width == extent.width &&
+                            frame->height == extent.height && !frame->is_hdr &&
+                            !swapchain.GetHDR();
     const bool overlay = BbOverlay::Visible();
-    const std::array post_barriers{
-        vk::ImageMemoryBarrier{
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
-                                           vk::AccessFlagBits::eColorAttachmentWrite
-                                     : vk::AccessFlagBits::eNone,
-            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-            .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
-                                 : vk::ImageLayout::ePresentSrcKHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = swapchain_image,
-            .subresourceRange = color_range,
-        },
-        vk::ImageMemoryBarrier{
-            .srcAccessMask = vk::AccessFlagBits::eTransferRead,
-            .dstAccessMask = vk::AccessFlagBits::eShaderWrite,
-            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = color_range,
-        },
-    };
-    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                           vk::PipelineStageFlagBits::eAllCommands,
-                           vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
+
+#ifdef __APPLE__
+    if (async_metalfx) {
+        static const bool fg_dump_enabled = std::getenv("BB_FG_DUMP_TRIGGER") != nullptr;
+        if (exact_copy && !fg_dump_enabled) {
+            // Fast path: single hardware MTLBlitCommandEncoder copyBufferToImage directly into the
+            // swapchain image (skips intermediate output image, clearColorImage, and blitImage!).
+            const vk::ImageMemoryBarrier to_dst{
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange = color_range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, to_dst);
+            if (!framegen.RecordAsyncUpload(scheduler, cmdbuf, swapchain_image, frame->width,
+                                            frame->height)) {
+                const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+                cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
+                                       color_range);
+            }
+            const vk::ImageMemoryBarrier post_sc{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
+                                               vk::AccessFlagBits::eColorAttachmentWrite
+                                         : vk::AccessFlagBits::eNone,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
+                                     : vk::ImageLayout::ePresentSrcKHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange = color_range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, post_sc);
+        } else {
+            // Letterboxed / scaled / dump path: upload MetalFX output into `image`, then blit.
+            const std::array upload_barriers{
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eNone,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined,
+                    .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = swapchain_image,
+                    .subresourceRange = color_range,
+                },
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eNone,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined,
+                    .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = image,
+                    .subresourceRange = color_range,
+                },
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, upload_barriers);
+            framegen.RecordAsyncUpload(scheduler, cmdbuf, image, frame->width, frame->height);
+            if (fg_dump_enabled) {
+                const vk::ImageMemoryBarrier to_gen{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                    .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = image,
+                    .subresourceRange = color_range,
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                       vk::PipelineStageFlagBits::eTransfer,
+                                       vk::DependencyFlagBits::eByRegion, {}, {}, to_gen);
+                DumpFrameGenIfDue(instance, scheduler, cmdbuf, image, frame->image,
+                                  frame->fg_hudless ? vk::Image(fg_hudless_image) : vk::Image{},
+                                  frame->width, frame->height,
+                                  swapchain.GetSurfaceFormat().format);
+                const vk::ImageMemoryBarrier to_src{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                    .oldLayout = vk::ImageLayout::eGeneral,
+                    .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = image,
+                    .subresourceRange = color_range,
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                       vk::PipelineStageFlagBits::eTransfer,
+                                       vk::DependencyFlagBits::eByRegion, {}, {}, to_src);
+            } else {
+                const vk::ImageMemoryBarrier to_src{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                    .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = image,
+                    .subresourceRange = color_range,
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                       vk::PipelineStageFlagBits::eTransfer,
+                                       vk::DependencyFlagBits::eByRegion, {}, {}, to_src);
+            }
+            if (!full_cover) {
+                const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+                cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
+                                       color_range);
+                const vk::MemoryBarrier clear_done{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                       vk::PipelineStageFlagBits::eTransfer,
+                                       vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+            }
+            cmdbuf.blitImage(image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                             vk::ImageLayout::eTransferDstOptimal,
+                             MakeImageBlit(s32(frame->width), s32(frame->height),
+                                           s32(dst_rect.extent.width), s32(dst_rect.extent.height),
+                                           dst_rect.offset.x, dst_rect.offset.y),
+                             vk::Filter::eLinear);
+            const std::array post_barriers{
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
+                                                   vk::AccessFlagBits::eColorAttachmentWrite
+                                             : vk::AccessFlagBits::eNone,
+                    .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
+                                         : vk::ImageLayout::ePresentSrcKHR,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = swapchain_image,
+                    .subresourceRange = color_range,
+                },
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                    .dstAccessMask = vk::AccessFlagBits::eShaderWrite,
+                    .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = image,
+                    .subresourceRange = color_range,
+                },
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
+        }
+    } else
+#endif
+    {
+        DumpFrameGenIfDue(instance, scheduler, cmdbuf, image, frame->image,
+                          frame->fg_hudless ? vk::Image(fg_hudless_image) : vk::Image{},
+                          frame->width, frame->height, swapchain.GetSurfaceFormat().format);
+        const std::array pre_barriers{
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange = color_range,
+            },
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = color_range,
+            },
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+        if (!full_cover) {
+            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
+                                   color_range);
+            const vk::MemoryBarrier clear_done{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        }
+        if (exact_copy) {
+            const vk::ImageCopy copy_region{
+                .srcSubresource = MakeImageSubresourceLayers(),
+                .srcOffset = {0, 0, 0},
+                .dstSubresource = MakeImageSubresourceLayers(),
+                .dstOffset = {0, 0, 0},
+                .extent = {extent.width, extent.height, 1},
+            };
+            cmdbuf.copyImage(image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                             vk::ImageLayout::eTransferDstOptimal, copy_region);
+        } else {
+            cmdbuf.blitImage(image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                             vk::ImageLayout::eTransferDstOptimal,
+                             MakeImageBlit(s32(frame->width), s32(frame->height),
+                                           s32(dst_rect.extent.width), s32(dst_rect.extent.height),
+                                           dst_rect.offset.x, dst_rect.offset.y),
+                             vk::Filter::eLinear);
+        }
+        const std::array post_barriers{
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
+                                               vk::AccessFlagBits::eColorAttachmentWrite
+                                         : vk::AccessFlagBits::eNone,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
+                                     : vk::ImageLayout::ePresentSrcKHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange = color_range,
+            },
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eShaderWrite,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = color_range,
+            },
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
+    }
+
     if (overlay) {
         // The FPS counter and the menu over the generated frame too, so they do not flicker.
         BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
@@ -1113,13 +1425,11 @@ bool Presenter::PresentGenerated(Frame* frame) {
                                vk::PipelineStageFlagBits::eBottomOfPipe,
                                vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
     }
-    // The generated image was written by this frame's draw submission.
-    if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
-        draw_scheduler.WaitSubmitted(frame->ready_tick);
-    }
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
-    info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    if (!async_metalfx) {
+        info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    }
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     scheduler.Flush(info);
     {

@@ -4882,6 +4882,9 @@ vk::ImageView Rasterizer::DisplayFsr(VideoCore::ImageId id, vk::ImageView game_v
     scheduler.EndRendering();
     HostPasses::FsrPass::Settings settings{};
     settings.rcas_attenuation = 0.25f;
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     fsr_view = display_fsr.Render(scheduler.CommandBuffer(), game_view, in, out, settings, false);
     return fsr_view;
 }
@@ -4918,6 +4921,9 @@ void Rasterizer::CaptureHudless(VideoCore::ImageId display) {
     runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
                     vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
     runtime.FlushBarriers();
+#ifdef __APPLE__
+    auto encode_lock = scheduler.LockDirectEncode();
+#endif
     const auto cmdbuf = scheduler.CommandBuffer();
     constexpr vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
     const vk::ImageMemoryBarrier2 to_dst{

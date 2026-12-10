@@ -281,6 +281,9 @@ bool Instance::CreateDevice() {
 #if defined(__APPLE__)
     // Required by the Vulkan Portability spec when the physical device advertises it (KosmicKrisp / MoltenVK).
     add_extension("VK_KHR_portability_subset");
+    // Optional Metal heap sharing for zero-copy Apple MetalFX upscaling (KosmicKrisp).
+    external_memory_metal = add_extension(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+                            add_extension("VK_EXT_external_memory_metal");
 #endif
     ASSERT_MSG(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
                "Required Vulkan extension unavailable: {}", VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);

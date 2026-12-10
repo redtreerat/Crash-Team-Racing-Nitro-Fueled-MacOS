@@ -204,6 +204,15 @@ target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 # Runtime symbols (runtime_memory_*, runtime_process_*) resolve against bb-probe.
 if (APPLE)
+    enable_language(OBJCXX)
+    target_sources(bbgpu PRIVATE
+        shadps4/video_core/renderer_vulkan/vk_metalfx.mm
+        shadps4/video_core/renderer_vulkan/vk_metalfx_framegen.mm)
+    set_source_files_properties(
+        shadps4/video_core/renderer_vulkan/vk_metalfx.mm
+        shadps4/video_core/renderer_vulkan/vk_metalfx_framegen.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc"
+        SKIP_LTO ON)
     # On macOS, Apple Clang searches /usr/local/include before -isystem paths. Prepend the
     # fmt-only include directory as -I so bundled fmt v11 matches libfmt.a even if Homebrew
     # installed a newer fmt in /usr/local/include.
@@ -230,7 +239,7 @@ if (WIN32)
     target_include_directories(bbgpu PRIVATE third_party/xbyak)
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
 elseif (APPLE)
-    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan)
+    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan "-framework Metal" "-framework MetalFX" "-framework Foundation")
 else()
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
 endif()

@@ -58,8 +58,15 @@ inline constexpr int GamePatchCount = int(sizeof(GamePatches) / sizeof(GamePatch
 /// 1080p; scripts/patches.py and run.py apply it at start, docs/sacredfire/13-resolution.md).
 inline constexpr int RenderResHeights[] = {480, 720, 1080, 1440, 1620, 2160};
 inline constexpr int RenderResCount = 6;
+/// Aspect ratio modes (bbport.ini aspect_ratio).
+enum AspectRatio : int {
+    Aspect16x9 = 0,
+    Aspect21x9 = 1,
+    Aspect32x9 = 2,
+    AspectCount = 3,
+};
 /// Live output resolutions: the upscaler's output and the UI host targets.
-/// v0.3: 16:9 modes plus the ultrawide outputs (Settings > Display > Aspect ratio).
+/// v0.3: 16:9 modes plus native ultrawide outputs (21:9, 32:9).
 inline constexpr int OutputWidths[] = {1280, 1920, 2560, 3840, 2560, 3440, 5120};
 inline constexpr int OutputHeights[] = {720, 1080, 1440, 2160, 1080, 1440, 1440};
 inline constexpr int OutputCount = 7;
@@ -72,13 +79,15 @@ constexpr int ControllerPorts = 4;
 /// display pass's stretch) or temporal upscaling/AA of the finished frame (vk_ctr_fsr3; FSR 3
 /// where DLSS cannot run, FSR 4 where INT8 and its models allow).
 enum Temporal : int { TemporalOff = 0, TemporalFsr1 = 1, TemporalFsr3 = 2, TemporalDlss = 3,
-                      TemporalFsr4 = 4, TemporalCount = 5 };
-inline constexpr const char* TemporalNames[TemporalCount] = {"off", "fsr1", "fsr3", "dlss", "fsr4"};
+                      TemporalFsr4 = 4, TemporalMetalFx = 5, TemporalMetalFxSpatial = 6,
+                      TemporalCount = 7 };
+inline constexpr const char* TemporalNames[TemporalCount] = {
+    "off", "fsr1", "fsr3", "dlss", "fsr4", "metalfx", "metalfx_spatial"};
 /// SacredFire: frame generation (bbport.ini framegen=off|fsr3): AMD FSR 3.1.6 frame
 /// interpolation of the finished frame at flip time (vk_ctr_framegen, docs/sacredfire/
 /// 16-framegen.md). One generated frame is shown before every real one.
-enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenCount = 2 };
-inline constexpr const char* FrameGenNames[FrameGenCount] = {"off", "fsr3"};
+enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenMetalFx = 2, FrameGenCount = 3 };
+inline constexpr const char* FrameGenNames[FrameGenCount] = {"off", "fsr3", "metalfx"};
 /// bbport.ini dlss_quality: auto (render_res decides the render size) or one of NVIDIA's modes,
 /// which set the render size from dlss_output (scripts/patches.py render_plan; at start).
 inline constexpr const char* DlssQualityNames[] = {"auto", "dlaa", "quality", "balanced",
@@ -108,6 +117,10 @@ struct Values {
     /// patch lets the game run as fast as the machine goes; 60 is the pace it was made for.
     /// Applies at once. BB_FPS_LIMIT overrides it.
     std::atomic<int> fps_limit{60};
+    /// Unlocked frame rate mode (bbport.ini unlocked_fps=0|1, BB_UNLOCKED_FPS=1): removes the
+    /// present-thread FPS cap, requests Immediate presentation (bypassing VSync), and activates
+    /// the 60 FPS unlock patch on launch. Applies live to pacing and swapchain present mode.
+    std::atomic<bool> unlocked_fps{false};
     /// SacredFire: frame generation (FrameGen; bbport.ini framegen=off|fsr3, BB_FRAMEGEN):
     /// one interpolated frame between each pair of game frames, presented halfway between
     /// them (the display shows twice the game's rate; the game, its FPS limit and the guest
@@ -122,7 +135,11 @@ struct Values {
     /// SacredFire: graphics pipelines compiled on worker threads (BB_ASYNC_PIPELINES): a new
     /// shader no longer stops the game; a pass drawn every frame may miss a frame or two.
     /// Experimental (STATUS.md, issue #2). Applies at once. BB_ASYNC_PIPELINES overrides it.
+#ifdef __APPLE__
+    std::atomic<bool> async_pipelines{true};
+#else
     std::atomic<bool> async_pipelines{false};
+#endif
     /// SacredFire: the game's 2x MSAA (G-buffer and forward passes). Off by default: on the host
     /// GPU, single-sample colour drawn over the 2x depth buffer blends twice along triangle edges
     /// (dotted lines in skies and light shafts, GitHub issues #16/#18), and at the internal
@@ -154,9 +171,9 @@ struct Values {
     bool legacy_fsr3 = false;
     std::atomic<float> fsr3_sharpness{0.3f}; ///< FSR 3's RCAS, 0 off .. 1
     std::atomic<int> output_res{OutputDefault}; ///< index into OutputWidths
-    /// v0.3 native ultrawide aspect (bbport.ini aspect_ratio): 0=16:9, 1=21:9, 2=32:9.
-    /// Applied at start by run.py (needs a restart); upscaling is off while ultrawide.
-    std::atomic<int> aspect_ratio{0};
+    /// Aspect ratio (bbport.ini aspect_ratio): 0=16:9, 1=21:9, 2=32:9.
+    /// Applied at start by run.py (needs a restart).
+    std::atomic<int> aspect_ratio{Aspect16x9};
     /// Live resolution and preset changes (run.sh): 0 off by default (startup patch, fastest
     /// on the Steam Deck and older GPUs), -1 auto (strong discrete GPUs), 1 on. On restart.
     std::atomic<int> live_resolution{0};

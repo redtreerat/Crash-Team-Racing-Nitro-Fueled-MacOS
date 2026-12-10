@@ -30,7 +30,11 @@
 
 namespace Vulkan {
 
+#ifdef __APPLE__
+std::recursive_mutex Scheduler::submit_mutex;
+#else
 std::mutex Scheduler::submit_mutex;
+#endif
 
 namespace {
 // bbport: ProducerScope state of this thread: the producer function it is in (any scheduler).
@@ -116,6 +120,9 @@ u32 RecordingThreadCount() {
 }
 
 vk::CommandBuffer BeginCommandBuffer(CommandPool& pool) {
+#ifdef __APPLE__
+    std::scoped_lock lk{Scheduler::submit_mutex};
+#endif
     const vk::CommandBuffer cmdbuf = pool.Commit();
     Check(cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
     return cmdbuf;
@@ -162,6 +169,8 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     if (!workers.empty()) {
         const char* async = std::getenv("BB_ASYNC_SUBMIT");
 #ifdef __APPLE__
+        // Benchmarked faster (~5-6%) and safer with KosmicKrisp's single recording thread;
+        // opt-in via BB_ASYNC_SUBMIT=1.
         async_submit = async && async[0] == '1';
 #else
         async_submit = !async || async[0] != '0';
@@ -669,7 +678,12 @@ void Scheduler::EnterDirectMode() {
     // the upscaler's passes every frame). BB_DIRECT_SEGMENT=0: the wait.
     static const bool own_segment = [] {
         const char* env = std::getenv("BB_DIRECT_SEGMENT");
+#ifdef __APPLE__
+        // Keep KosmicKrisp command buffer recording strictly on one thread at a time.
+        return env && env[0] == '1';
+#else
         return !(env && env[0] == '0');
+#endif
     }();
     if (own_segment && async_submit && current_segment + 2 < MaxSegments &&
         !BbToggle::Disabled(BbToggle::ThreadedRecording)) {
@@ -807,11 +821,24 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         }
         // The segment's command buffer is begun by the first chunk; it is ended at the
         // submission, after SyncRecording(). Only this thread uses the pool meanwhile.
+#ifdef __APPLE__
+        {
+            // Serialize Metal 4 render/command encoding with SwapThread (AcquireNextImage /
+            // Present) so KosmicKrisp never races on IOGPUResourceListReset across threads.
+            std::scoped_lock encode_lock{submit_mutex};
+            auto& cmdbuf = chunk->batch->segments[chunk->segment];
+            if (!cmdbuf) {
+                cmdbuf = BeginCommandBuffer(*worker.pool);
+            }
+            chunk->Execute(cmdbuf);
+        }
+#else
         auto& cmdbuf = chunk->batch->segments[chunk->segment];
         if (!cmdbuf) {
             cmdbuf = BeginCommandBuffer(*worker.pool);
         }
         chunk->Execute(cmdbuf);
+#endif
         {
             std::scoped_lock lk{recorder_mutex};
             ++chunk->batch->recorded[chunk->segment];
@@ -857,6 +884,47 @@ void Scheduler::PopPendingOperations() {
     if (num_pending_ops.load(std::memory_order_acquire) == 0) {
         return; // every draw comes here
     }
+#ifdef __APPLE__
+    std::vector<Common::UniqueFunction<void>> ready_ops;
+    {
+        std::unique_lock lk(pending_ops_mutex);
+        if (pending_ops.empty()) {
+            return;
+        }
+        if (!work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+            if ((++pending_polls & 31) != 0 && !BbToggle::Disabled(BbToggle::PendingPollLimit)) {
+                return;
+            }
+            work_semaphore.Refresh();
+        }
+        const auto now = std::chrono::steady_clock::now();
+        constexpr auto kMetal4DestroyCooldown = std::chrono::milliseconds(50);
+        // Stamp completion time for all ops whose GPU tick has finished so batches cool down together.
+        for (auto& op : pending_ops) {
+            if (!work_semaphore.IsFree(op.gpu_tick)) {
+                break;
+            }
+            if (op.completed_at.time_since_epoch().count() == 0) {
+                op.completed_at = now;
+            }
+        }
+        while (!pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick) &&
+               pending_ops.front().completed_at.time_since_epoch().count() != 0 &&
+               now - pending_ops.front().completed_at >= kMetal4DestroyCooldown) {
+            ready_ops.push_back(std::move(pending_ops.front().callback));
+            pending_ops.pop_front();
+            num_pending_ops.fetch_sub(1, std::memory_order_release);
+        }
+    }
+    if (!ready_ops.empty()) {
+        // Serialize Vulkan resource teardown (and KosmicKrisp MTLResidencySet mutations)
+        // with MTL4CommandQueue::commit.
+        std::scoped_lock submit_lk{submit_mutex};
+        for (auto& cb : ready_ops) {
+            cb();
+        }
+    }
+#else
     std::unique_lock lk(pending_ops_mutex);
     // bbport: this runs on every draw and dispatch. Querying the timeline semaphore is an
     // ioctl, so it is skipped when nothing waits and done once per 32 calls (~0.3 ms; reading
@@ -872,9 +940,10 @@ void Scheduler::PopPendingOperations() {
     }
     while (!pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
         pending_ops.front().callback();
-        pending_ops.pop();
+        pending_ops.pop_front();
         num_pending_ops.fetch_sub(1, std::memory_order_release);
     }
+#endif
 }
 
 SubmissionBatch* Scheduler::AcquireBatch() {
@@ -934,6 +1003,19 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         SubmitAsync(info);
         return;
     }
+    // Drain deferred recording and host copies BEFORE acquiring submit_mutex so RecorderThread
+    // can acquire submit_mutex to finish its queued chunks without lock-order inversion.
+    EndRendering();
+    CarrySuspend(false);
+    if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
+        // Until the next submission's first timestamp: mostly the GPU waiting for it.
+        profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
+    }
+    SyncRecording();
+    // Guest memory copies into staging read by this submission (copy threads).
+    WaitHostCopies();
+    resume_rendering = false;
+
     std::scoped_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
 
@@ -948,17 +1030,6 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (on_submit) {
         on_submit(info);
     }
-
-    EndRendering();
-    CarrySuspend(false);
-    if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
-        // Until the next submission's first timestamp: mostly the GPU waiting for it.
-        profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
-    }
-    SyncRecording();
-    // Guest memory copies into staging read by this submission (copy threads).
-    WaitHostCopies();
-    resume_rendering = false;
     // bbport: the segments' command buffers in stream order (the recording threads are idle).
     std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
     u32 num_cmdbufs = 0;
@@ -1088,6 +1159,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
             for (auto& operation : info.before_submit) {
                 operation();
             }
+            ImGui::Core::TextureManager::Submit();
             const auto result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
             if (result == vk::Result::eErrorDeviceLost) {
                 Breadcrumbs::ReportDeviceLost("submit");
@@ -1126,6 +1198,12 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
         if (stoken.stop_requested()) {
             break;
         }
+#ifdef __APPLE__
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (stoken.stop_requested()) {
+            break;
+        }
+#endif
 
         op.callback();
     }

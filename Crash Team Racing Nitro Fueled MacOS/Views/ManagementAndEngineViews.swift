@@ -448,9 +448,9 @@ struct ConsoleLogView: View {
     @Bindable var store: LauncherStore
     @State private var filterText: String = ""
 
-    private var filteredLines: [String] {
+    private var filteredLines: [ConsoleLogLine] {
         guard !filterText.isEmpty else { return store.consoleLines }
-        return store.consoleLines.filter { $0.localizedCaseInsensitiveContains(filterText) }
+        return store.consoleLines.filter { $0.text.localizedCaseInsensitiveContains(filterText) }
     }
 
     var body: some View {
@@ -473,7 +473,8 @@ struct ConsoleLogView: View {
 
                 Button("Copy All") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(store.consoleLines.joined(separator: "\n"), forType: .string)
+                    let fullLog = store.consoleLines.map(\.text).joined(separator: "\n")
+                    NSPasteboard.general.setString(fullLog, forType: .string)
                 }
 
                 Button("Reveal last_run.log") {
@@ -486,7 +487,7 @@ struct ConsoleLogView: View {
                 }
 
                 Button("Clear") {
-                    store.consoleLines.removeAll()
+                    store.clearConsole()
                 }
             }
             .padding(12)
@@ -503,12 +504,12 @@ struct ConsoleLogView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(16)
                         } else {
-                            ForEach(Array(filteredLines.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
+                            ForEach(filteredLines) { entry in
+                                Text(entry.text)
                                     .font(.system(.caption, design: .monospaced))
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(idx)
+                                    .id(entry.id)
                             }
                         }
                     }
@@ -516,9 +517,9 @@ struct ConsoleLogView: View {
                 }
                 .background(.black.opacity(0.85))
                 .foregroundStyle(.white.opacity(0.92))
-                .onChange(of: store.consoleLines.count) { _, _ in
-                    if filterText.isEmpty, !store.consoleLines.isEmpty {
-                        proxy.scrollTo(store.consoleLines.count - 1, anchor: .bottom)
+                .onChange(of: store.consoleLines.last?.id) { _, lastID in
+                    if filterText.isEmpty, let lastID {
+                        proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }
             }

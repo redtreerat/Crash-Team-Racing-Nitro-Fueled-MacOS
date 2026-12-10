@@ -28,6 +28,7 @@ public:
     SDL_Window* GetSDLWindow() const { return window; }
     WindowSystemInfo GetWindowInfo() const { return window_info; }
     bool IsOpen() const { return is_open.load(std::memory_order_relaxed); }
+    bool IsShown() const { return shown.load(std::memory_order_acquire); }
     /// Processes pending window events. Returns false once the user closed the window.
     bool PollEvents();
     /// Shows the window (and enters fullscreen if configured) once GPU initialization completes.
@@ -51,7 +52,7 @@ private:
     u64 last_mouse_motion_ms{}; ///< SDL_GetTicks of the last mouse motion (UpdateCursor)
     bool cursor_hidden{};
     bool deferred_fullscreen{};
-    bool shown{true};
+    std::atomic<bool> shown{true};
     SDL_Window* window{};
     WindowSystemInfo window_info{};
 };

@@ -29,6 +29,7 @@
 
 extern "C" void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
 extern "C" void runtime_wait_report(double frames);
+extern "C" uint64_t runtime_file_bytes_read(void);
 #include "video_core/page_manager.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
@@ -835,15 +836,65 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // until its slot; slots advance by one period (no drift) but never lag behind by more.
     // SacredFire: BB_FPS_LIMIT when set, else the in-game menu's limit, read every tick.
     const char* const limit_env = std::getenv("BB_FPS_LIMIT");
-    const auto current_limit = [limit_env]() -> u32 {
+    const u32 loading_fps_cap = []() -> u32 {
+        if (const char* env = std::getenv("BB_LOADING_FPS"); env && *env) {
+            return u32(std::max(0, std::atoi(env)));
+        }
+        return 60u;
+    }();
+    const auto base_limit = [limit_env]() -> u32 {
         if (limit_env && *limit_env) {
             return EmulatorSettings.GetFrameLimit();
         }
+        if (BbSettings::Get().unlocked_fps.load(std::memory_order_relaxed)) {
+            return 0u;
+        }
         return u32(std::max(0, BbSettings::Get().fps_limit.load(std::memory_order_relaxed)));
     };
+    // Loading-screen smart pacing: during level/track/kart loads (bulk file reads >= 1.25 MB/s
+    // while drawing a simple loading screen with < 250 draws/frame), running uncapped at 120-200 FPS
+    // hammers macOS mprotect/write-faults and GPU workers and slows igPS4StorageDev by 2-4x.
+    // Pacing loading screens to loading_fps_cap (default 60 FPS) restores full storage throughput
+    // and disengages immediately (< 200 ms) as soon as the 3D scene or menu begins rendering.
+    auto load_sample_at = std::chrono::steady_clock::now();
+    auto loading_hold_until = load_sample_at;
+    u64 load_prev_bytes = runtime_file_bytes_read();
+    u64 load_prev_draws = BbStats::draws.load(std::memory_order_relaxed);
+    u64 load_prev_frames = BbStats::frame_number.load(std::memory_order_relaxed);
+    bool loading_paced = false;
+    const auto effective_limit = [&](std::chrono::steady_clock::time_point now) -> u32 {
+        const u32 user_limit = base_limit();
+        if (loading_fps_cap == 0 || (user_limit != 0 && user_limit <= loading_fps_cap)) {
+            loading_paced = false;
+            return user_limit;
+        }
+        if (now - load_sample_at >= std::chrono::milliseconds(200)) {
+            const u64 cur_bytes = runtime_file_bytes_read();
+            const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
+            const u64 cur_frames = BbStats::frame_number.load(std::memory_order_relaxed);
+            const u64 d_bytes = cur_bytes >= load_prev_bytes ? (cur_bytes - load_prev_bytes) : 0;
+            const u64 d_draws = cur_draws >= load_prev_draws ? (cur_draws - load_prev_draws) : 0;
+            const u64 d_frames = cur_frames >= load_prev_frames ? (cur_frames - load_prev_frames) : 0;
+            const u64 draws_per_frame = d_frames > 0 ? (d_draws / d_frames) : 0;
+            load_sample_at = now;
+            load_prev_bytes = cur_bytes;
+            load_prev_draws = cur_draws;
+            load_prev_frames = cur_frames;
+            if (draws_per_frame >= 250) {
+                loading_hold_until = now;
+            } else if (d_bytes >= 256ull * 1024ull) {
+                loading_hold_until = now + std::chrono::milliseconds(1500);
+            }
+        }
+        const bool active = now < loading_hold_until;
+        loading_paced = active;
+        return active ? loading_fps_cap : user_limit;
+    };
     auto next_flip = std::chrono::steady_clock::now();
-    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), current_limit());
+    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS%s\n",
+                EmulatorSettings.GetVblankFrequency(), base_limit(),
+                BbSettings::Get().unlocked_fps.load(std::memory_order_relaxed) ? " (unlocked mode)"
+                                                                                : "");
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -856,13 +907,15 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     };
 
     while (!token.stop_requested()) {
-        const u32 frame_limit = current_limit();
+        const u32 frame_limit = effective_limit(std::chrono::steady_clock::now());
         const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
                                               : std::chrono::nanoseconds(0);
         // bbport: with a frame limit or the uncapped presets a queued flip is presented as soon
         // as it arrives and its slot allows (no limit: at once), between vblanks, instead of on
         // the next vblank tick.
-        const bool immediate_flips = frame_limit != 0 || EmulatorSettings.IsUncappedVblank();
+        const bool unlocked = BbSettings::Get().unlocked_fps.load(std::memory_order_relaxed);
+        const bool immediate_flips =
+            frame_limit != 0 || unlocked || EmulatorSettings.IsUncappedVblank();
         timer.Start();
         const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
 
@@ -931,7 +984,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     break; // next vblank
                 }
             }
-            if (std::chrono::steady_clock::now() < next_flip) {
+            if (frame_limit && std::chrono::steady_clock::now() < next_flip) {
                 if (next_flip >= tick_deadline) {
                     break;
                 }
@@ -940,7 +993,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             const auto now = std::chrono::steady_clock::now();
             const auto request = receive_request();
             if (request) {
-                next_flip = std::max(next_flip + frame_period, now - frame_period);
+                if (frame_limit) {
+                    next_flip = std::max(next_flip + frame_period, now - frame_period);
+                }
                 Flip(request);
                 FRAME_END;
             }

@@ -219,6 +219,10 @@ private:
     /// on worker threads (PipelineCompiler) while its draws go without it for a frame or two,
     /// instead of the game standing still for the driver (18 ms a pipeline on a GTX 1060, 1-4 s
     /// hitches on a first session). Other passes (one-time renders) compile at once, as before.
+    void SaveDriverPipelineCache();
+    std::filesystem::path driver_cache_path;
+    size_t driver_cache_saved_size = 0;
+
     struct PendingPipeline;
     bool AsyncSkippable(const PipelineSelection& sel, bool indirect);
     const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& key, PendingPipeline& job);
