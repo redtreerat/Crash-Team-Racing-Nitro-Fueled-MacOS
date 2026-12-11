@@ -131,6 +131,7 @@ struct MetalFxFrameGen::Impl {
     id<MTLTexture> prev_color_tex = nil;
     id<MTLTexture> output_tex = nil;
     bool has_prev_color = false;
+    bool flat_textures_uploaded = false;
 
     // Ref-counted shared transfer buffer (Vulkan <-> Metal).
     std::shared_ptr<SharedBuffer> shared;
@@ -173,6 +174,7 @@ struct MetalFxFrameGen::Impl {
         prev_color_tex = nil;
         output_tex = nil;
         has_prev_color = false;
+        flat_textures_uploaded = false;
         shared.reset();
         output_ready_buf.reset();
         output_ready_width = 0;
@@ -794,9 +796,10 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
                 if (p.has_vectors) {
                     upload(impl->depth_offset[slot], impl->depth_tex[slot]);
                     upload(impl->motion_offset[slot], impl->motion_tex[slot]);
-                } else {
+                } else if (!impl->flat_textures_uploaded) {
                     upload(impl->flat_depth_offset, impl->flat_depth_tex);
                     upload(impl->flat_motion_offset, impl->flat_motion_tex);
+                    impl->flat_textures_uploaded = true;
                 }
                 [blit endEncoding];
             }
@@ -839,15 +842,27 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
                           destinationBytesPerRow:impl->row_bytes
                         destinationBytesPerImage:impl->plane_bytes];
                 }
-                [blit copyFromBuffer:sb->mtl_buf
-                           sourceOffset:impl->color_offset[slot]
-                      sourceBytesPerRow:impl->row_bytes
-                    sourceBytesPerImage:impl->plane_bytes
-                             sourceSize:MTLSizeMake(p.width, p.height, 1)
-                              toTexture:impl->prev_color_tex
-                       destinationSlice:0
-                       destinationLevel:0
-                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+                if (!impl->using_linear_inputs) {
+                    [blit copyFromTexture:impl->color_tex[slot]
+                              sourceSlice:0
+                              sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(p.width, p.height, 1)
+                                toTexture:impl->prev_color_tex
+                         destinationSlice:0
+                         destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                } else {
+                    [blit copyFromBuffer:sb->mtl_buf
+                               sourceOffset:impl->color_offset[slot]
+                          sourceBytesPerRow:impl->row_bytes
+                        sourceBytesPerImage:impl->plane_bytes
+                                 sourceSize:MTLSizeMake(p.width, p.height, 1)
+                                  toTexture:impl->prev_color_tex
+                           destinationSlice:0
+                           destinationLevel:0
+                          destinationOrigin:MTLOriginMake(0, 0, 0)];
+                }
                 [blit endEncoding];
             }
 

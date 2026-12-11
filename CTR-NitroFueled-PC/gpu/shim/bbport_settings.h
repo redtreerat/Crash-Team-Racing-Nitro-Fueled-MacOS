@@ -135,11 +135,7 @@ struct Values {
     /// SacredFire: graphics pipelines compiled on worker threads (BB_ASYNC_PIPELINES): a new
     /// shader no longer stops the game; a pass drawn every frame may miss a frame or two.
     /// Experimental (STATUS.md, issue #2). Applies at once. BB_ASYNC_PIPELINES overrides it.
-#ifdef __APPLE__
-    std::atomic<bool> async_pipelines{true};
-#else
     std::atomic<bool> async_pipelines{false};
-#endif
     /// SacredFire: the game's 2x MSAA (G-buffer and forward passes). Off by default: on the host
     /// GPU, single-sample colour drawn over the 2x depth buffer blends twice along triangle edges
     /// (dotted lines in skies and light shafts, GitHub issues #16/#18), and at the internal

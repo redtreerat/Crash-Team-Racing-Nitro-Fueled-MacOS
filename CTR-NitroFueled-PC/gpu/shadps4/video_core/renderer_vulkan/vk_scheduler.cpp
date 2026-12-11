@@ -726,6 +726,20 @@ void Scheduler::EnterDirectMode() {
     current_cmdbuf = cmdbuf;
 }
 
+#ifdef __APPLE__
+void Scheduler::EnterDirectModeLocked() {
+    if (workers.empty() || direct_mode) {
+        return;
+    }
+    direct_mode = true;
+    auto& cmdbuf = batch->segments[current_segment];
+    if (!cmdbuf) {
+        cmdbuf = BeginCommandBuffer(*workers[current_segment % workers.size()]->pool);
+    }
+    current_cmdbuf = cmdbuf;
+}
+#endif
+
 void Scheduler::LeaveDirectSegment() {
     if (is_rendering) {
         CarrySuspend(true);
@@ -885,20 +899,31 @@ void Scheduler::PopPendingOperations() {
         return; // every draw comes here
     }
 #ifdef __APPLE__
+    // Avoid locking pending_ops_mutex and reading steady_clock on every single draw while the
+    // front op is already GPU-complete and simply waiting for the brief Metal 4 cooldown.
+    if (pending_cooling_down.load(std::memory_order_relaxed) &&
+        (++pending_polls & 31) != 0 && !BbToggle::Disabled(BbToggle::PendingPollLimit)) {
+        return;
+    }
     std::vector<Common::UniqueFunction<void>> ready_ops;
     {
         std::unique_lock lk(pending_ops_mutex);
         if (pending_ops.empty()) {
+            pending_cooling_down.store(false, std::memory_order_relaxed);
             return;
         }
         if (!work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+            pending_cooling_down.store(false, std::memory_order_relaxed);
             if ((++pending_polls & 31) != 0 && !BbToggle::Disabled(BbToggle::PendingPollLimit)) {
                 return;
             }
             work_semaphore.Refresh();
+            if (!work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+                return;
+            }
         }
         const auto now = std::chrono::steady_clock::now();
-        constexpr auto kMetal4DestroyCooldown = std::chrono::milliseconds(50);
+        constexpr auto kMetal4DestroyCooldown = std::chrono::milliseconds(8);
         // Stamp completion time for all ops whose GPU tick has finished so batches cool down together.
         for (auto& op : pending_ops) {
             if (!work_semaphore.IsFree(op.gpu_tick)) {
@@ -915,6 +940,9 @@ void Scheduler::PopPendingOperations() {
             pending_ops.pop_front();
             num_pending_ops.fetch_sub(1, std::memory_order_release);
         }
+        pending_cooling_down.store(
+            !pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick),
+            std::memory_order_relaxed);
     }
     if (!ready_ops.empty()) {
         // Serialize Vulkan resource teardown (and KosmicKrisp MTLResidencySet mutations)

@@ -161,16 +161,16 @@ void Swapchain::SetHDR(bool hdr) {
 
 void Swapchain::WaitForFrameSlot() {
 #ifdef __APPLE__
-    // Wait for any pending present-blit submissions on this swapchain before vkAcquireNextImageKHR.
-    // CAMetalLayer can recycle drawables out of frame_index order (e.g. 0, 1, 0), and KosmicKrisp's
-    // WSI acquire resets/re-records the returned image's internal blit command buffer immediately.
-    // On Metal 4, the fence (MTLSharedEvent) signals in hardware slightly before Apple's
+    // On Metal 4, the present fence (MTLSharedEvent) signals in hardware slightly before Apple's
     // com.Metal4.CompletionQueue finishes returnCommandBufferStorage:. Ensure at least 2 ms have
-    // elapsed since present submission (0 ms overhead on normal 60/120 Hz frames >= 8.3 ms).
+    // elapsed since a recycled slot's present submission (0 ms overhead on normal frames).
+    // With >= 3 swapchain images under VSync (FIFO/Mailbox), only wait on the oldest slot
+    // (`frame_index`, from `image_count` presents ago) so triple/quadruple buffering and FrameGen's
+    // back-to-back generated+real presents stay fully pipelined instead of stalling every present.
     constexpr auto kMinPresentCooldown = std::chrono::milliseconds(2);
-    for (std::size_t i = 0; i < present_complete_fences.size(); ++i) {
-        if (!present_complete_pending[i]) {
-            continue;
+    const auto wait_slot = [&](std::size_t i) {
+        if (i >= present_complete_fences.size() || !present_complete_pending[i]) {
+            return;
         }
         const auto wait_res = instance.GetDevice().waitForFences(
             present_complete_fences[i], vk::True, std::numeric_limits<u64>::max());
@@ -185,6 +185,14 @@ void Swapchain::WaitForFrameSlot() {
             }
         }
         present_complete_pending[i] = false;
+    };
+
+    if (image_count >= 3 && present_mode != vk::PresentModeKHR::eImmediate) {
+        wait_slot(frame_index);
+    } else {
+        for (std::size_t i = 0; i < present_complete_fences.size(); ++i) {
+            wait_slot(i);
+        }
     }
 #endif
 }

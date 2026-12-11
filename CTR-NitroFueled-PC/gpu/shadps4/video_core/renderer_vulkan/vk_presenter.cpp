@@ -306,34 +306,36 @@ Frame* Presenter::PrepareLastFrame() {
     }
 
     auto& scheduler = flip_scheduler;
-#ifdef __APPLE__
-    auto encode_lock = scheduler.LockDirectEncode();
-#endif
     scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
+    {
+#ifdef __APPLE__
+        auto encode_lock = scheduler.LockDirectEncode();
+#endif
+        const auto cmdbuf = scheduler.CommandBuffer();
 
-    const auto frame_subresources = vk::ImageSubresourceRange{
-        .aspectMask = vk::ImageAspectFlagBits::eColor,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = VK_REMAINING_ARRAY_LAYERS,
-    };
+        const auto frame_subresources = vk::ImageSubresourceRange{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+        };
 
-    const auto pre_barrier =
-        vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
-                                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                                .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                                .newLayout = vk::ImageLayout::eGeneral,
-                                .image = frame->image,
-                                .subresourceRange{frame_subresources}};
+        const auto pre_barrier = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+            .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = frame->image,
+            .subresourceRange{frame_subresources}};
 
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &pre_barrier,
-    });
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &pre_barrier,
+        });
+    }
 
     // Flush frame creation commands.
     frame->ready_semaphore = scheduler.GetWorkSemaphore()->Handle();
@@ -530,68 +532,69 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     frame->fg_async = false;
 
     auto& scheduler = present_thread ? present_scheduler : draw_scheduler;
-#ifdef __APPLE__
-    auto encode_lock = scheduler.LockDirectEncode();
-#endif
     scheduler.EndRendering();
+    {
+#ifdef __APPLE__
+        auto encode_lock = scheduler.LockDirectEncode();
+#endif
+        const auto cmdbuf = scheduler.CommandBuffer();
 
-    const auto cmdbuf = scheduler.CommandBuffer();
+        constexpr vk::ImageSubresourceRange simple_subresource = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .levelCount = 1,
+            .layerCount = 1,
+        };
+        const auto pre_barrier = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .image = frame->image,
+            .subresourceRange = simple_subresource,
+        };
 
-    constexpr vk::ImageSubresourceRange simple_subresource = {
-        .aspectMask = vk::ImageAspectFlagBits::eColor,
-        .levelCount = 1,
-        .layerCount = 1,
-    };
-    const auto pre_barrier = vk::ImageMemoryBarrier2{
-        .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
-        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-        .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .image = frame->image,
-        .subresourceRange = simple_subresource,
-    };
+        const auto post_barrier = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = frame->image,
+            .subresourceRange = simple_subresource,
+        };
 
-    const auto post_barrier = vk::ImageMemoryBarrier2{
-        .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-        .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = frame->image,
-        .subresourceRange = simple_subresource,
-    };
+        const vk::RenderingAttachmentInfo attachment = {
+            .imageView = frame->image_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eClear,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingInfo rendering_info = {
+            .renderArea =
+                {
+                    .extent = {frame->width, frame->height},
+                },
+            .layerCount = 1,
+            .colorAttachmentCount = 1u,
+            .pColorAttachments = &attachment,
+        };
 
-    const vk::RenderingAttachmentInfo attachment = {
-        .imageView = frame->image_view,
-        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .loadOp = vk::AttachmentLoadOp::eClear,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-    };
-    const vk::RenderingInfo rendering_info = {
-        .renderArea =
-            {
-                .extent = {frame->width, frame->height},
-            },
-        .layerCount = 1,
-        .colorAttachmentCount = 1u,
-        .pColorAttachments = &attachment,
-    };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &pre_barrier,
+        });
 
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &pre_barrier,
-    });
+        cmdbuf.beginRendering(rendering_info);
+        cmdbuf.endRendering();
 
-    cmdbuf.beginRendering(rendering_info);
-    cmdbuf.endRendering();
-
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &post_barrier,
-    });
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &post_barrier,
+        });
+    }
 
     // Flush frame creation commands.
     frame->ready_semaphore = scheduler.GetWorkSemaphore()->Handle();
@@ -722,18 +725,18 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     frame->fg_ready = false;
     frame->fg_async = false;
 
-    // On macOS / KosmicKrisp (Metal 4), vkAcquireNextImageKHR records an internal WSI blit
-    // command buffer on the device/queue. Wait for the previous present on this slot unlocked,
-    // then serialize AcquireNextImage with vkQueueSubmit via Scheduler::submit_mutex.
+    // Wait for the recycled swapchain slot unlocked, and acquire WITHOUT holding submit_mutex:
+    // under FIFO on macOS, vkAcquireNextImageKHR blocks waiting for the next VSync CAMetalDrawable
+    // (8.3-16.6 ms). Holding submit_mutex across that wait would stall Liverpool + RecorderThread
+    // for the entire VSync interval. Only lock submit_mutex for Recreate (device.waitIdle()).
     swapchain.WaitForFrameSlot();
-    bool acquired = false;
-    {
-        std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        acquired = swapchain.AcquireNextImage();
-        if (!acquired) {
+    bool acquired = swapchain.AcquireNextImage();
+    if (!acquired) {
+        {
+            std::scoped_lock submit_lock{Scheduler::submit_mutex};
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
-            acquired = swapchain.AcquireNextImage();
         }
+        acquired = swapchain.AcquireNextImage();
     }
     if (!acquired) {
         // User resizes the window too fast and GPU can't keep up. Skip this frame.
@@ -1123,14 +1126,12 @@ bool Presenter::PresentGenerated(Frame* frame, bool async_metalfx) {
         return false; // the real frame's path recreates the swapchain
     }
     swapchain.WaitForFrameSlot();
-    {
+    if (!swapchain.AcquireNextImage()) {
+        // Out of date or suboptimal (an image may be held): recreate like the real frame's
+        // path does, and let the real frame go out alone.
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        if (!swapchain.AcquireNextImage()) {
-            // Out of date or suboptimal (an image may be held): recreate like the real frame's
-            // path does, and let the real frame go out alone.
-            swapchain.Recreate(window.GetWidth(), window.GetHeight());
-            return false;
-        }
+        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+        return false;
     }
     // The generated image was written by this frame's draw submission (non-async path).
     // Wait BEFORE acquiring submit_mutex on macOS.

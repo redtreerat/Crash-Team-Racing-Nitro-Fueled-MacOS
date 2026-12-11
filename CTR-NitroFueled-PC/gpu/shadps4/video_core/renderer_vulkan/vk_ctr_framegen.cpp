@@ -355,6 +355,11 @@ bool CtrFrameGen::EnsureOutput(u32 slot, u32 w, u32 h, vk::Format format) {
     }
     // The slot's previous generated frame was presented (or skipped) before the presenter
     // handed this frame out again, so nothing in flight still reads it.
+#ifdef __APPLE__
+    if (output.image || output.storage_view) {
+        scheduler.Finish();
+    }
+#endif
     output.storage_view.reset();
     output.image.Destroy();
     const auto device = instance.GetDevice();

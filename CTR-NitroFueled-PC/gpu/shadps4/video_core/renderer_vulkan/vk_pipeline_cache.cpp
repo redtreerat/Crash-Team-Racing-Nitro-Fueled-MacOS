@@ -857,8 +857,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
             async_started = async_skipped = async_waited = 0;
         }
     }
-    const u64 cur_frame_draws = draws >= draws_at_start ? (draws - draws_at_start) : 0;
-    if (std::max(last_frame_draws, cur_frame_draws) < 300) {
+    if (last_frame_draws < 300) {
         return false;
     }
     // A full-screen pass (one triangle or quad: lighting, fog, post-processing) waits for its

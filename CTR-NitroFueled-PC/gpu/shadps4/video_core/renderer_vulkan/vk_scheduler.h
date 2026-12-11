@@ -1016,10 +1016,13 @@ public:
     static std::recursive_mutex submit_mutex;
 
     /// Drains deferred recording BEFORE acquiring submit_mutex so RecorderThread cannot deadlock
-    /// waiting on submit_mutex while SyncRecording() waits for RecorderThread.
+    /// waiting on submit_mutex while SyncRecording() waits for RecorderThread, then enters direct
+    /// mode while locked so EndRendering()/Record() inside the scope never re-queue to workers.
     [[nodiscard]] std::unique_lock<std::recursive_mutex> LockDirectEncode() {
         SyncRecording();
-        return std::unique_lock<std::recursive_mutex>{submit_mutex};
+        std::unique_lock<std::recursive_mutex> lk{submit_mutex};
+        EnterDirectModeLocked();
+        return lk;
     }
 #else
     static std::mutex submit_mutex;
@@ -1080,6 +1083,10 @@ private:
     /// command buffer until the next KickRecording(). bbport: with BB_ASYNC_SUBMIT, into a
     /// segment of its own instead, without waiting (direct_segment).
     void EnterDirectMode();
+#ifdef __APPLE__
+    /// Enters direct mode assuming SyncRecording() already ran and submit_mutex is held.
+    void EnterDirectModeLocked();
+#endif
 
     /// Ends the direct segment (this thread's command buffer); the next commands go to a new
     /// segment of the recording threads.
@@ -1156,6 +1163,9 @@ private:
     std::recursive_mutex pending_ops_mutex;
     u32 pending_polls = 0; // bbport
     std::atomic<u32> num_pending_ops{0}; ///< bbport: pending_ops.size(), checked without the lock
+#ifdef __APPLE__
+    std::atomic<bool> pending_cooling_down{false}; ///< front pending_op finished GPU, cooling down
+#endif
     std::queue<PendingOp> priority_pending_ops;
     std::mutex priority_pending_ops_mutex;
     std::condition_variable_any priority_pending_ops_cv;

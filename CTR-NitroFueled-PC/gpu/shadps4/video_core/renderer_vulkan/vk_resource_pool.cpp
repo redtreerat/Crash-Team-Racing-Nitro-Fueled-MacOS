@@ -23,7 +23,7 @@ namespace Vulkan {
 // when gpu_tick advances races with returnCommandBufferStorage: and crashes in
 // IOGPUResourceListReset or IOGPUMemoryInfo::removeResourceFromList:.
 // Wait for a non-blocking post-completion cooldown before recycling any slot.
-constexpr auto APPLE_METAL4_COMPLETION_COOLDOWN = std::chrono::milliseconds(50);
+constexpr auto APPLE_METAL4_COMPLETION_COOLDOWN = std::chrono::milliseconds(8);
 #endif
 
 ResourcePool::ResourcePool(Semaphore* work_semaphore_, std::size_t grow_step_)
@@ -106,7 +106,7 @@ std::size_t ResourcePool::ManageOverflow() {
 }
 
 #ifdef __APPLE__
-constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 32;
+constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 16;
 #else
 constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 4;
 #endif
@@ -189,6 +189,22 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
         .pSetLayouts = layouts.data(),
     };
 
+#ifdef __APPLE__
+    // Stamp completed_at on finished pending pools during normal batch refills so they finish
+    // cooling down BEFORE curr_pool overflows and recycle immediately instead of leaking pools.
+    if (!pending_pools.empty() && work_semaphore->IsFree(pending_pools.front().tick)) {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& entry : pending_pools) {
+            if (!work_semaphore->IsFree(entry.tick)) {
+                break;
+            }
+            if (entry.completed_at.time_since_epoch().count() == 0) {
+                entry.completed_at = now;
+            }
+        }
+    }
+#endif
+
     // Attempt to allocate the descriptor set batch.
     auto result = device.allocateDescriptorSets(&alloc_info, desc_sets.data());
     if (result == vk::Result::eSuccess) {
@@ -205,6 +221,9 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     pending_pools.push_back(PendingPool{curr_pool, work_semaphore->CurrentTick()});
     bool recycled = false;
 #ifdef __APPLE__
+    if (!work_semaphore->IsFree(pending_pools.front().tick)) {
+        work_semaphore->Refresh();
+    }
     const auto now = std::chrono::steady_clock::now();
     for (auto& entry : pending_pools) {
         if (!work_semaphore->IsFree(entry.tick)) {
