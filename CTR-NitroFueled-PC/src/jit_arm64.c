@@ -2303,7 +2303,11 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
 static JitBlockFn jit_lookup_or_compile(uint64_t rip) {
     JitBlockFn fn = jit_lookup_lockfree(rip);
     if (fn) {
+#ifdef JIT_STATS
+        /* A shared atomic RMW on every dispatch makes this cache line bounce between the
+         * cores running guest threads; count hits only in stats builds. */
         __atomic_fetch_add(&g_jit.cache_hits, 1, __ATOMIC_RELAXED);
+#endif
         return fn;
     }
 

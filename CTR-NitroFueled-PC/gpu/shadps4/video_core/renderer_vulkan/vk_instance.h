@@ -510,6 +510,11 @@ public:
         return external_memory_metal;
     }
 
+    /// Returns whether VK_EXT_metal_objects is enabled (MTLSharedEvent <-> VkSemaphore import).
+    bool IsMetalObjectsSupported() const {
+        return metal_objects;
+    }
+
     /// Returns whether the device can report memory usage.
     bool CanReportMemoryUsage() const {
         return supports_memory_budget;
@@ -613,6 +618,7 @@ private:
     bool cooperative_matrix{};      // bbport: VK_KHR_cooperative_matrix (FSR 4.1.1 FP8 variant)
     bool shader_float8{};           // bbport: VK_EXT_shader_float8 with FP8 matrices (RDNA4)
     bool external_memory_metal{};
+    bool metal_objects{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};

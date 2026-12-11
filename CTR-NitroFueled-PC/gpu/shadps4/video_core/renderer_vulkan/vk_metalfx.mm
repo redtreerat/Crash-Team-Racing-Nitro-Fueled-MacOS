@@ -8,9 +8,11 @@
 #include "video_core/renderer_vulkan/vk_metalfx.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 #include <vulkan/vulkan_metal.h>
 
@@ -55,6 +57,67 @@ struct MetalFxUpscaler::Impl {
     bool using_nocopy_host = false;
     bool using_linear_inputs = false;
 
+    // Optional GPU-to-GPU handoff (VK_EXT_metal_objects): one MTLSharedEvent imported as a
+    // Vulkan timeline semaphore. Vulkan signals it when the input copies land, Metal waits on
+    // it, then signals it again when the output is ready for Vulkan to copy back. No CPU waits.
+    id<MTLSharedEvent> event = nil;
+    VkSemaphore event_sema = VK_NULL_HANDLE;
+    u64 event_value = 0;
+    // Set from a Metal completion handler if a command buffer fails; falls back to CPU waits.
+    std::shared_ptr<std::atomic<bool>> gpu_sync_failed =
+        std::make_shared<std::atomic<bool>>(false);
+
+    bool CanGpuSync() const {
+        return event && event_sema && !gpu_sync_failed->load(std::memory_order_acquire) &&
+               (using_metal_heap || using_nocopy_host);
+    }
+
+    void CreateGpuSync(const Instance& instance) {
+        const char* env = std::getenv("BB_METALFX_GPU_SYNC");
+        if (!env || env[0] != '1' || !instance.IsMetalObjectsSupported()) {
+            return;
+        }
+        id<MTLSharedEvent> ev = [device newSharedEvent];
+        if (!ev) {
+            return;
+        }
+        VkSemaphoreTypeCreateInfo type_ci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type_ci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        type_ci.initialValue = 0;
+        VkImportMetalSharedEventInfoEXT import_ci{
+            VK_STRUCTURE_TYPE_IMPORT_METAL_SHARED_EVENT_INFO_EXT};
+        import_ci.pNext = &type_ci;
+        import_ci.mtlSharedEvent = ev;
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        sci.pNext = &import_ci;
+        VkSemaphore sema = VK_NULL_HANDLE;
+        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateSemaphore(instance.GetDevice(), &sci, nullptr,
+                                                            &sema) != VK_SUCCESS) {
+            return;
+        }
+        event = ev;
+        event_sema = sema;
+        event_value = 0;
+        std::printf("MetalFX: GPU-to-GPU sync enabled (MTLSharedEvent timeline semaphore)\n");
+        std::fflush(stdout);
+    }
+
+    // Blocks until every Metal command buffer this upscaler committed has finished.
+    void WaitMetalIdle() {
+        if (event && event.signaledValue < event_value) {
+            [event waitUntilSignaledValue:event_value timeoutMS:2000];
+        }
+    }
+
+    void DestroyGpuSync(VkDevice vk_dev) {
+        WaitMetalIdle();
+        if (vk_dev && event_sema) {
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySemaphore(vk_dev, event_sema, nullptr);
+        }
+        event_sema = VK_NULL_HANDLE;
+        event = nil;
+    }
+
     // MetalFX scalers
     id<MTLFXTemporalScaler> temporal_scaler = nil;
     id<MTLFXSpatialScaler> spatial_scaler = nil;
@@ -86,6 +149,8 @@ struct MetalFxUpscaler::Impl {
     u64 total_bytes = 0;
 
     void ReleaseScalerAndBuffers(VkDevice vk_dev) {
+        // Metal may still be reading the shared buffer from the last GPU-synced frame.
+        WaitMetalIdle();
         temporal_scaler = nil;
         spatial_scaler = nil;
         color_tex = nil;
@@ -439,7 +504,9 @@ MetalFxUpscaler::MetalFxUpscaler(const Instance& instance_) : instance{instance_
         impl->spatial_supported = [MTLFXSpatialScalerDescriptor supportsDevice:impl->device];
         if (!impl->temporal_supported && !impl->spatial_supported) {
             problem = "MetalFX is not supported on this GPU";
+            return;
         }
+        impl->CreateGpuSync(instance);
     }
 }
 
@@ -457,6 +524,7 @@ void MetalFxUpscaler::Destroy() {
     }
     @autoreleasepool {
         impl->ReleaseScalerAndBuffers(instance.GetDevice());
+        impl->DestroyGpuSync(instance.GetDevice());
     }
 }
 
@@ -615,8 +683,20 @@ bool MetalFxUpscaler::Upscale(Scheduler& scheduler, const DispatchParams& params
             }
         }
 
-        // Wait for Vulkan GPU copies to land in the shared buffer before Metal reads it.
-        scheduler.Finish();
+        // Make the Vulkan copies visible to Metal before it reads the shared buffer. With GPU
+        // sync, Vulkan signals the shared event and Metal waits on it on the GPU; otherwise the
+        // CPU waits for the whole Vulkan submission.
+        const bool gpu_sync = impl->CanGpuSync();
+        u64 metal_done_value = 0;
+        if (gpu_sync) {
+            const u64 inputs_ready_value = ++impl->event_value;
+            metal_done_value = ++impl->event_value;
+            SubmitInfo info{};
+            info.AddSignal(vk::Semaphore(impl->event_sema), inputs_ready_value);
+            scheduler.Flush(info);
+        } else {
+            scheduler.Finish();
+        }
 
         // If on non-page-aligned fallback, copy mapped Vulkan staging into Metal buffer.
         if (!impl->using_metal_heap && !impl->using_nocopy_host && impl->mapped_ptr) {
@@ -627,8 +707,16 @@ bool MetalFxUpscaler::Upscale(Scheduler& scheduler, const DispatchParams& params
         // 2. Run MetalFX directly on the Apple Silicon GPU.
         id<MTLCommandBuffer> mcb = [impl->queue commandBuffer];
         if (!mcb) {
+            if (gpu_sync) {
+                // Nothing will signal metal_done_value: drop it so later waits stop at the
+                // value Vulkan signals, and leave the timeline to Vulkan (it must only grow).
+                impl->event_value = metal_done_value - 1;
+            }
             problem = "failed to create Metal command buffer";
             return false;
+        }
+        if (gpu_sync) {
+            [mcb encodeWaitForEvent:impl->event value:metal_done_value - 1];
         }
 
         if (!impl->using_linear_inputs) {
@@ -701,12 +789,31 @@ bool MetalFxUpscaler::Upscale(Scheduler& scheduler, const DispatchParams& params
             [blit endEncoding];
         }
 
-        [mcb commit];
-        [mcb waitUntilCompleted];
-        if (mcb.status != MTLCommandBufferStatusCompleted) {
-            problem = mcb.error ? mcb.error.localizedDescription.UTF8String
-                                : "MetalFX command buffer failed";
-            return false;
+        if (gpu_sync) {
+            [mcb encodeSignalEvent:impl->event value:metal_done_value];
+            // If the command buffer fails, the GPU may never signal the event and the Vulkan
+            // copy-back below would wait forever: signal it from the CPU and fall back to CPU
+            // waits from the next frame on.
+            id<MTLSharedEvent> ev = impl->event;
+            std::shared_ptr<std::atomic<bool>> failed = impl->gpu_sync_failed;
+            const u64 done = metal_done_value;
+            [mcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+              if (cb.status != MTLCommandBufferStatusCompleted) {
+                  failed->store(true, std::memory_order_release);
+                  if (ev.signaledValue < done) {
+                      ev.signaledValue = done;
+                  }
+              }
+            }];
+            [mcb commit];
+        } else {
+            [mcb commit];
+            [mcb waitUntilCompleted];
+            if (mcb.status != MTLCommandBufferStatusCompleted) {
+                problem = mcb.error ? mcb.error.localizedDescription.UTF8String
+                                    : "MetalFX command buffer failed";
+                return false;
+            }
         }
 
         if (!impl->using_metal_heap && !impl->using_nocopy_host && impl->mapped_ptr) {
@@ -745,6 +852,12 @@ bool MetalFxUpscaler::Upscale(Scheduler& scheduler, const DispatchParams& params
                 vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eAllCommands,
                 vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
             cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_gen});
+        }
+        if (gpu_sync) {
+            // Submit the copy-back now, gated on the GPU by Metal's signal.
+            SubmitInfo info{};
+            info.AddWait(vk::Semaphore(impl->event_sema), metal_done_value);
+            scheduler.Flush(info);
         }
         return true;
     }
