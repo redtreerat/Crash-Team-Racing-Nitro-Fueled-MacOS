@@ -536,6 +536,48 @@ static void run_benchmarks(void) {
     t1 = now_ms();
     printf("Bench 4 [xorshift64 2M iters]:     %7.2f ms  (%.1f M iters/s) [%s]\n",
            t1 - t0, (double)N_XOR / ((t1 - t0) * 1000.0), got_x == ref_x ? "OK" : "MISMATCH");
+
+    /* Bench 5: Branchy multi-block loop (if/else diamond, 5,000,000 iters). Unlike benches 1-4
+     * this spans four basic blocks joined by forward branches, like typical game logic:
+     *   xor eax, eax                  ; 31 c0
+     *   xor ecx, ecx                  ; 31 c9
+     * loop (0x04):
+     *   mov edx, [rdi+rcx*4]          ; 8b 14 8f
+     *   cmp edx, 100                  ; 83 fa 64
+     *   jb small                      ; 72 05
+     *   add rax, rdx                  ; 48 01 d0
+     *   jmp next                      ; eb 05
+     * small (0x11):
+     *   lea rax, [rax+rdx*2+1]        ; 48 8d 44 50 01
+     * next (0x16):
+     *   add rcx, 1                    ; 48 83 c1 01
+     *   cmp rcx, rsi                  ; 48 39 f1
+     *   jb loop                       ; 72 e5
+     *   ret                           ; c3
+     */
+    static const uint8_t bench_branchy[] = {
+        0x31, 0xc0, 0x31, 0xc9,
+        0x8b, 0x14, 0x8f, 0x83, 0xfa, 0x64, 0x72, 0x05,
+        0x48, 0x01, 0xd0, 0xeb, 0x05,
+        0x48, 0x8d, 0x44, 0x50, 0x01,
+        0x48, 0x83, 0xc1, 0x01, 0x48, 0x39, 0xf1, 0x72, 0xe5,
+        0xc3,
+    };
+    const size_t N_BR = 5000000;
+    uint32_t *barr = (uint32_t *)malloc(N_BR * sizeof(uint32_t));
+    uint64_t expected_br = 0, lcg = 12345;
+    for (size_t i = 0; i < N_BR; ++i) {
+        lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+        barr[i] = (uint32_t)(lcg >> 56); /* 0..255: ~39% take the "small" path */
+        expected_br += barr[i] >= 100 ? barr[i] : 2u * barr[i] + 1u;
+    }
+    (void)guest_cpu_call((uintptr_t)bench_branchy, (uintptr_t)barr, 64, 0, 0, 0); /* warmup */
+    t0 = now_ms();
+    uint64_t got_br = guest_cpu_call((uintptr_t)bench_branchy, (uintptr_t)barr, N_BR, 0, 0, 0);
+    t1 = now_ms();
+    printf("Bench 5 [branchy 5M iters]:        %7.2f ms  (%.1f M iters/s) [%s]\n",
+           t1 - t0, (double)N_BR / ((t1 - t0) * 1000.0), got_br == expected_br ? "OK" : "MISMATCH");
+    free(barr);
 }
 
 
@@ -757,6 +799,62 @@ static int test_regressions_and_x87(void) {
     return 0;
 }
 
+
+/* ---- Test 10: Cross-block RFLAGS liveness & direct-branch back-patching ----
+ * Fused CMP+Jcc edges and fallthrough/JMP exits only materialize RFLAGS when the successor can
+ * read it; these sequences pin down both the "successor reads flags" and "successor kills flags"
+ * cases, and re-run each one so the second pass goes through back-patched direct branches. */
+static int test_cross_block_flags(void) {
+    static const uint8_t code[] = {
+        /* t1 (0x00): cmp rdi,rsi ; je t1eq ; setb al ; movzx eax,al ; ret
+         * t1eq (0x0c): setb al ; movzx eax,al ; add eax,2 ; ret  => CF must survive both fused edges */
+        /* 0x00 */ 0x48, 0x39, 0xf7,
+        /* 0x03 */ 0x74, 0x07,
+        /* 0x05 */ 0x0f, 0x92, 0xc0,
+        /* 0x08 */ 0x0f, 0xb6, 0xc0,
+        /* 0x0b */ 0xc3,
+        /* 0x0c */ 0x0f, 0x92, 0xc0,
+        /* 0x0f */ 0x0f, 0xb6, 0xc0,
+        /* 0x12 */ 0x83, 0xc0, 0x02,
+        /* 0x15 */ 0xc3,
+        /* t2 (0x16): mov rax,rdi ; add rax,rsi ; jmp t2b
+         * t2b (0x1e): mov edx,0 ; adc rdx,0 ; shl rdx,32 ; or rax,rdx ; ret  => CF live across JMP */
+        /* 0x16 */ 0x48, 0x89, 0xf8,
+        /* 0x19 */ 0x48, 0x01, 0xf0,
+        /* 0x1c */ 0xeb, 0x00,
+        /* 0x1e */ 0xba, 0x00, 0x00, 0x00, 0x00,
+        /* 0x23 */ 0x48, 0x83, 0xd2, 0x00,
+        /* 0x27 */ 0x48, 0xc1, 0xe2, 0x20,
+        /* 0x2b */ 0x48, 0x09, 0xd0,
+        /* 0x2e */ 0xc3,
+        /* t3 (0x2f): xor eax,eax ; cmp rdi,rsi ; jae t3b ; mov eax,1
+         * t3b (0x3b): cmp rdi,5 ; sete cl ; movzx ecx,cl ; shl ecx,4 ; or eax,ecx ; ret
+         * => both successors overwrite flags first (elided materialization) */
+        /* 0x2f */ 0x31, 0xc0,
+        /* 0x31 */ 0x48, 0x39, 0xf7,
+        /* 0x34 */ 0x73, 0x05,
+        /* 0x36 */ 0xb8, 0x01, 0x00, 0x00, 0x00,
+        /* 0x3b */ 0x48, 0x83, 0xff, 0x05,
+        /* 0x3f */ 0x0f, 0x94, 0xc1,
+        /* 0x42 */ 0x0f, 0xb6, 0xc9,
+        /* 0x45 */ 0xc1, 0xe1, 0x04,
+        /* 0x48 */ 0x09, 0xc8,
+        /* 0x4a */ 0xc3,
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        CHECK_EQ("xflags_je_fallthrough_reads_cf_lt", guest_cpu_call((uintptr_t)code, 1, 2, 0, 0, 0), 1);
+        CHECK_EQ("xflags_je_fallthrough_reads_cf_gt", guest_cpu_call((uintptr_t)code, 3, 2, 0, 0, 0), 0);
+        CHECK_EQ("xflags_je_taken_reads_cf",          guest_cpu_call((uintptr_t)code, 7, 7, 0, 0, 0), 2);
+        CHECK_EQ("xflags_jmp_adc_carry",   guest_cpu_call((uintptr_t)(code + 0x16), UINT64_MAX, 2, 0, 0, 0),
+                 UINT64_C(0x0000000100000001));
+        CHECK_EQ("xflags_jmp_adc_nocarry", guest_cpu_call((uintptr_t)(code + 0x16), 40, 2, 0, 0, 0), 42);
+        CHECK_EQ("xflags_killed_lt_eq5",   guest_cpu_call((uintptr_t)(code + 0x2f), 5, 9, 0, 0, 0), 0x11);
+        CHECK_EQ("xflags_killed_ge_ne5",   guest_cpu_call((uintptr_t)(code + 0x2f), 9, 5, 0, 0, 0), 0x00);
+        CHECK_EQ("xflags_killed_ge_eq5",   guest_cpu_call((uintptr_t)(code + 0x2f), 5, 5, 0, 0, 0), 0x10);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (guest_cpu_init(0, 0) != 0) {
         fprintf(stderr, "guest_cpu_init failed\n");
@@ -771,6 +869,7 @@ int main(int argc, char **argv) {
     if (test_hle_and_reentrancy()) return 1;
     if (test_avx_sse4_bmi1()) return 1;
     if (test_regressions_and_x87()) return 1;
+    if (test_cross_block_flags()) return 1;
 
     if (argc > 1 && strcmp(argv[1], "--bench") == 0) {
         run_benchmarks();

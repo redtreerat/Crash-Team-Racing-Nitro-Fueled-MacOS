@@ -8,7 +8,10 @@
  *    stay live in ARM64 callee-saved registers X20..X26 across chained blocks.
  *  - Direct Block Chaining & Self-Loop Back-Edges: direct JMP/Jcc/CALL chain via a single
  *    ARM64 `B` (for already-compiled targets / self-loops) or a lock-free atomic `JitLinkSlot`
- *    (patched on first miss, never returning to C again).
+ *    whose `B +4` placeholder is back-patched into a direct `B target` on first miss, so
+ *    forward branches to blocks compiled later also cost one instruction.
+ *  - Cross-Block Dead-Flags Analysis: edges into code that overwrites RFLAGS before reading it
+ *    skip RFLAGS materialization entirely.
  *  - Inline Thread-Local Direct-Mapped Fast Cache (X28, 4096 entries): indirect jumps, `RET`,
  *    and `CALL reg` dispatch in 6 ARM64 instructions without returning to C or touching locks.
  *  - Lock-Free Global Hash Table (262,144 entries, atomic acquire/release publication): zero
@@ -72,8 +75,10 @@ typedef struct JitFastEntry {
 _Static_assert(sizeof(JitFastEntry) == 16, "JitFastEntry must be 16 bytes for inline ARM64 shift");
 
 typedef struct JitLinkSlot {
-    JitBlockFn code;        /* accessed atomically by compiled blocks & dispatcher */
+    JitBlockFn code;        /* accessed atomically by compiled blocks & dispatcher (MUST stay at offset 0) */
     uint64_t   target_rip;
+    uint32_t  *patch_site;  /* `B +4` placeholder that becomes a direct `B target` once resolved */
+    uint64_t   gen;         /* g_jit.cache_gen at emission; stale slots are never patched */
 } JitLinkSlot;
 
 typedef struct JitThunk {
@@ -111,6 +116,8 @@ static struct {
     uint64_t     slow_op_count;
     uint64_t     total_hle_calls;
     uint64_t     direct_chains;
+    uint64_t     backpatched_links;
+    uint64_t     flag_syncs_elided;
 
     JitThunk    *thunks;
     uint32_t     thunk_count;
@@ -872,6 +879,13 @@ static void emit_direct_chain(Arm64Emitter *e, uint64_t start_rip, uint8_t *code
         JitLinkSlot *slot = &g_jit.links[g_jit.link_used++];
         slot->target_rip = target_rip;
         slot->code = existing;
+        slot->gen = __atomic_load_n(&g_jit.cache_gen, __ATOMIC_RELAXED);
+        /* Patchable placeholder: `B +4` (falls through to the slot sequence below). Once the
+         * target is compiled, jit_resolve_link() rewrites it in place to a direct `B target`,
+         * so this edge costs ONE instruction forever after. B -> B is one of the instruction
+         * pairs the ARMv8 ARM allows to be modified while other cores may execute it. */
+        slot->patch_site = existing ? NULL : (uint32_t *)(void *)(code_start + a64_tell(e));
+        if (!existing) a64_b(e, 4);
         a64_mov_imm64(e, A64_X17, (uint64_t)(uintptr_t)slot);
         a64_ldr_uimm(e, 8, A64_X16, A64_X17, 0);
         size_t cbz_pos = a64_tell(e);
@@ -1478,6 +1492,34 @@ static int is_jcc_mnemonic(ZydisMnemonic m) {
     }
 }
 
+/* Cross-block dead-flags analysis: returns 0 only if the guest code starting at `rip` provably
+ * overwrites every arithmetic flag (CF/PF/AF/ZF/SF/OF) before reading any of them, scanning at
+ * most one basic block. In that case RFLAGS on any edge into `rip` is dead and the edge does not
+ * need to materialize it. Anything unknown (thunks, out-of-image targets, decode failures, block
+ * terminators, unrecognized instructions) is conservatively reported as live. */
+#define JIT_FLAGS_LOOKAHEAD 16
+static int jit_flags_live_at(uint64_t rip) {
+    if (guest_cpu_is_thunk((uintptr_t)rip) || rip == JIT_RETURN_SENTINEL || rip == 0) return 1;
+    uint64_t limit = UINT64_MAX;
+    if (g_jit.image_size != 0) {
+        if (rip < g_jit.image_base || rip >= g_jit.image_base + g_jit.image_size) return 1;
+        limit = g_jit.image_base + g_jit.image_size;
+    }
+    ZydisDecodedInstruction insn;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    for (int i = 0; i < JIT_FLAGS_LOOKAHEAD && rip < limit; ++i) {
+        const uint64_t avail = limit - rip;
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&g_jit.decoder, (const void *)(uintptr_t)rip,
+                                                 avail < 15 ? (ZyanUSize)avail : 15, &insn, ops)))
+            return 1;
+        if (insn_reads_flags(&insn)) return 1;
+        if (insn_writes_all_arith_flags(&insn)) return 0;
+        if (is_block_terminator(insn.mnemonic)) return 1;
+        rip += insn.length;
+    }
+    return 1;
+}
+
 /* ---- Basic Block Compiler (Must hold g_jit.compile_lock) ---- */
 static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
     /* 1. Pre-decode the entire basic block */
@@ -1502,8 +1544,18 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
         if (is_block_terminator(di->insn.mnemonic)) break;
     }
 
-    /* 2. Backward dead-flags liveness pass */
+    /* 2. Backward dead-flags liveness pass, seeded with the successor's flag liveness when the
+     *    block leaves through a single statically known edge (fallthrough or direct JMP). */
     int live = 1; /* conservative at block exit */
+    if (count > 0 && !decode_failed) {
+        const DecodedInsn *last = &blk[count - 1];
+        if (!is_block_terminator(last->insn.mnemonic)) {
+            live = jit_flags_live_at(last->next_rip);
+        } else if (last->insn.mnemonic == ZYDIS_MNEMONIC_JMP &&
+                   last->ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            live = jit_flags_live_at(last->next_rip + (uint64_t)last->ops[0].imm.value.s);
+        }
+    }
     for (int i = (int)count - 1; i >= 0; --i) {
         blk[i].flags_live_after = (uint8_t)live;
         if (insn_writes_all_arith_flags(&blk[i].insn)) {
@@ -1633,30 +1685,43 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
                         }
                     }
 
+                    /* Each edge only materializes RFLAGS into cpu->rflags if the code it leads to
+                     * can observe it (cross-block dead-flags analysis). In typical compiled code the
+                     * successor starts with its own CMP/TEST/ALU op, so both edges skip ~17 insns
+                     * plus a load/store of cpu->rflags. */
+                    const int is_incdec = (m == ZYDIS_MNEMONIC_INC || m == ZYDIS_MNEMONIC_DEC);
+                    const int next_live  = !is_incdec && jit_flags_live_at(j_next);
                     /* FASTEST CASE: Self-loop back-edge where loop body kills flags on entry!
                      * Emits ONE single hardware `B.<arm_cc> loop_start` with ZERO RFLAGS writes inside the loop! */
                     if (taken == start_rip && block_kills_flags_on_entry) {
                         int32_t rel = -(int32_t)a64_tell(&em);
                         a64_b_cond(&em, arm_cc, rel);
                         /* Fallthrough exit (runs ONCE after loop exits): materialize RFLAGS if needed & chain */
-                        if (m != ZYDIS_MNEMONIC_INC && m != ZYDIS_MNEMONIC_DEC) {
+                        if (next_live) {
                             emit_materialize_rflags_inline(&em, kind, rres, -1, -1, A64_X14, A64_X15, A64_X16);
+                        } else if (!is_incdec) {
+                            g_jit.flag_syncs_elided++;
                         }
                         emit_direct_chain(&em, start_rip, code_start, j_next);
                     } else {
+                        const int taken_live = !is_incdec && jit_flags_live_at(taken);
                         /* Non-self-loop fused branch: branch directly on hardware NZCV! */
                         size_t b_taken_pos = a64_tell(&em);
                         a64_b_cond(&em, arm_cc, 0);
-                        /* Not-taken path: materialize RFLAGS & chain to j_next */
-                        if (m != ZYDIS_MNEMONIC_INC && m != ZYDIS_MNEMONIC_DEC) {
+                        /* Not-taken path: materialize RFLAGS (if observable) & chain to j_next */
+                        if (next_live) {
                             emit_materialize_rflags_inline(&em, kind, rres, -1, -1, A64_X14, A64_X15, A64_X16);
+                        } else if (!is_incdec) {
+                            g_jit.flag_syncs_elided++;
                         }
                         emit_direct_chain(&em, start_rip, code_start, j_next);
                         /* Taken path */
                         size_t taken_pos = a64_tell(&em);
                         a64_patch32(&em, b_taken_pos, 0x54000000u | ((((uint32_t)((taken_pos - b_taken_pos) >> 2)) & 0x7FFFFu) << 5) | (uint32_t)arm_cc);
-                        if (m != ZYDIS_MNEMONIC_INC && m != ZYDIS_MNEMONIC_DEC) {
+                        if (taken_live) {
                             emit_materialize_rflags_inline(&em, kind, rres, -1, -1, A64_X14, A64_X15, A64_X16);
+                        } else if (!is_incdec) {
+                            g_jit.flag_syncs_elided++;
                         }
                         emit_direct_chain(&em, start_rip, code_start, taken);
                     }
@@ -2320,6 +2385,36 @@ static JitBlockFn jit_lookup_or_compile(uint64_t rip) {
     return fn;
 }
 
+/* Resolve a first-time direct-branch miss: publish the target in the link slot and, when the
+ * target is within +-128 MiB, rewrite the site's `B +4` placeholder into a direct `B target`.
+ * Runs once per link site. Stale slots (code cache flushed since emission, or slot reused for a
+ * different target) are ignored, so we never write into code that has been recycled. */
+static void jit_resolve_link(JitLinkSlot *slot, uint64_t target_rip, JitBlockFn block) {
+    pthread_mutex_lock(&g_jit.compile_lock);
+    if (slot->target_rip != target_rip ||
+        slot->gen != __atomic_load_n(&g_jit.cache_gen, __ATOMIC_RELAXED)) {
+        pthread_mutex_unlock(&g_jit.compile_lock);
+        return;
+    }
+    __atomic_store_n(&slot->code, block, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_jit.direct_chains, 1, __ATOMIC_RELAXED);
+
+    uint32_t *site = slot->patch_site;
+    if (site) {
+        slot->patch_site = NULL;
+        const intptr_t diff = (intptr_t)(uintptr_t)block - (intptr_t)(uintptr_t)site;
+        if (diff >= -(128 * 1024 * 1024) && diff < (128 * 1024 * 1024)) {
+            const uint32_t insn = 0x14000000u | (((uint32_t)(diff >> 2)) & 0x03FFFFFFu);
+            pthread_jit_write_protect_np(0);
+            __atomic_store_n(site, insn, __ATOMIC_RELAXED); /* single aligned 32-bit write */
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(site, sizeof(*site));
+            g_jit.backpatched_links++;
+        }
+    }
+    pthread_mutex_unlock(&g_jit.compile_lock);
+}
+
 /* ---- HLE Thunk Dispatcher ---- */
 static void jit_dispatch_thunk(GuestCpuState *cpu, uint64_t thunk_addr) {
     uint32_t idx = (uint32_t)((thunk_addr - JIT_THUNK_BASE) / JIT_THUNK_STRIDE);
@@ -2455,9 +2550,7 @@ uint64_t guest_cpu_call(uintptr_t guest_rip, uint64_t a0, uint64_t a1,
 
         /* Patch direct-chaining link slot if we exited from a first-time direct branch miss */
         if (cpu->exit_arg != 0) {
-            JitLinkSlot *slot = (JitLinkSlot *)(uintptr_t)cpu->exit_arg;
-            __atomic_store_n(&slot->code, block, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&g_jit.direct_chains, 1, __ATOMIC_RELAXED);
+            jit_resolve_link((JitLinkSlot *)(uintptr_t)cpu->exit_arg, next, block);
             cpu->exit_arg = 0;
         }
 
@@ -2570,10 +2663,13 @@ void guest_cpu_dump_fault(uintptr_t arm64_pc, const uint64_t arm64_x[29], void *
 void guest_cpu_report(FILE *out) {
     if (!out) out = stdout;
     fprintf(out,
-            "ARM64 JIT: compiled=%llu blocks (%zu KiB / %zu KiB cache), chains=%llu, hits=%llu, misses=%llu, slow_ops=%llu, hle_calls=%llu\n",
+            "ARM64 JIT: compiled=%llu blocks (%zu KiB / %zu KiB cache), chains=%llu (backpatched=%llu), "
+            "flag_syncs_elided=%llu, hits=%llu, misses=%llu, slow_ops=%llu, hle_calls=%llu\n",
             (unsigned long long)g_jit.blocks_compiled,
             g_jit.code_used / 1024u, g_jit.code_cap / 1024u,
             (unsigned long long)g_jit.direct_chains,
+            (unsigned long long)g_jit.backpatched_links,
+            (unsigned long long)g_jit.flag_syncs_elided,
             (unsigned long long)g_jit.cache_hits,
             (unsigned long long)g_jit.cache_misses,
             (unsigned long long)g_jit.slow_op_count,
