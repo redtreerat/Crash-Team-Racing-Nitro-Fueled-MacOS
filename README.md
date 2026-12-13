@@ -78,5 +78,6 @@ If you want to modify and compile the native `arm64` engine or SwiftUI launcher 
 
 - **Ace The Squirrel** ([@redtreerat](https://github.com/redtreerat))
 - **Google Antigravity** — AI Pair Programmer & macOS Porting Engineer (Google DeepMind)
+- **Claude** — AI Pair Programmer & macOS Porting Engineer (Anthropic)
 - **GetLostIn & SacredFire Contributors** — Upstream [CTR-NitroFueled-PC](https://github.com/GetLostIn/CTR-NitroFueled-PC) & [shadPS4](https://github.com/shadps4-emu/shadPS4)
 - **Ryu7w7** — [OCTR-NitroFueled-PC](https://github.com/Ryu7w7/OCTR-NitroFueled-PC) (RyuNET Online Multiplayer)
