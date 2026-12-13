@@ -284,6 +284,9 @@ bool Instance::CreateDevice() {
     // Optional Metal heap sharing for zero-copy Apple MetalFX upscaling (KosmicKrisp).
     external_memory_metal = add_extension(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
                             add_extension("VK_EXT_external_memory_metal");
+    // Optional: lets MetalFX hand off to Vulkan through an MTLSharedEvent-backed timeline
+    // semaphore instead of CPU waits.
+    metal_objects = add_extension("VK_EXT_metal_objects");
 #endif
     ASSERT_MSG(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
                "Required Vulkan extension unavailable: {}", VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
