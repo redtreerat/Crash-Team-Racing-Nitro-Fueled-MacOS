@@ -587,13 +587,17 @@ static _Atomic uint64_t samples_total;
 static void sample_handler(int sig, siginfo_t *info, void *context) {
     (void)sig; (void)info;
     const ucontext_t *uc=(const ucontext_t *)context;
-    uint64_t rip=(uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+    #ifdef BB_LINUX_ARM64
+    uint64_t rip=(uint64_t)uc->uc_mcontext.pc, host_sp=(uint64_t)uc->uc_mcontext.sp;
+#else
+    uint64_t rip=(uint64_t)uc->uc_mcontext.gregs[REG_RIP], host_sp=(uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+#endif
     const uint64_t text_lo=0x800000000ull, text_hi=0x800000000ull+0x50d96dcull;
     /* Host code: keyed with its guest caller, the first return address into the game on the stack. */
     uint64_t caller=0;
     if (rip<text_lo || rip>=text_hi) {
         uint64_t stack[256]={0};
-        struct iovec local={stack,sizeof(stack)}, remote={(void *)uc->uc_mcontext.gregs[REG_RSP],sizeof(stack)};
+        struct iovec local={stack,sizeof(stack)}, remote={(void *)(uintptr_t)host_sp,sizeof(stack)};
         const ssize_t got=process_vm_readv(getpid(),&local,1,&remote,1,0);
         for (ssize_t i=0;i<got/8;++i) if (stack[i]>=text_lo && stack[i]<text_hi) { caller=stack[i]-text_lo; break; }
     }

@@ -9,10 +9,12 @@
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
 #endif
+#if defined(ARCH_ARM64)
+#include <sys/mman.h>
+#endif
 #if defined(ARCH_ARM64) && defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
-#include <sys/mman.h>
 #endif
 #include "common/decoder.h"
 #include "common/io_file.h"

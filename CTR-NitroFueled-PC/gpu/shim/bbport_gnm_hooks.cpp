@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_gnm_hooks.h"
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__aarch64__)
 // SacredFire (Windows/macOS): optional diagnostic census (BB_GNM_CENSUS/BB_GNM_OBSERVE); its stubs
 // are written for the System V AMD64 ABI (rdi..r9).
 namespace BbGnmHooks {

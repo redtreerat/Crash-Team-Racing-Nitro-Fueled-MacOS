@@ -505,8 +505,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         // buffers without sparse binding.
         arena_page_bits = 27;
     }
-#if defined(_WIN32) || defined(__APPLE__)
-    // Windows and macOS drivers can limit buffers below two 4 GiB arena pages. Linux keeps
+#if defined(_WIN32) || defined(__APPLE__) || defined(__aarch64__)
+    // Windows, macOS and mobile drivers can limit buffers below two 4 GiB arena pages. Linux keeps
     // SacredFire's tested 4 GiB pages.
     while (arena_page_bits > MIN_ARENA_PAGE_BITS &&
            (u64{2} << arena_page_bits) > instance.GetMaxBufferSize()) {

@@ -10,7 +10,7 @@ struct SDL_Window;
 
 namespace Frontend {
 
-enum class WindowSystemType : u8 { Headless, Windows, X11, Wayland, Metal };
+enum class WindowSystemType : u8 { Headless, Windows, X11, Wayland, Metal, Android };
 
 struct WindowSystemInfo {
     void* display_connection = nullptr;
@@ -27,6 +27,11 @@ public:
     s32 GetHeight() const { return height.load(std::memory_order_relaxed); }
     SDL_Window* GetSDLWindow() const { return window; }
     WindowSystemInfo GetWindowInfo() const { return window_info; }
+#ifdef __ANDROID__
+    /// The ANativeWindow presented to, with a reference for the caller (ANativeWindow_release), or
+    /// null while the app is in the background. Each surface Android hands out has its own number.
+    void* AcquireNativeWindow(u64& generation);
+#endif
     bool IsOpen() const { return is_open.load(std::memory_order_relaxed); }
     bool IsShown() const { return shown.load(std::memory_order_acquire); }
     /// Processes pending window events. Returns false once the user closed the window.
@@ -55,6 +60,12 @@ private:
     std::atomic<bool> shown{true};
     SDL_Window* window{};
     WindowSystemInfo window_info{};
+#ifdef __ANDROID__
+    void RefreshNativeWindow(bool renew);
+    std::mutex native_mutex;
+    void* native_window{};
+    u64 native_generation{};
+#endif
 };
 
 } // namespace Frontend

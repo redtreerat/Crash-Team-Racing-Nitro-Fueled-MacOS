@@ -1,0 +1,80 @@
+name: Android
+on:
+  push:
+    branches: [android-port, main]
+    tags: ['android-v*']
+    paths: ['android/**', 'CTR-NitroFueled-PC/**', '.github/workflows/android.yml']
+  pull_request:
+    paths: ['android/**', 'CTR-NitroFueled-PC/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  engine-tests:
+    name: ARM64 engine tests
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run
+        working-directory: CTR-NitroFueled-PC
+        run: |
+          git clone -q --depth 1 --branch v4.1.1 --recurse-submodules --shallow-submodules https://github.com/zyantific/zydis.git /tmp/zydis
+          z="-DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD -I/tmp/zydis/include -I/tmp/zydis/src -I/tmp/zydis/dependencies/zycore/include"
+          mkdir -p /tmp/o && cd /tmp/o && clang -O2 -c $z /tmp/zydis/src/*.c /tmp/zydis/dependencies/zycore/src/*.c && cd -
+          flags="-std=c11 -O2 -Wall -Wextra -march=armv8.2-a+crypto"
+          clang $flags $z -Isrc tests/test_jit_arm64.c src/jit_arm64.c /tmp/o/*.o -lm -pthread -o /tmp/test-jit
+          /tmp/test-jit
+          clang -std=gnu11 -O1 -Wall -Wextra -march=armv8.2-a -Isrc tests/test_compat_arm64.c src/compat_linux_arm64.c -pthread -o /tmp/test-compat
+          /tmp/test-compat
+  apk:
+    name: APK
+    runs-on: ubuntu-24.04
+    env:
+      CTR_NDK_VERSION: 28.2.13676358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy libboost-dev ninja-build glslang-tools pkg-config
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$CTR_NDK_VERSION" "platforms;android-35" "cmake;3.31.6" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$CTR_NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: android/deps
+          key: deps-${{ env.CTR_NDK_VERSION }}-${{ hashFiles('android/build_deps.sh') }}
+      - name: Dependencies
+        run: ./android/build_deps.sh
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+      - name: Version
+        run: |
+          name=${GITHUB_REF_NAME#android-v}
+          [[ $GITHUB_REF == refs/tags/android-v* ]] || name=0.1-dev.$GITHUB_RUN_NUMBER
+          echo "CTR_VERSION_NAME=$name" >> "$GITHUB_ENV"
+          echo "CTR_VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          gradle -p android --console=plain :app:assembleRelease
+          mkdir -p out && cp android/app/build/outputs/apk/release/app-release.apk "out/CTR-Nitro-Fueled-Android-$CTR_VERSION_NAME.apk"
+      - name: Check the APK
+        run: |
+          apk=$(ls out/*.apk); ls -l "$apk"; unzip -l "$apk" | grep -E 'lib/|engine/' | head -40
+          for lib in libmain.so libSDL3.so libctrcheck.so; do unzip -l "$apk" | grep -q "lib/arm64-v8a/$lib"; done
+          unzip -oq "$apk" 'lib/*' -d /tmp/apk
+          nm=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+          "$nm/llvm-readelf" -dW /tmp/apk/lib/arm64-v8a/libmain.so | grep NEEDED
+          # Anything the linker would miss on the phone: undefined symbols no NDK library or SDL3 provides.
+          "$nm/llvm-nm" -D --undefined-only /tmp/apk/lib/arm64-v8a/libmain.so | awk '{print $2}' | sed 's/@.*//' | sort -u > /tmp/wanted
+          sys="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/30"
+          for l in "$sys"/lib{c,m,dl,log,android,vulkan}.so /tmp/apk/lib/arm64-v8a/libSDL3.so; do "$nm/llvm-nm" -D --defined-only "$l" | awk '{print $3}' | sed 's/@.*//'; done | sort -u > /tmp/given
+          missing=$(comm -23 /tmp/wanted /tmp/given); echo "unresolved: ${missing:-none}"; [[ -z $missing ]]
+          "$nm/llvm-nm" -D --defined-only /tmp/apk/lib/arm64-v8a/libmain.so | grep -E ' (SDL_main|Java_)'
+      - uses: actions/upload-artifact@v4
+        with: { name: CTR-Nitro-Fueled-Android, path: out/*.apk }

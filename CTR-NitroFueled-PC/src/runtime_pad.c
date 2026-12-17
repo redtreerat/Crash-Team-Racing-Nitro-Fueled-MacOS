@@ -312,8 +312,9 @@ static int gamepad_active(SDL_Gamepad *g) {
  * is taken as soon as it connects); the controller used last takes over (below); called under lock. */
 static SDL_Gamepad *current_gamepad(void) {
     static int on_preferred; static uint64_t last_scan;
-#ifdef __APPLE__
-    /* On macOS, SDL_INIT_GAMEPAD must only be initialized/quit on Thread 0 (WindowSDL).
+#if defined(__APPLE__) || defined(__ANDROID__)
+    /* Android: the window thread owns the gamepad subsystem too.
+     * On macOS, SDL_INIT_GAMEPAD must only be initialized/quit on Thread 0 (WindowSDL).
      * Calling SDL_InitSubSystem/SDL_QuitSubSystem from the guest thread crashes inside
      * DARWIN_JoystickQuit -> IOHIDManagerUnscheduleFromRunLoop. */
     if (!sdl_ready) {
@@ -353,8 +354,8 @@ static SDL_Gamepad *current_gamepad(void) {
         for (int i=0; want && ids && i<count && pick<0; ++i) if (is_preferred(ids[i],want) && !claimed_by_other_port(ids[i],0)) pick=i;
         if (requested || (((want ? pick<0 : count==0) || port_missing) && rescan_due)) { /* the plain scan found nothing usable */
             last_reinit=now;
-#ifdef __APPLE__
-            /* macOS delivers HID/GCController hotplug events natively on Thread 0;
+#if defined(__APPLE__) || defined(__ANDROID__)
+            /* Android and macOS deliver controller hotplug events natively on the window thread;
              * never tear down SDL_INIT_GAMEPAD from a background guest thread. */
             if (!ids) ids=SDL_GetGamepads(&count);
 #else
@@ -607,9 +608,29 @@ static void sample_host_from(PadData *d, SDL_Gamepad *g, int keyboard, PadCal *c
     }
     if (k) apply_keyboard(d,k);
 }
+/* On-screen controls (Android): the app writes the state, samples add it to port 1.
+ * Bits 0-31: PS4 buttons; 32-39 left x, 40-47 left y, 48-55 right x, 56-63 right y. */
+#define TOUCH_NEUTRAL UINT64_C(0x8080808000000000)
+static uint64_t touch_state=TOUCH_NEUTRAL;
+void runtime_pad_set_touch(uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry) {
+    const uint64_t state=buttons|(uint64_t)lx<<32|(uint64_t)ly<<40|(uint64_t)rx<<48|(uint64_t)ry<<56;
+    __atomic_store_n(&touch_state,state,__ATOMIC_RELEASE);
+}
+static void apply_touch_controls(PadData *d) {
+    const uint64_t s=__atomic_load_n(&touch_state,__ATOMIC_ACQUIRE);
+    if (s==TOUCH_NEUTRAL) return;
+    const uint32_t buttons=(uint32_t)s;
+    d->buttons|=buttons;
+    if (buttons & BTN_L2) d->l2=255;
+    if (buttons & BTN_R2) d->r2=255;
+    if ((buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
+    uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
+    for (int i=0;i<4;++i) { const uint8_t v=(uint8_t)(s>>(32+8*i)); if (v!=128) *axes[i]=v; }
+}
 static void sample_host(PadData *d) {
     SDL_Gamepad *g=current_gamepad();
     sample_host_from(d,g,1,&cals[0]);
+    if (!bbgpu_overlay_captures_input()) apply_touch_controls(d);
 }
 /* Ports 2..4: their own gamepad only, no keyboard, no scripted input. */
 static void sample_port(PadData *d, int p) {

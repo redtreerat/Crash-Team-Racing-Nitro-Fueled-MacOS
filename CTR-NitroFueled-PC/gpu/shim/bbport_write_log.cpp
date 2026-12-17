@@ -133,6 +133,12 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
                                   std::uint64_t(ss.__rcx), std::uint64_t(ss.__rdx),
                                   std::uint64_t(ss.__rsi), std::uint64_t(ss.__rdi),
                                   std::uint64_t(ss.__r14), std::uint64_t(ss.__r15)};
+#elif defined(__aarch64__)
+    const auto* uc = static_cast<const ucontext_t*>(ucontext);
+    std::uint64_t regs[8];
+    for (int i = 0; i < 8; ++i) {
+        regs[i] = uc->uc_mcontext.regs[i];
+    }
 #else
     const auto* uc = static_cast<const ucontext_t*>(ucontext);
     const auto* g = uc->uc_mcontext.gregs;

@@ -44,6 +44,13 @@ static uint64_t pool_size_bytes(void) {
     }
     return size;
 }
+/* The ARM64 translator reads guest code as data: no host execute permission is needed, and
+ * Android does not grant it on every kind of mapping. */
+#if defined(BB_LINUX_ARM64)
+#define GUEST_EXEC 0
+#else
+#define GUEST_EXEC PROT_EXEC
+#endif
 #define POOL_SIZE pool_size_bytes()
 #define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
 #define PAGE UINT64_C(16384)
@@ -58,7 +65,13 @@ static uint64_t pool_size_bytes(void) {
 #else
 #define USER_MIN UINT64_C(0x1000000000)
 #endif
+#if defined(BB_LINUX_ARM64)
+/* Android kernels usually give a process 39 bits of address space. [64, 320) GiB is free there: the
+ * executable is mapped from 0x55_5555_5000 up, libraries and heaps below 0x80_0000_0000. */
+#define USER_MAX UINT64_C(0x5000000000)
+#else
 #define USER_MAX UINT64_C(0xfc00000000)
+#endif
 #define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
 #define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))
@@ -153,7 +166,7 @@ static int valid_alignment(uint64_t a) { return a >= PAGE && a <= POOL_SIZE && !
 static uint64_t align_up(uint64_t n, uint64_t a) { return (n+a-1) & ~(a-1); }
 static int host_prot(int prot) {
     /* GPU read/write bits (0x10/0x20) need host access for the future GPU backend. */
-    return ((prot & 0x11) ? PROT_READ : 0) | ((prot & 0x22) ? PROT_WRITE|PROT_READ : 0) | ((prot & 4) ? PROT_EXEC|PROT_READ : 0);
+    return ((prot & 0x11) ? PROT_READ : 0) | ((prot & 0x22) ? PROT_WRITE|PROT_READ : 0) | ((prot & 4) ? GUEST_EXEC|PROT_READ : 0);
 }
 #ifdef _WIN32
 /* ---- host mappings (Windows) ----
@@ -868,6 +881,9 @@ uintptr_t runtime_memory_resolve(const char *name) {
 #elif defined(__APPLE__)
 #define LOW_MIN UINT64_C(0x0800000000)
 #define LOW_MAX UINT64_C(0x0c00000000)
+#elif defined(BB_LINUX_ARM64)
+#define LOW_MIN UINT64_C(0x0800000000)
+#define LOW_MAX UINT64_C(0x0c00000000) /* compat_low_* takes [48, 64) GiB */
 #else
 #define LOW_MIN UINT64_C(0x0800000000)
 #define LOW_MAX USER_MIN
@@ -901,9 +917,12 @@ void *runtime_low_map(size_t size, int prot) {
 #else
     void *p=MAP_FAILED;
     while (low_next+size<=LOW_MAX) {
-        p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
+        void *const want=(void *)low_next;
+        p=mmap(want,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
         low_next+=size+PAGE; /* unmapped gap catches overruns */
-        if (p!=MAP_FAILED) break;
+        if (p==want) break;
+        /* Kernels before 4.17 take the flag as a hint. */
+        if (p!=MAP_FAILED) { munmap(p,size); p=MAP_FAILED; }
     }
     write_unlock();
     return p==MAP_FAILED ? NULL : p;

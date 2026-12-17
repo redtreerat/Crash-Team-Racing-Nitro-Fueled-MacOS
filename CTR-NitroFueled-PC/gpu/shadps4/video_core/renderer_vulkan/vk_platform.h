@@ -22,6 +22,10 @@ namespace Vulkan {
 constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_3;
 
 vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& emu_window);
+#ifdef __ANDROID__
+/// A surface for an ANativeWindow; null when the window is already gone.
+vk::SurfaceKHR CreateAndroidSurface(vk::Instance instance, void* native_window);
+#endif
 
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
                                   bool enable_crash_diagnostic);

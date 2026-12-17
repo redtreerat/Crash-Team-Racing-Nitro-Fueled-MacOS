@@ -135,6 +135,12 @@ private:
     const Frontend::WindowSDL& window;
     vk::SwapchainKHR swapchain{};
     vk::SurfaceKHR surface{};
+#ifdef __ANDROID__
+    /// Follows the window's surface: false while there is none (the app is in the background).
+    bool RefreshSurface();
+    u64 surface_generation{};
+    bool surface_lost{};
+#endif
     vk::SurfaceFormatKHR surface_format;
     vk::Format view_format;
     vk::PresentModeKHR present_mode{vk::PresentModeKHR::eFifo};

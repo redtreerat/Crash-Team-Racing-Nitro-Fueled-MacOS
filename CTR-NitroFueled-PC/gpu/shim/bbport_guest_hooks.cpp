@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_guest_hooks.h"
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__aarch64__)
 // SacredFire (Windows/macOS): Linux-only SIGTRAP hooks for the dma-buf PC memory model.
 namespace BbGuestHooks {
 void Install(RangeCallback) {}

@@ -25,7 +25,9 @@
 #else
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#if defined(__x86_64__)
 #include <asm/prctl.h>
+#endif
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define ATTR_MAGIC UINT32_C(0x41545452)
@@ -65,7 +67,7 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static ThreadAttr *attributes;
 static GuestThread *threads;
 static _Thread_local GuestThread *current;
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(BB_LINUX_ARM64)
 static _Thread_local int32_t guest_errno;
 #endif
 static const unsigned char *tls_template;
@@ -115,6 +117,12 @@ static void set_gs(void *base) {
     }
     guest_cpu_set_tcb(base);
 }
+#define tls_block_alloc(size) compat_low_aligned_alloc(64, size)
+#define thread_calloc(n, s) compat_low_calloc(n, s)
+#define thread_free(p) compat_low_free(p)
+#elif defined(BB_LINUX_ARM64)
+/* Guest code runs in the ARM64 translator: the TCB lives in its register file. */
+static void set_gs(void *base) { guest_cpu_set_tcb(base); }
 #define tls_block_alloc(size) compat_low_aligned_alloc(64, size)
 #define thread_calloc(n, s) compat_low_calloc(n, s)
 #define thread_free(p) compat_low_free(p)
@@ -193,7 +201,7 @@ static ThreadAttr *find_attr(ThreadAttr **slot) {
 }
 
 static ABI void *thread_self(void) { return runtime_thread_current(); }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(BB_LINUX_ARM64)
 static ABI int32_t *guest_error(void) { return &runtime_thread_current()->errno_val; }
 int32_t *runtime_errno(void) { return &runtime_thread_current()->errno_val; }
 #else

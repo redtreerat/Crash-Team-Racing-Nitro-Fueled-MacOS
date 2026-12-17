@@ -7,6 +7,9 @@
 #ifdef __APPLE__
 #include <SDL3/SDL_metal.h>
 #endif
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #include <fstream>
 #include <vector>
 #include <miniz.h>
@@ -121,6 +124,12 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
         window_info.type = WindowSystemType::Metal;
         SDL_MetalView view = SDL_Metal_CreateView(window);
         window_info.render_surface = SDL_Metal_GetLayer(view);
+    } else
+#elif defined(__ANDROID__)
+    if (driver && !std::strcmp(driver, "android")) {
+        window_info.type = WindowSystemType::Android;
+        RefreshNativeWindow(true);
+        window_info.render_surface = native_window;
     } else
 #endif
     if (driver && !std::strcmp(driver, "x11")) {
@@ -253,6 +262,34 @@ WindowSDL::~WindowSDL() {
     SDL_DestroyWindow(window);
 }
 
+#ifdef __ANDROID__
+void WindowSDL::RefreshNativeWindow(bool renew) {
+    auto* current = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
+        SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    std::scoped_lock lock{native_mutex};
+    if (current == native_window && !renew) {
+        return;
+    }
+    if (current) {
+        ANativeWindow_acquire(current);
+    }
+    if (native_window) {
+        ANativeWindow_release(static_cast<ANativeWindow*>(native_window));
+    }
+    native_window = current;
+    ++native_generation;
+}
+
+void* WindowSDL::AcquireNativeWindow(u64& generation) {
+    std::scoped_lock lock{native_mutex};
+    generation = native_generation;
+    if (native_window) {
+        ANativeWindow_acquire(static_cast<ANativeWindow*>(native_window));
+    }
+    return native_window;
+}
+#endif
+
 void WindowSDL::BeginTextInput(const std::string& initial, const std::string& prompt) {
     std::scoped_lock lock{text_mutex};
     text = initial;
@@ -357,6 +394,11 @@ bool WindowSDL::PollEvents() {
             height = h;
             break;
         }
+#ifdef __ANDROID__
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            RefreshNativeWindow(true); // a new surface, perhaps at the same address
+            break;
+#endif
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             is_open = false;
@@ -365,7 +407,11 @@ bool WindowSDL::PollEvents() {
             break;
         }
     }
+#ifdef __ANDROID__
+    RefreshNativeWindow(false);
+#else
     UpdateCursor();
+#endif
     return is_open;
 }
 

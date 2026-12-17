@@ -61,6 +61,21 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsCallback(
     return VK_FALSE;
 }
 
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+vk::SurfaceKHR CreateAndroidSurface(vk::Instance instance, void* native_window) {
+    const vk::AndroidSurfaceCreateInfoKHR android_ci = {
+        .window = static_cast<ANativeWindow*>(native_window),
+    };
+    vk::SurfaceKHR surface{};
+    const auto result = instance.createAndroidSurfaceKHR(&android_ci, nullptr, &surface);
+    if (result != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "Android surface not available: {}", vk::to_string(result));
+        return nullptr;
+    }
+    return surface;
+}
+#endif
+
 vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& emu_window) {
     const auto& window_info = emu_window.GetWindowInfo();
     vk::SurfaceKHR surface{};
@@ -104,6 +119,10 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& e
             LOG_ERROR(Render_Vulkan, "Failed to initialize Wayland surface");
             UNREACHABLE();
         }
+    }
+#elif defined(VK_USE_PLATFORM_ANDROID_KHR)
+    if (window_info.type == Frontend::WindowSystemType::Android) {
+        surface = CreateAndroidSurface(instance, window_info.render_surface);
     }
 #elif defined(VK_USE_PLATFORM_METAL_EXT)
     if (window_info.type == Frontend::WindowSystemType::Metal) {
@@ -183,6 +202,10 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
         break;
     case Frontend::WindowSystemType::Wayland:
         extensions.push_back(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
+        break;
+#elif defined(VK_USE_PLATFORM_ANDROID_KHR)
+    case Frontend::WindowSystemType::Android:
+        extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
         break;
 #elif defined(VK_USE_PLATFORM_METAL_EXT)
     case Frontend::WindowSystemType::Metal:

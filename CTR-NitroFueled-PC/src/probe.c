@@ -10,6 +10,10 @@
 #endif
 #include "runtime.h"
 #include "cpu_check.h"
+/* The guest main thread runs on its own pthread; the calling thread runs the window loop. */
+#if defined(__APPLE__) || defined(BB_LINUX_ARM64)
+#define BB_GUEST_MAIN_THREAD 1
+#endif
 #include "gpu/bbgpu.h"
 #if !BB_GUEST_CPU_JIT
 #include "isa_rewrite.h"
@@ -426,6 +430,8 @@ static void fault(int sig, siginfo_t *info, void *context) {
 #else
     uintptr_t rip = (uintptr_t)uc->uc_mcontext->__ss.__rip;
 #endif
+#elif defined(BB_LINUX_ARM64)
+    uintptr_t rip = (uintptr_t)uc->uc_mcontext.pc;
 #else
     uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
 #endif
@@ -443,7 +449,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
     GuestCpuState *jcpu = guest_cpu_current();
     if (jcpu && jcpu->rip) {
         snprintf(emulating, sizeof(emulating), " [guest RIP=0x%" PRIx64 " image+0x%" PRIx64 "]",
-                 jcpu->rip, image ? (jcpu->rip - (uint64_t)(uintptr_t)image) : 0ULL);
+                 jcpu->rip, image ? (jcpu->rip - (uint64_t)(uintptr_t)image) : (uint64_t)0);
     }
 #endif
     if (site >= 0 || rip - (uintptr_t)image < 0x10000000)
@@ -457,6 +463,8 @@ static void fault(int sig, siginfo_t *info, void *context) {
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
 #if BB_GUEST_CPU_JIT && defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
     guest_cpu_dump_fault(rip, (const uint64_t *)uc->uc_mcontext->__ss.__x, info->si_addr);
+#elif BB_GUEST_CPU_JIT && defined(BB_LINUX_ARM64)
+    guest_cpu_dump_fault(rip, (const uint64_t *)uc->uc_mcontext.regs, info->si_addr);
 #endif
     if (gpu_enabled) bbgpu_dump_guest_writes(context);
     /* Outside the image and any shared object (generated code, a freed mapping): the mapping
@@ -522,6 +530,11 @@ static void dump_frames(ucontext_t *uc) {
     char arg[]="  tid=0000000000000000 rdi=0000000000000000\n";
     write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext->__ss.__rdi);
 #endif
+#elif defined(BB_LINUX_ARM64)
+    uintptr_t rip=(uintptr_t)uc->uc_mcontext.pc, rbp=(uintptr_t)uc->uc_mcontext.regs[29];
+    uint64_t tid=(uint64_t)gettid();
+    char arg[]="  tid=0000000000000000 x0 =0000000000000000\n";
+    write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext.regs[0]);
 #else
     uintptr_t rip=(uintptr_t)uc->uc_mcontext.gregs[REG_RIP], rbp=(uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
     uint64_t tid=(uint64_t)gettid();
@@ -668,6 +681,12 @@ void runtime_restart(void) {
     CloseHandle(process.hThread); CloseHandle(process.hProcess);
     /* The new launch waits for this process's GPU device to go away (run.py --after). */
     TerminateProcess(GetCurrentProcess(),0);
+#elif defined(__ANDROID__)
+    /* The launcher runs in another process: it starts the game again when this file exists. */
+    const char *request=getenv("BB_RESTART_FILE");
+    puts("Runtime: restarting through the launcher");
+    if (request && *request) { FILE *f=fopen(request,"w"); if (f) fclose(f); }
+    _exit(0);
 #else
     puts("Runtime: restarting through run.sh");
 #ifdef __APPLE__
@@ -681,7 +700,7 @@ void runtime_restart(void) {
 #endif
 }
 
-#ifdef __APPLE__
+#ifdef BB_GUEST_MAIN_THREAD
 typedef struct {
     int native_libc;
     uint64_t nb;
@@ -748,7 +767,7 @@ static void *mac_guest_main_thread(void *arg) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(BB_LINUX_ARM64)
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
     mallopt(M_ARENA_MAX,1);
@@ -1132,12 +1151,12 @@ int main(int argc, char **argv) {
             for (uint64_t i=0;i<ns;++i)
                 if ((segments[i].flags&1) && modules[m].init>=segments[i].address && modules[m].init-segments[i].address<segments[i].size) init_executable=1;
             if (!init_executable) fail("module init is not executable");
-#ifndef __APPLE__
+#ifndef BB_GUEST_MAIN_THREAD
             if (modules[m].tls_module)
                 runtime_set_module_tls(modules[m].tls_module,image+modules[m].tls_address,modules[m].tls_filesz,modules[m].tls_memsz);
 #endif
         }
-#ifndef __APPLE__
+#ifndef BB_GUEST_MAIN_THREAD
         runtime_set_main_tls(image+main_tls[0],main_tls[1],main_tls[2],main_tls[3]);
         runtime_thread_attach_main();
         runtime_set_procparam(image+procparam);
@@ -1157,7 +1176,7 @@ int main(int argc, char **argv) {
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
     typedef void (ABI *Entry)(void *, void (ABI *)(void));
     ((Entry)(image + entry))(&params, guest_exit);
-#elif defined(__APPLE__)
+#elif defined(BB_GUEST_MAIN_THREAD)
     enum { MAIN_STACK=8*1024*1024 };
     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
     if (!stack) fail("cannot allocate guest main stack");

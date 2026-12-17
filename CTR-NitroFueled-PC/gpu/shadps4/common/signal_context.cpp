@@ -4,6 +4,10 @@
 #include "common/arch.h"
 #include "common/signal_context.h"
 
+#if defined(__linux__) && defined(ARCH_ARM64)
+#include "../../../src/compat_linux_arm64.h"
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__FreeBSD__)
@@ -22,6 +26,8 @@ void* GetRip(void* ctx) {
     return (void*)((ucontext_t*)ctx)->uc_mcontext->__ss.__rip;
 #elif defined(__APPLE__) && defined(ARCH_ARM64)
     return (void*)((ucontext_t*)ctx)->uc_mcontext->__ss.__pc;
+#elif defined(__linux__) && defined(ARCH_ARM64)
+    return (void*)((ucontext_t*)ctx)->uc_mcontext.pc;
 #elif defined(__FreeBSD__)
     return (void*)((ucontext_t*)ctx)->uc_mcontext.mc_rip;
 #elif defined(ARCH_X86_64)
@@ -64,6 +70,8 @@ bool IsWriteError(void* ctx) {
     return ((ucontext_t*)ctx)->uc_mcontext->__es.__err & 0x2;
 #elif defined(__APPLE__) && defined(ARCH_ARM64)
     return ((ucontext_t*)ctx)->uc_mcontext->__es.__esr & 0x40;
+#elif defined(__linux__) && defined(ARCH_ARM64)
+    return compat_fault_is_write((const ucontext_t*)ctx) != 0;
 #elif defined(__FreeBSD__) && defined(ARCH_X86_64)
     return ((ucontext_t*)ctx)->uc_mcontext.mc_err & 0x2;
 #elif defined(ARCH_X86_64)

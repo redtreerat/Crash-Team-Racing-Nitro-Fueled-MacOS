@@ -7,7 +7,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(BB_LINUX_ARM64)
 #define GUEST_MALLOC compat_low_malloc
 #define GUEST_FREE compat_low_free
 #else

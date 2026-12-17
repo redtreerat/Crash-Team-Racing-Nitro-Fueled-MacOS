@@ -8,6 +8,9 @@
 #include <pthread.h>
 #include <thread>
 #endif
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #include <limits>
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -16,6 +19,7 @@
 #include "sdl_window.h"
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 namespace Vulkan {
@@ -27,6 +31,9 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
 
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
+#ifdef __ANDROID__
+    surface_generation = 1; // WindowSDL numbers its first surface 1
+#endif
     FindPresentFormat();
     FindPresentMode();
 
@@ -39,6 +46,38 @@ Swapchain::~Swapchain() {
     instance.GetInstance().destroySurfaceKHR(surface);
 }
 
+#ifdef __ANDROID__
+bool Swapchain::RefreshSurface() {
+    u64 generation = 0;
+    auto* native = static_cast<ANativeWindow*>(
+        const_cast<Frontend::WindowSDL&>(window).AcquireNativeWindow(generation));
+    if (native && generation == surface_generation && !surface_lost) {
+        ANativeWindow_release(native);
+        return true;
+    }
+    if (swapchain) {
+        Destroy(); // waits for the device
+    }
+    if (surface) {
+        instance.GetInstance().destroySurfaceKHR(surface);
+        surface = nullptr;
+    }
+    if (!native) {
+        return false;
+    }
+    const vk::SurfaceKHR created = CreateAndroidSurface(instance.GetInstance(), native);
+    ANativeWindow_release(native); // the VkSurfaceKHR holds its own reference
+    if (!created) {
+        return false;
+    }
+    surface = created;
+    surface_generation = generation;
+    surface_lost = false;
+    LOG_INFO(Render_Vulkan, "Android surface {} in use", generation);
+    return true;
+}
+#endif
+
 void Swapchain::Create(u32 width_, u32 height_) {
     width = width_;
     height = height_;
@@ -46,6 +85,13 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
     // bbport: a minimised window has a 0x0 surface (issue #31); no swapchain can have that extent.
     // The old one stays (presents are skipped) until the window is back.
+#ifdef __ANDROID__
+    if (!RefreshSurface()) {
+        zero_extent = true;
+        needs_recreation = true;
+        return;
+    }
+#endif
     SetSurfaceProperties();
     if (extent.width == 0 || extent.height == 0) {
         zero_extent = true;
@@ -123,6 +169,19 @@ void Swapchain::Create(u32 width_, u32 height_) {
     swapchain = chain;
 #else
     auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
+#ifdef __ANDROID__
+    if (swapchain_result == vk::Result::eErrorSurfaceLostKHR ||
+        swapchain_result == vk::Result::eErrorNativeWindowInUseKHR) {
+        // The app is leaving or entering the foreground: tried again at the next frame.
+        if (old_swapchain) {
+            instance.GetDevice().destroySwapchainKHR(old_swapchain);
+        }
+        surface_lost = true;
+        zero_extent = true;
+        needs_recreation = true;
+        return;
+    }
+#endif
     ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                vk::to_string(swapchain_result));
     swapchain = chain;
@@ -203,6 +262,16 @@ bool Swapchain::AcquireNextImage() {
         device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
                                    image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
 
+#ifdef __ANDROID__
+    // Suboptimal only says that the compositor rotates the image (landscape on a portrait panel).
+    if (result == vk::Result::eSuboptimalKHR) {
+        result = vk::Result::eSuccess;
+    }
+    if (result == vk::Result::eErrorSurfaceLostKHR) {
+        surface_lost = true;
+    }
+#endif
+
     switch (result) {
     case vk::Result::eSuccess:
         break;
@@ -232,6 +301,15 @@ bool Swapchain::Present() {
     };
 
     auto result = instance.GetPresentQueue().presentKHR(present_info);
+#ifdef __ANDROID__
+    if (result == vk::Result::eSuboptimalKHR) {
+        result = vk::Result::eSuccess;
+    }
+    if (result == vk::Result::eErrorSurfaceLostKHR) {
+        surface_lost = true;
+        result = vk::Result::eErrorOutOfDateKHR;
+    }
+#endif
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
@@ -397,6 +475,13 @@ void Swapchain::FindPresentMode() {
 void Swapchain::SetSurfaceProperties() {
     const auto [capabilities_result, capabilities] =
         instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+#ifdef __ANDROID__
+    if (capabilities_result != vk::Result::eSuccess) {
+        surface_lost = true;
+        extent = vk::Extent2D{0, 0}; // Create() retries at the next frame
+        return;
+    }
+#endif
     ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
                "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
 

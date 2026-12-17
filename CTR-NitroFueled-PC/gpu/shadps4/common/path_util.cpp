@@ -99,11 +99,16 @@ static auto UserPaths = [] {
             std::filesystem::create_directories(user_dir);
         }
 #elif defined(__linux__)
+        if (port_dir) {
+            // The port names its folder; on Android there is no home directory to fall back to.
+            std::filesystem::create_directories(user_dir);
+        } else {
         const char* xdg_data_home = getenv("XDG_DATA_HOME");
         if (xdg_data_home != nullptr && strlen(xdg_data_home) > 0) {
             user_dir = std::filesystem::path(xdg_data_home) / "shadPS4";
         } else {
             user_dir = std::filesystem::path(getenv("HOME")) / ".local" / "share" / "shadPS4";
+        }
         }
 #elif _WIN32
         // bbport: never shadPS4's %APPDATA% folder (an installed shadPS4 owns it); this runs

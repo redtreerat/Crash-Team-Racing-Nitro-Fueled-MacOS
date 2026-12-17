@@ -61,7 +61,7 @@ static ABI void *guest_tls_get_addr(const uint64_t *index) {
     }
     unsigned char **block=&tls_blocks[index[0]];
     if (!*block) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(BB_LINUX_ARM64)
         *block=compat_low_calloc(1,tls_modules[index[0]].memsz);
 #else
         *block=calloc(1,tls_modules[index[0]].memsz);

@@ -275,7 +275,8 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     const std::string title = config->title ? config->title : "SacredFire";
     const s32 width = config->width, height = config->height;
     const std::string icon = config->icon ? config->icon : "";
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__aarch64__)
+    // ARM64 Linux and Android follow the same order: SDL on Android owns the calling thread.
     // macOS AppKit/Cocoa requires window creation and event pumping on Thread 0 (main thread).
     // probe.c calls bbgpu_init on Thread 0 before spawning the guest main thread, then calls
     // bbgpu_run_window_loop() on Thread 0.

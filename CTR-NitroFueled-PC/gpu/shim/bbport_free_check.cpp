@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_free_check.h"
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__aarch64__)
 namespace BbFreeCheck {
 bool Enabled() { return false; }
 void Check(std::uint64_t, std::uint64_t, const void*, Source, std::uint64_t) {}

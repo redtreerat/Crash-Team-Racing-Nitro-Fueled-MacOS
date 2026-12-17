@@ -8,8 +8,8 @@
 
 namespace VideoCore {
 
-#if defined(__APPLE__) && defined(__aarch64__)
-constexpr u64 TRACKER_PAGE_BITS = 14; // 16K hardware pages on Apple Silicon
+#if defined(__aarch64__)
+constexpr u64 TRACKER_PAGE_BITS = 14; // 16K hardware pages: Apple Silicon, newer Android devices
 #else
 constexpr u64 TRACKER_PAGE_BITS = 12; // 4K pages
 #endif

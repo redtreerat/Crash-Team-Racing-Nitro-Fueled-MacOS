@@ -8,7 +8,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <limits.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(BB_LINUX_ARM64)
 #define GUEST_CALLOC compat_low_calloc
 #define GUEST_FREE compat_low_free
 #else

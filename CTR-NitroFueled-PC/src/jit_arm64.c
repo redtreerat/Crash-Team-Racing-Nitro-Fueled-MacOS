@@ -22,13 +22,25 @@
  */
 #if defined(__aarch64__) || defined(__arm64__)
 
+#ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
+#else
+#define _GNU_SOURCE
+#endif
 #include "guest_cpu.h"
 #include "jit_arm64_emit.h"
 #include "jit_arm64_ops.h"
 
 #include <Zydis/Zydis.h>
+#ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
+#else
+/* Linux and Android: anonymous RWX pages need no per-thread write switch. */
+#define MAP_JIT 0
+#define pthread_jit_write_protect_np(on) ((void)(on))
+#define sys_icache_invalidate(start, size) \
+    __builtin___clear_cache((char *)(start), (char *)(start) + (size))
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,12 +154,22 @@ static _Thread_local TlsFastCache  *tls_fast;
 extern void jit_run_native(GuestCpuState *cpu, JitBlockFn entry, JitFastEntry *fast_cache);
 extern void jit_exit_to_c(void);
 
+/* Mach-O C symbols carry a leading underscore, ELF ones do not. */
+#ifdef __APPLE__
+#define ASM_SYM(name) "_" #name
+#define ASM_LOCAL(name) "L_" #name
+#define ASM_GLOBAL(name) ".globl _" #name "\n"
+#else
+#define ASM_SYM(name) #name
+#define ASM_LOCAL(name) ".L_" #name
+#define ASM_GLOBAL(name) ".globl " #name "\n.hidden " #name "\n.type " #name ", %function\n"
+#endif
 __asm__(
     ".text\n"
     ".align 4\n"
-    ".globl _jit_run_native\n"
-    ".globl _jit_exit_to_c\n"
-    "_jit_run_native:\n"
+    ASM_GLOBAL(jit_run_native)
+    ASM_GLOBAL(jit_exit_to_c)
+    ASM_SYM(jit_run_native) ":\n"
     "  stp x29, x30, [sp, #-96]!\n"
     "  mov x29, sp\n"
     "  stp x19, x20, [sp, #16]\n"
@@ -157,14 +179,14 @@ __asm__(
     "  stp x27, x28, [sp, #80]\n"
     "  mov x19, x0\n"
     "  mov x28, x2\n"
-    "  adr x27, L_jit_exit_to_c\n"
+    "  adr x27, " ASM_LOCAL(jit_exit_to_c) "\n"
     "  ldp x20, x21, [x19, #0]\n"    /* RAX, RCX */
     "  ldr x22, [x19, #16]\n"        /* RDX */
     "  ldp x23, x24, [x19, #32]\n"   /* RSP, RBP */
     "  ldp x25, x26, [x19, #48]\n"   /* RSI, RDI */
     "  br  x1\n"
     ".align 4\n"
-    "_jit_exit_to_c:\nL_jit_exit_to_c:\n"
+    ASM_SYM(jit_exit_to_c) ":\n" ASM_LOCAL(jit_exit_to_c) ":\n"
     "  stp x20, x21, [x19, #0]\n"
     "  str x22, [x19, #16]\n"
     "  stp x23, x24, [x19, #32]\n"
@@ -190,8 +212,8 @@ extern void jit_call_host_trampoline(
 __asm__(
     ".text\n"
     ".align 4\n"
-    ".globl _jit_call_host_trampoline\n"
-    "_jit_call_host_trampoline:\n"
+    ASM_GLOBAL(jit_call_host_trampoline)
+    ASM_SYM(jit_call_host_trampoline) ":\n"
     "  sub sp, sp, #112\n"
     "  stp x29, x30, [sp, #64]\n"
     "  add x29, sp, #64\n"

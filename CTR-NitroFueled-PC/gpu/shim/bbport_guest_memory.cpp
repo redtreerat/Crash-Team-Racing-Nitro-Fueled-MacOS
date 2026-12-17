@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_guest_memory.h"
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__aarch64__)
 // SacredFire (Windows/macOS): no dma-buf on Windows or macOS; the PC memory model stays off and
 // direct memory stays in the runtime's pagefile section.
 namespace BbGuestMemory {

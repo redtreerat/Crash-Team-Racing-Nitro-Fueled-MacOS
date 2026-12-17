@@ -49,3 +49,15 @@ __pycache__/
 *.pkg
 CTR-NitroFueled-PC/host_overrides.json
 CTR-NitroFueled-PC/ryunet_online.key
+
+# Android build outputs
+android/.gradle/
+android/build/
+android/deps/
+android/app/build/
+android/app/.cxx/
+android/app/src/main/jniLibs/
+android/app/src/main/assets/engine/
+android/local.properties
+*.apk
+*.keystore

@@ -1,0 +1,7 @@
+<resources>
+    <color name="asphalt">#17191F</color>
+    <color name="kerb">#3A3F4B</color>
+    <color name="dust">#A9AFBD</color>
+    <color name="paint">#F4F2EC</color>
+    <color name="line">#FFC533</color>
+</resources>

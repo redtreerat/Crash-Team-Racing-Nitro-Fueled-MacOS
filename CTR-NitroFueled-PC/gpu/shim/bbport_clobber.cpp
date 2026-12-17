@@ -442,6 +442,8 @@ bool OnFault(void* ucontext, std::uint64_t address) {
             const unsigned long long rip = (unsigned long long)uc->uc_mcontext->__ss.__pc;
 #elif defined(__APPLE__)
             const unsigned long long rip = (unsigned long long)uc->uc_mcontext->__ss.__rip;
+#elif defined(__aarch64__)
+            const unsigned long long rip = (unsigned long long)uc->uc_mcontext.pc;
 #else
             const unsigned long long rip = (unsigned long long)uc->uc_mcontext.gregs[REG_RIP];
 #endif

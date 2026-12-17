@@ -16,6 +16,7 @@ typedef bb_jmp_buf sigjmp_buf;
 /* Byte offset into %gs where the guest TCB pointer is stored (runtime_thread.c). */
 uint32_t runtime_thread_tcb_offset(void);
 #endif
+#include "compat_linux_arm64.h"
 #include <setjmp.h>
 #endif
 #include "guest_cpu.h"
@@ -157,6 +158,8 @@ uintptr_t runtime_audio_resolve(const char *name);
 void runtime_audio_report(void);
 uintptr_t runtime_pad_resolve(const char *name);
 void runtime_pad_report(void);
+/* On-screen controls (Android app): PS4 button bits and sticks (0..255, 128 centred) for port 1. */
+void runtime_pad_set_touch(uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
 /* SacredFire: controller ports for split screen. Port 1 is the player's pad (keyboard too); ports
  * 2..4 take the gamepad named in bbport.ini (port.N=<GUID or part of the name>, written by the
  * in-game menu) and appear to the game as logged-in users 2..4 while that gamepad is connected. */
