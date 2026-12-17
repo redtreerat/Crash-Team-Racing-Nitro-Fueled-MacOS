@@ -36,6 +36,9 @@ target_compile_options(main PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wno-u
 target_include_directories(main PRIVATE "${ENGINE}" "${ENGINE}/src")
 target_link_libraries(main PRIVATE bbgpu atrac9 Zydis::Zydis Vulkan::Vulkan android log m dl)
 
+# FFmpeg's assembly refers to its tables directly: they must bind inside this library.
+target_link_options(main PRIVATE -Wl,-Bsymbolic)
+
 # The launcher's device check: no engine code, loaded in the launcher's process.
 add_library(ctrcheck SHARED device_check.c)
 target_include_directories(ctrcheck PRIVATE "${DEPS}/include")
