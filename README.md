@@ -74,6 +74,16 @@ If you want to modify and compile the native `arm64` engine or SwiftUI launcher 
   - Persistent `dlopen` Vulkan loader & automatic native `arm64` KosmicKrisp ICD discovery (`vk_platform.cpp`, `run.py`).
   - `VK_KHR_portability_enumeration` and `VK_KHR_portability_subset` support with dynamic buffer arena sizing for Metal buffer limits (`gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp`).
 
+## Android (experimental)
+
+An Android port lives in [`android/`](android/) on the `android-port` branch. It shares this engine: the same ARM64 translator, runtime and Vulkan renderer, with a launcher app, touch controls and controller support.
+
+- **Status**: builds in GitHub Actions, and the ARM64 translator tests pass on ARM Linux. **Starting the game on a real phone has not been confirmed yet.** Online play is off.
+- **Needs**: Android 11+, 64-bit ARM, Vulkan 1.3 with `VK_EXT_robustness2`, BC texture support, 8 GB+ of memory, and your own decrypted v01.21 dump.
+- **Build**: `ANDROID_NDK_HOME=... android/build_deps.sh`, then `gradle -p android :app:assembleRelease`.
+- **Signing**: CI builds use a throwaway debug key, so a newer build needs the old one uninstalled first (this deletes its saves; copy them first). Set `CTR_KEYSTORE` and its passwords for a permanent key.
+- **Web page**: [`docs/`](docs/), for GitHub Pages.
+
 ## Contributors
 
 - **Ace The Squirrel** ([@redtreerat](https://github.com/redtreerat))

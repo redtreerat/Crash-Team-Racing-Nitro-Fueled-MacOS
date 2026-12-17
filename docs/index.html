@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CTR Nitro-Fueled for Android (unofficial port)</title>
+<meta name="description" content="An unofficial Android port of Crash Team Racing Nitro-Fueled. Runs your own PS4 dump on 64-bit ARM phones with Vulkan 1.3.">
+<meta name="theme-color" content="#FFC533">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='none' stroke='%231D2030' stroke-width='7'/><circle cx='16' cy='16' r='5' fill='%23FFC533'/></svg>">
+<style>
+@font-face{font-family:Lilita;src:url(fonts/lilita-one-latin-400-normal.woff2) format("woff2");font-display:swap}
+@font-face{font-family:Atkinson;src:url(fonts/atkinson-hyperlegible-latin-400-normal.woff2) format("woff2");font-display:swap}
+@font-face{font-family:Atkinson;font-weight:700;src:url(fonts/atkinson-hyperlegible-latin-700-normal.woff2) format("woff2");font-display:swap}
+:root{--marigold:#FFC533;--tar:#1D2030;--kerb:#CF2F25;--paint:#fff;--dusk:#3C3A78;--sand:#F2C27A;--quiet:#555A6E;--side:max(20px,calc((100vw - 1040px)/2))}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paint);color:var(--tar);font:18px/1.55 Atkinson,system-ui,sans-serif}
+h1,h2{font-family:Lilita,Impact,sans-serif;font-weight:400;line-height:1.02;margin:0;text-wrap:balance}
+h1{font-size:clamp(2.7rem,9vw,5.4rem)}
+h2{font-size:clamp(1.9rem,5vw,2.7rem)}
+p{margin:0;max-width:62ch}
+a{color:inherit;text-underline-offset:.18em;text-decoration-thickness:2px}
+:focus-visible{outline:3px solid var(--kerb);outline-offset:3px}
+header{background:var(--marigold);padding:36px var(--side) 0}
+header p{font-size:1.2rem;margin-top:16px;max-width:44ch}
+.actions{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;margin-top:24px}
+.get{background:var(--tar);color:var(--paint);font-weight:700;text-decoration:none;padding:14px 24px;border-radius:8px}
+.get:hover{background:var(--dusk)}
+/* the phone */
+.phone{margin:36px 0 0;position:relative;top:44px}
+.case{background:var(--tar);border-radius:clamp(18px,4vw,38px);padding:clamp(7px,1.3vw,13px);margin:0 auto}
+.screen{display:block;width:100%;height:auto;border-radius:clamp(12px,3vw,27px);touch-action:manipulation;user-select:none;-webkit-user-select:none}
+.ctl{cursor:pointer}
+.ctl .face{fill:#1D2030;fill-opacity:.68;stroke-width:4}
+.ctl .mark{fill:none;stroke-width:5;stroke-linejoin:round;stroke-linecap:round}
+.ctl text{font:700 17px Atkinson,sans-serif;text-anchor:middle;fill:#fff}
+.ctl.on .face{fill:#fff;fill-opacity:.9}
+.ctl.on .mark{stroke:#1D2030}.ctl.on text{fill:#1D2030}
+.ctl.on #wheelstick{fill:#1D2030}
+.ctl:focus{outline:none}.ctl:focus-visible .face{stroke:#FFC533;stroke-width:6}
+#road,#wheelstick{transition:transform .18s ease-out}
+/* the trackside: the page's one ornament */
+.kerb{height:88px;background:
+  linear-gradient(var(--marigold) 44px,transparent 44px),
+  repeating-linear-gradient(100deg,var(--kerb) 0 46px,var(--paint) 46px 92px)}
+.says{padding:22px var(--side) 0;min-height:5.6em}
+.says strong{font:400 1.5rem/1.1 Lilita,sans-serif;display:block}
+main section{padding:56px var(--side) 0}
+main h2+*{margin-top:16px}
+.split{display:grid;gap:40px}
+.warn{background:var(--tar);color:var(--paint);margin-top:56px;padding:48px var(--side)!important}
+.warn p+p{margin-top:12px}
+dl{margin:16px 0 0}
+dt{font-weight:700;margin-top:16px}
+dd{margin:2px 0 0;max-width:56ch}
+ol{list-style:none;padding:0;margin:24px 0 0;counter-reset:s}
+ol li{counter-increment:s;display:grid;grid-template-columns:2.4rem 1fr;gap:0 14px;padding:0 0 26px;position:relative}
+ol li::before{content:counter(s);font:400 1.7rem/1 Lilita,sans-serif;background:var(--marigold);width:2.4rem;height:2.4rem;border-radius:50%;display:grid;place-items:center;z-index:1}
+ol li:not(:last-child)::after{content:"";position:absolute;left:calc(1.2rem - 2px);top:2.4rem;bottom:0;border-left:4px dashed var(--marigold)}
+ol b{display:block}
+code{font-size:.94em;overflow-wrap:anywhere}
+pre{background:#F1F2F6;padding:16px 18px;border-radius:8px;overflow-x:auto;font-size:.9rem;line-height:1.6;margin:16px 0 0}
+footer{margin-top:64px;padding:32px var(--side) 48px;border-top:6px solid var(--marigold);color:var(--quiet);font-size:.95rem}
+footer p+p{margin-top:10px}
+@media(min-width:860px){.split{grid-template-columns:1fr 1fr;gap:64px}}
+@media(prefers-reduced-motion:reduce){#road,#wheelstick{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>CTR Nitro-Fueled on your phone</h1>
+  <p>An unofficial Android port that runs your own PS4 copy of the game, with on-screen controls or any Bluetooth controller.</p>
+  <div class="actions">
+    <a class="get" href="https://github.com/redtreerat/Crash-Team-Racing-Nitro-Fueled-MacOS/actions?query=branch%3Aandroid-port+is%3Asuccess">Download a test build</a>
+    <a href="https://github.com/redtreerat/Crash-Team-Racing-Nitro-Fueled-MacOS/tree/android-port/android">Read the source</a>
+  </div>
+  <div class="phone"><div class="case">
+    <svg class="screen" viewBox="0 0 960 440" role="group" aria-label="The on-screen controls. Press one to see what it does.">
+      <defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3C3A78"/><stop offset="1" stop-color="#F08A5D"/></linearGradient></defs>
+      <rect width="960" height="440" fill="url(#sky)"/>
+      <circle cx="610" cy="150" r="46" fill="#FFE1A0"/>
+      <path d="M0 190l90-60 70 34 60-70 110 96 80-40 60 40z" fill="#2E2C60"/>
+      <path d="M520 190l120-44 90 30 110-76 120 90z" fill="#2E2C60"/>
+      <rect y="188" width="960" height="252" fill="#D99A55"/>
+      <g id="road" style="transform-origin:480px 190px">
+        <path d="M452 188h56L860 460H100z" fill="#E9E6DF"/><path id="edge" d="" fill="#CF2F25"/>
+        <path d="M456 188h48L800 460H160z" fill="#3A3D4E"/>
+        <path d="M479 196h2l1 14h-4zM477 222h6l2 26h-10zM473 264h14l4 46h-22zM466 330h28l10 90h-48z" fill="#FFC533"/>
+      </g>
+      <g class="ctl" tabindex="0" role="button" data-k="stick" aria-label="Stick"><circle class="face" cx="128" cy="322" r="72" stroke="#fff"/><circle id="wheelstick" cx="128" cy="322" r="30" fill="#fff" fill-opacity=".75"/></g>
+      <g class="ctl" tabindex="0" role="button" data-k="l1" aria-label="L1"><circle class="face" cx="76" cy="176" r="42" stroke="#fff"/><text x="76" y="182">L1</text></g>
+      <g class="ctl" tabindex="0" role="button" data-k="r1" aria-label="R1"><circle class="face" cx="884" cy="176" r="42" stroke="#fff"/><text x="884" y="182">R1</text></g>
+      <g class="ctl" tabindex="0" role="button" data-k="cross" aria-label="Cross"><circle class="face" cx="824" cy="352" r="50" stroke="#7CB2E8"/><path class="mark" stroke="#7CB2E8" d="M804 332l40 40m0-40l-40 40"/></g>
+      <g class="ctl" tabindex="0" role="button" data-k="circle" aria-label="Circle"><circle class="face" cx="896" cy="284" r="33" stroke="#F08080"/><circle class="mark" cx="896" cy="284" r="14" stroke="#F08080"/></g>
+      <g class="ctl" tabindex="0" role="button" data-k="square" aria-label="Square"><circle class="face" cx="730" cy="340" r="33" stroke="#E3A0CE"/><path class="mark" stroke="#E3A0CE" d="M717 327h26v26h-26z"/></g>
+      <g class="ctl" tabindex="0" role="button" data-k="triangle" aria-label="Triangle"><circle class="face" cx="798" cy="255" r="29" stroke="#7FDDC0"/><path class="mark" stroke="#7FDDC0" d="M798 241l14 24h-28z"/></g>
+      <g class="ctl" tabindex="0" role="button" data-k="menu" aria-label="Menu"><circle class="face" cx="546" cy="44" r="26" stroke="#fff"/><text x="546" y="49" style="font-size:13px">MENU</text></g>
+    </svg>
+  </div></div>
+</header>
+<div class="kerb" aria-hidden="true"></div>
+<div class="says" aria-live="polite"><strong id="sayname">Press a control</strong><span id="saytext">These are the main buttons the app puts over the race.</span></div>
+<main>
+  <section class="warn">
+    <h2>Not yet raced on a real phone</h2>
+    <p>The app builds, and its processor translator passes its tests on ARM hardware. Nobody has yet reported the game starting on an Android phone. Expect crashes, and please send the log.</p>
+    <p>Online play is off in this version.</p>
+  </section>
+  <section class="split">
+    <div>
+      <h2>Will your phone run it?</h2>
+      <p>The app checks all of this when you open it, before you copy anything large.</p>
+      <dl>
+        <dt>Android 11 or later, 64-bit ARM</dt><dd>Older versions cannot install the app.</dd>
+        <dt>Vulkan 1.3 with robustness2</dt><dd>Your best chance is a recent Snapdragon with Adreno graphics.</dd>
+        <dt>BC compressed textures</dt><dd>The game stores its textures this way. Many Mali phones cannot read them.</dd>
+        <dt>8 GB of memory or more</dt><dd>Less, and Android is likely to close the game.</dd>
+      </dl>
+    </div>
+    <div>
+      <h2>What you bring</h2>
+      <p>A decrypted dump of your own PS4 copy, title <code>CUSA13795</code> or <code>CUSA14876</code>, with update 01.21 already merged in.</p>
+      <p style="margin-top:16px">The app and this site contain no game files.</p>
+    </div>
+  </section>
+  <section>
+    <h2>Set it up</h2>
+    <ol>
+      <li><div><b>Install the APK</b>Open the newest successful build on GitHub, download <code>CTR-Nitro-Fueled-Android</code> and unzip it. You need to be signed in to GitHub. Android will ask you to allow installs from your browser.</div></li>
+      <li><div><b>Look at “This phone”</b>If something is listed as missing, the game will probably not start.</div></li>
+      <li><div><b>Copy your dump across</b>Put the folder that holds <code>eboot.bin</code> anywhere on the phone or on a memory card.</div></li>
+      <li><div><b>Choose the folder</b>Allow file access when asked, then pick the folder. The dump stays where it is.</div></li>
+      <li><div><b>Play</b>The first start links the game and takes longer. Swipe back during a race for settings and quit.</div></li>
+    </ol>
+  </section>
+  <section>
+    <h2>Build it yourself</h2>
+    <p>You need Android SDK 35, NDK 28.2, CMake 3.31, Gradle 8.11, Python 3.12, Ninja, pkg-config, glslang and the Boost headers.</p>
+    <pre><code>git clone -b android-port https://github.com/redtreerat/Crash-Team-Racing-Nitro-Fueled-MacOS
+cd Crash-Team-Racing-Nitro-Fueled-MacOS/android
+ANDROID_NDK_HOME=/path/to/ndk ./build_deps.sh
+gradle :app:assembleRelease</code></pre>
+  </section>
+</main>
+<footer>
+  <p>Built on <a href="https://github.com/GetLostIn/CTR-NitroFueled-PC">CTR-NitroFueled-PC</a> and <a href="https://github.com/shadps4-emu/shadPS4">shadPS4</a>, under GPL-2.0-or-later. There is also a <a href="https://github.com/redtreerat/Crash-Team-Racing-Nitro-Fueled-MacOS">Mac version</a>.</p>
+  <p>A fan project, not made or endorsed by Activision, Beenox or Sony. Crash Team Racing is a trademark of its owner.</p>
+</footer>
+<script>
+const says={stick:["Steer","Put your left thumb down anywhere on that side. The stick comes to it."],
+l1:["Hop and slide","Hold it in a corner to power slide."],r1:["Hop and slide","Same as L1. Press the other one mid-slide to boost."],
+cross:["Accelerate","Hold it. Your thumb can roll onto another button without lifting off."],
+circle:["Use your item","Fires or drops whatever you picked up."],square:["Brake","Also reverses."],
+triangle:["Change the view","Switches the camera."],menu:["Pause and settings","Graphics options, or quit the game."]};
+const road=document.getElementById("road"),knob=document.getElementById("wheelstick");let side=1,off;
+let k="";for(let i=0;i<9;i+=1){const a=Math.pow(i/9,2.2),b=Math.pow((i+.5)/9,2.2),y=t=>188+272*t;
+k+=`M${452-352*a} ${y(a)}L${452-352*b} ${y(b)}L${456-296*b} ${y(b)}L${456-296*a} ${y(a)}zM${508+352*a} ${y(a)}L${508+352*b} ${y(b)}L${504+296*b} ${y(b)}L${504+296*a} ${y(a)}z`}
+document.getElementById("edge").setAttribute("d",k);
+function press(g){document.querySelectorAll(".ctl.on").forEach(e=>e.classList.remove("on"));g.classList.add("on");
+const n=g.dataset.k;sayname.textContent=says[n][0];saytext.textContent=says[n][1];clearTimeout(off);
+if(n==="stick"){side=-side;knob.style.transform=`translateX(${side*34}px)`;road.style.transform=`skewX(${side*-24}deg)`}
+off=setTimeout(()=>{g.classList.remove("on");knob.style.transform=road.style.transform=""},700)}
+document.querySelectorAll(".ctl").forEach(g=>{g.addEventListener("click",()=>press(g));
+g.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();press(g)}})});
+</script>
+</body>
+</html>
