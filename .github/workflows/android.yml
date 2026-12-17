@@ -23,9 +23,12 @@ jobs:
         run: |
           git clone -q --depth 1 --branch v4.1.1 --recurse-submodules --shallow-submodules https://github.com/zyantific/zydis.git /tmp/zydis
           z="-DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD -I/tmp/zydis/include -I/tmp/zydis/src -I/tmp/zydis/dependencies/zycore/include"
-          mkdir -p /tmp/o && cd /tmp/o && clang -O2 -c $z /tmp/zydis/src/*.c /tmp/zydis/dependencies/zycore/src/*.c && cd -
+          # Both libraries have a String.c: one object folder each.
+          mkdir -p /tmp/o/zydis /tmp/o/zycore
+          (cd /tmp/o/zydis && clang -O2 -c $z /tmp/zydis/src/*.c)
+          (cd /tmp/o/zycore && clang -O2 -c $z /tmp/zydis/dependencies/zycore/src/*.c)
           flags="-std=c11 -O2 -Wall -Wextra -march=armv8.2-a+crypto"
-          clang $flags $z -Isrc tests/test_jit_arm64.c src/jit_arm64.c /tmp/o/*.o -lm -pthread -o /tmp/test-jit
+          clang $flags $z -Isrc tests/test_jit_arm64.c src/jit_arm64.c /tmp/o/*/*.o -lm -pthread -o /tmp/test-jit
           /tmp/test-jit
           clang -std=gnu11 -O1 -Wall -Wextra -march=armv8.2-a -Isrc tests/test_compat_arm64.c src/compat_linux_arm64.c -pthread -o /tmp/test-compat
           /tmp/test-compat
@@ -38,6 +41,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
+      # Before the dependencies: it would reject the Gradle wrapper in SDL's sample project, which is not used.
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - name: Tools
@@ -51,8 +57,6 @@ jobs:
           key: deps-${{ env.CTR_NDK_VERSION }}-${{ hashFiles('android/build_deps.sh') }}
       - name: Dependencies
         run: ./android/build_deps.sh
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.11.1' }
       - name: Version
         run: |
           name=${GITHUB_REF_NAME#android-v}
