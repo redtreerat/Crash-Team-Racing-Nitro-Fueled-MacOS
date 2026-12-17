@@ -1,6 +1,6 @@
 # libmain.so: loader, HLE runtime, ARM64 translator and the Vulkan library in one shared object.
 # Dependencies come from android/build_deps.sh.
-cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.24)
 project(ctrnf LANGUAGES C CXX ASM)
 get_filename_component(ANDROID_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 get_filename_component(ENGINE "${ANDROID_DIR}/../CTR-NitroFueled-PC" ABSOLUTE)
@@ -18,6 +18,7 @@ set(BB_PGO off CACHE STRING "" FORCE)
 set(ARCH -march=armv8.2-a+crypto+fp16+dotprod)
 add_compile_options(${ARCH} -O2 -Wno-unknown-warning-option)
 
+set(CMAKE_FIND_PACKAGE_TARGETS_GLOBAL ON) # Zydis and Vulkan are linked here too
 add_subdirectory("${ENGINE}/gpu" gpu EXCLUDE_FROM_ALL)
 
 file(GLOB RUNTIME CONFIGURE_DEPENDS "${ENGINE}/src/runtime*.c")

@@ -51,12 +51,18 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -qy libboost-dev ninja-build glslang-tools pkg-config
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$CTR_NDK_VERSION" "platforms;android-35" "cmake;3.31.6" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$CTR_NDK_VERSION" >> "$GITHUB_ENV"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: deps
         with:
           path: android/deps
           key: deps-${{ env.CTR_NDK_VERSION }}-${{ hashFiles('android/build_deps.sh') }}
       - name: Dependencies
         run: ./android/build_deps.sh
+      - uses: actions/cache/save@v4
+        if: steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: android/deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: Version
         run: |
           name=${GITHUB_REF_NAME#android-v}
