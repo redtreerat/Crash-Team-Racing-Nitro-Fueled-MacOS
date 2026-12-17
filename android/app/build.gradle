@@ -23,7 +23,10 @@ android {
         }
     }
     externalNativeBuild {
-        cmake { path 'src/main/cpp/CMakeLists.txt' }
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.31.6'
+        }
     }
     sourceSets {
         // SDL's Java half comes from the same source tree as libSDL3.so.

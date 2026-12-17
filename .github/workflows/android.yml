@@ -65,7 +65,14 @@ jobs:
           echo "CTR_VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
       - name: Build
         run: |
-          gradle -p android --console=plain :app:assembleRelease
+          gradle -p android --console=plain :app:compileReleaseJavaWithJavac
+          # On a compile error, go on to list every other one too.
+          gradle -p android --console=plain :app:assembleRelease || {
+              for dir in android/app/.cxx/*/*/arm64-v8a; do
+                  "$ANDROID_HOME/cmake/3.31.6/bin/ninja" -C "$dir" -k 0 main ctrcheck 2>&1 | grep -E "error:|error |undefined|FAILED" | head -100
+              done
+              exit 1
+          }
           mkdir -p out && cp android/app/build/outputs/apk/release/app-release.apk "out/CTR-Nitro-Fueled-Android-$CTR_VERSION_NAME.apk"
       - name: Check the APK
         run: |
