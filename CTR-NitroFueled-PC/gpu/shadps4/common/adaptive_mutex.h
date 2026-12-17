@@ -35,3 +35,7 @@ private:
 #endif // PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
 
 } // namespace Common
+
+#ifndef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#include "common/spin_lock.h" // bionic (Android) has no adaptive mutex: the users fall back to this
+#endif

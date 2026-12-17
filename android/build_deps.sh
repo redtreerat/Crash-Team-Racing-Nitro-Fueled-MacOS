@@ -10,7 +10,7 @@ engine=$root/../CTR-NitroFueled-PC
 src=$root/deps/src
 prefix=$root/deps/prefix
 work=$root/deps/build
-ndk=${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to an NDK r28 or newer}
+ndk=${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to an NDK r29 or newer}
 api=30
 jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 mkdir -p "$src" "$prefix/include" "$prefix/lib/pkgconfig" "$work"

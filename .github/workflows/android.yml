@@ -36,7 +36,7 @@ jobs:
     name: APK
     runs-on: ubuntu-24.04
     env:
-      CTR_NDK_VERSION: 28.2.13676358
+      CTR_NDK_VERSION: 29.0.14206865
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

@@ -16,6 +16,8 @@ set(BB_LTO OFF CACHE BOOL "" FORCE)
 set(BB_PGO off CACHE STRING "" FORCE)
 # Every phone with a Vulkan 1.3 driver has an ARMv8.2 CPU or newer.
 set(ARCH -march=armv8.2-a+crypto+fp16+dotprod)
+# libc++ keeps std::jthread and std::stop_token behind this switch (header-only).
+add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:_LIBCPP_ENABLE_EXPERIMENTAL>)
 add_compile_options(${ARCH} -O2 -Wno-unknown-warning-option)
 
 set(CMAKE_FIND_PACKAGE_TARGETS_GLOBAL ON) # Zydis and Vulkan are linked here too
