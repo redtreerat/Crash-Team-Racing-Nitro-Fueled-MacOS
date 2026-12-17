@@ -3,6 +3,9 @@
 // Force-included into the GPU library (CMakeLists.txt).
 #pragma once
 #if defined(__linux__) && defined(__aarch64__)
+#ifdef __cplusplus
+#include <exception> // Boost 1.83's asio uses it without including it (libc++ 21)
+#endif
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/uio.h>

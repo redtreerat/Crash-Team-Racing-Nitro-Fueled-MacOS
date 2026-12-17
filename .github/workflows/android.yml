@@ -75,6 +75,7 @@ jobs:
           # On a compile error, go on to list every other one too.
           gradle -p android --console=plain :app:assembleRelease || {
               for dir in android/app/.cxx/*/*/arm64-v8a; do
+                  [[ -f $dir/build.ninja ]] || continue
                   "$ANDROID_HOME/cmake/3.31.6/bin/ninja" -C "$dir" -k 0 main ctrcheck 2>&1 | grep -E "error:|error |undefined|FAILED" | head -100
               done
               exit 1
