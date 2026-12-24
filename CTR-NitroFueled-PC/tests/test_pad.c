@@ -95,8 +95,21 @@ int main(void) {
     assert(data.buttons==(BTN_CROSS|BTN_R2|BTN_R1) && data.r2==255);
     assert(bindings[IN_CROSS].key_count==2 && bindings[IN_CROSS].keys[0]==SDL_SCANCODE_X &&
            bindings[IN_CROSS].keys[1]==SDL_SCANCODE_SPACE);
+    /* Vibration ABI: idle (0,0) deduplicates without spawning a thread; active rumble queues
+     * asynchronously and pad_close() tears down the worker cleanly before SDL_Quit(). */
+    {
+        const uint8_t zero_vib[2]={0,0};
+        const uint8_t active_vib[2]={128,64};
+        assert(pad_vibration(1,zero_vib)==0);
+        assert(!rumble_thread_started);
+        assert(pad_vibration(1,active_vib)==0);
+        assert(pad_vibration(1,active_vib)==0);
+        assert(pad_vibration(1,zero_vib)==0);
+        assert(pad_close(1)==0);
+        assert(!rumble_thread_started);
+    }
     SDL_CloseJoystick(joystick);
-    if (gamepad) SDL_CloseGamepad(gamepad);
+    if (gamepad) close_gamepad_safe(gamepad,0);
     gamepad=NULL;
     assert(SDL_DetachVirtualJoystick(id));
     SDL_Quit();

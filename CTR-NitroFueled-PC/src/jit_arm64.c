@@ -40,16 +40,13 @@
 #include <unistd.h>
 
 /* ---- Constants & Thunk Address Range ---- */
-#define JIT_CODE_CACHE_SIZE   (512u * 1024u * 1024u)
-#define JIT_BLOCK_TABLE_BITS  20
-#define JIT_BLOCK_TABLE_SIZE  (1u << JIT_BLOCK_TABLE_BITS)
-#define JIT_BLOCK_TABLE_MASK  (JIT_BLOCK_TABLE_SIZE - 1u)
+#define JIT_CODE_CACHE_SIZE   (256u * 1024u * 1024u)
 #define JIT_FAST_CACHE_BITS   12
 #define JIT_FAST_CACHE_SIZE   (1u << JIT_FAST_CACHE_BITS)
 #define JIT_FAST_CACHE_MASK   (JIT_FAST_CACHE_SIZE - 1u)
 #define JIT_MAX_BLOCK_INSNS   128
-#define JIT_MAX_LINKS         1048576u
-#define JIT_MAX_THUNKS        131072u
+#define JIT_MAX_LINKS         524288u
+#define JIT_MAX_THUNKS        32768u
 #define JIT_THUNK_STRIDE      16u
 /* Low-40-bit (< 63 GiB) sentinel range for HLE thunks & return sentinel. */
 #define JIT_THUNK_BASE        UINT64_C(0x00000007F0000000)
@@ -89,6 +86,14 @@ typedef struct JitThunk {
     char name[96];
 } JitThunk;
 
+#define JIT_MAX_PRE_HOOKS 16
+
+typedef struct JitPreHook {
+    uintptr_t guest_rip;
+    GuestPreHookFn fn;
+    void *user_data;
+} JitPreHook;
+
 /* Global JIT engine state */
 static struct {
     int initialized;
@@ -107,7 +112,10 @@ static struct {
     size_t       link_cap;
     size_t       link_used;
 
-    JitBlock    *blocks;     /* Lock-free readable open-addressed table [JIT_BLOCK_TABLE_SIZE] */
+    JitBlock    *blocks;     /* Lock-free readable open-addressed table [block_table_size] */
+    uint32_t     block_table_bits;
+    uint32_t     block_table_size;
+    uint32_t     block_table_mask;
     uint64_t     cache_gen;  /* Bumped on full cache flush */
 
     uint64_t     blocks_compiled;
@@ -121,6 +129,9 @@ static struct {
 
     JitThunk    *thunks;
     uint32_t     thunk_count;
+
+    JitPreHook   pre_hooks[JIT_MAX_PRE_HOOKS];
+    uint32_t     pre_hook_count;
 
     ZydisDecoder decoder;
     pthread_mutex_t compile_lock;
@@ -288,7 +299,17 @@ int guest_cpu_init(uintptr_t image_base, size_t image_size) {
         return 0;
     }
 
-    void *mem = mmap(NULL, JIT_CODE_CACHE_SIZE,
+    const char *low_env = getenv("BB_LOW_MEMORY");
+    const int low_mem = (low_env && low_env[0] == '1');
+    size_t code_mb = low_mem ? 128u : 256u;
+    const char *cm = getenv("BB_JIT_CODE_MB");
+    if (cm) {
+        unsigned long parsed = strtoul(cm, NULL, 10);
+        if (parsed >= 64u && parsed <= 512u) code_mb = (size_t)parsed;
+    }
+    const size_t code_bytes = code_mb * 1024u * 1024u;
+
+    void *mem = mmap(NULL, code_bytes,
                      PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
     if (mem == MAP_FAILED) {
@@ -298,14 +319,18 @@ int guest_cpu_init(uintptr_t image_base, size_t image_size) {
     }
 
     g_jit.code_base = (uint8_t *)mem;
-    g_jit.code_cap  = JIT_CODE_CACHE_SIZE;
+    g_jit.code_cap  = code_bytes;
     g_jit.code_used = 0;
 
-    g_jit.slow_cap  = 1048576u;
+    g_jit.slow_cap         = low_mem ? 65536u : 262144u;
+    g_jit.link_cap         = low_mem ? 262144u : JIT_MAX_LINKS;
+    g_jit.block_table_bits = low_mem ? 18u : 19u;
+    g_jit.block_table_size = 1u << g_jit.block_table_bits;
+    g_jit.block_table_mask = g_jit.block_table_size - 1u;
+
     g_jit.slow_ops  = (JitSlowOp *)calloc(g_jit.slow_cap, sizeof(JitSlowOp));
-    g_jit.link_cap  = JIT_MAX_LINKS;
     g_jit.links     = (JitLinkSlot *)calloc(g_jit.link_cap, sizeof(JitLinkSlot));
-    g_jit.blocks    = (JitBlock *)calloc(JIT_BLOCK_TABLE_SIZE, sizeof(JitBlock));
+    g_jit.blocks    = (JitBlock *)calloc(g_jit.block_table_size, sizeof(JitBlock));
     g_jit.thunks    = (JitThunk *)calloc(JIT_MAX_THUNKS, sizeof(JitThunk));
     if (!g_jit.slow_ops || !g_jit.links || !g_jit.blocks || !g_jit.thunks) {
         fprintf(stderr, "JIT: out of memory allocating tables\n");
@@ -392,13 +417,13 @@ uintptr_t guest_cpu_register_unresolved(uint32_t import_idx, const char *name,
 
 /* ---- Lock-Free Block Hash Lookup ---- */
 static inline uint32_t jit_hash_rip(uint64_t rip) {
-    return (uint32_t)((rip * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - JIT_BLOCK_TABLE_BITS));
+    return (uint32_t)((rip * UINT64_C(0x9E3779B97F4A7C15)) >> (64u - g_jit.block_table_bits));
 }
 
 static inline JitBlockFn jit_lookup_lockfree(uint64_t rip) {
     uint32_t h = jit_hash_rip(rip);
     for (uint32_t probe = 0; probe < 256; ++probe) {
-        const JitBlock *slot = &g_jit.blocks[(h + probe) & JIT_BLOCK_TABLE_MASK];
+        const JitBlock *slot = &g_jit.blocks[(h + probe) & g_jit.block_table_mask];
         uint64_t g_rip = __atomic_load_n(&slot->guest_rip, __ATOMIC_ACQUIRE);
         if (g_rip == rip) {
             return slot->code;
@@ -943,12 +968,27 @@ static int emit_slow_op_call(Arm64Emitter *e, const ZydisDecodedInstruction *in,
     return 0;
 }
 
-/* ---- Native ARM64 Scalar FP & 128-bit NEON Lowering for Hot SSE / SSE2 / VEX-128 ---- */
+/* ---- Native ARM64 Scalar FP & 128/256-bit NEON Lowering for Hot SSE / SSE2 / SSE4.1 / AVX ---- */
 
 static inline int is_xmm_reg(const ZydisDecodedOperand *op, int *idx_out) {
     if (op->type != ZYDIS_OPERAND_TYPE_REGISTER) return 0;
     if (op->reg.value >= ZYDIS_REGISTER_XMM0 && op->reg.value <= ZYDIS_REGISTER_XMM15) {
         *idx_out = (int)(op->reg.value - ZYDIS_REGISTER_XMM0);
+        return 1;
+    }
+    return 0;
+}
+
+static inline int is_vec_reg(const ZydisDecodedOperand *op, int *idx_out, int *is_ymm_out) {
+    if (op->type != ZYDIS_OPERAND_TYPE_REGISTER) return 0;
+    if (op->reg.value >= ZYDIS_REGISTER_XMM0 && op->reg.value <= ZYDIS_REGISTER_XMM15) {
+        *idx_out = (int)(op->reg.value - ZYDIS_REGISTER_XMM0);
+        if (is_ymm_out) *is_ymm_out = 0;
+        return 1;
+    }
+    if (op->reg.value >= ZYDIS_REGISTER_YMM0 && op->reg.value <= ZYDIS_REGISTER_YMM15) {
+        *idx_out = (int)(op->reg.value - ZYDIS_REGISTER_YMM0);
+        if (is_ymm_out) *is_ymm_out = 1;
         return 1;
     }
     return 0;
@@ -1008,7 +1048,7 @@ static void emit_store_fp_mem(Arm64Emitter *e, int vt, int bytes, const ZydisDec
 
 static void emit_load_xmm_op(Arm64Emitter *e, int vt, int bytes, const ZydisDecodedOperand *op, uint64_t next_rip) {
     int xidx = 0;
-    if (is_xmm_reg(op, &xidx)) {
+    if (is_vec_reg(op, &xidx, NULL)) {
         if (bytes == 16) a64_ldr_q_uimm(e, vt, A64_X19, xmm_off(xidx));
         else if (bytes == 8) a64_ldr_d_uimm(e, vt, A64_X19, xmm_off(xidx));
         else a64_ldr_s_uimm(e, vt, A64_X19, xmm_off(xidx));
@@ -1018,37 +1058,214 @@ static void emit_load_xmm_op(Arm64Emitter *e, int vt, int bytes, const ZydisDeco
 }
 
 static void emit_zero_ymm_upper(Arm64Emitter *e, int xidx) {
-    a64_stp_off(e, A64_XZR, A64_XZR, A64_X19, (int)(xmm_off(xidx) + 16u));
+    const uint32_t off = xmm_off(xidx) + 16u;
+    if (off <= 504u) {
+        a64_stp_off(e, A64_XZR, A64_XZR, A64_X19, (int)off);
+    } else {
+        /* ARM64 STP signed imm7 max is +504 (0x1F8); YMM10..15 upper halves live at
+         * 0x210..0x2B0 (+528..+688), which silently wrapped negative in STP and zeroed
+         * memory before GuestCpuState on the host heap. */
+        a64_str_uimm(e, 8, A64_XZR, A64_X19, off);
+        a64_str_uimm(e, 8, A64_XZR, A64_X19, off + 8u);
+    }
 }
 
-/* Try to lower an SSE/SSE2/VEX-128 instruction directly to native ARM64 FP/NEON.
- * Returns 1 if handled inline, 0 to fall back to `emit_slow_op_call`. */
+static void emit_load_vec_op(Arm64Emitter *e, int v_lo, int v_hi, int is256,
+                             const ZydisDecodedOperand *op, uint64_t next_rip) {
+    int idx = 0;
+    if (is_vec_reg(op, &idx, NULL)) {
+        a64_ldr_q_uimm(e, v_lo, A64_X19, xmm_off(idx));
+        if (is256) a64_ldr_q_uimm(e, v_hi, A64_X19, xmm_off(idx) + 16u);
+        return;
+    }
+    if (!is256) {
+        emit_load_fp_mem(e, v_lo, 16, op, next_rip);
+        return;
+    }
+    const int no_seg = (op->mem.segment != ZYDIS_REGISTER_FS && op->mem.segment != ZYDIS_REGISTER_GS);
+    const int64_t disp = op->mem.disp.has_displacement ? op->mem.disp.value : 0;
+    if (no_seg && op->mem.base != ZYDIS_REGISTER_NONE &&
+        op->mem.base != ZYDIS_REGISTER_RIP && op->mem.base != ZYDIS_REGISTER_EIP &&
+        op->mem.index == ZYDIS_REGISTER_NONE && disp >= 0 && (disp % 16) == 0 && ((disp + 16) / 16) < 4096) {
+        int b = emit_get_reg64_readonly(e, op->mem.base, A64_X10);
+        a64_ldr_q_uimm(e, v_lo, b, (uint32_t)disp);
+        a64_ldr_q_uimm(e, v_hi, b, (uint32_t)(disp + 16));
+        return;
+    }
+    emit_ea(e, A64_X10, A64_X11, op, next_rip);
+    a64_ldr_q_uimm(e, v_lo, A64_X10, 0);
+    a64_ldr_q_uimm(e, v_hi, A64_X10, 16);
+}
+
+static void emit_store_vec_mem(Arm64Emitter *e, int v_lo, int v_hi, int is256,
+                               const ZydisDecodedOperand *op, uint64_t next_rip) {
+    if (!is256) {
+        emit_store_fp_mem(e, v_lo, 16, op, next_rip);
+        return;
+    }
+    const int no_seg = (op->mem.segment != ZYDIS_REGISTER_FS && op->mem.segment != ZYDIS_REGISTER_GS);
+    const int64_t disp = op->mem.disp.has_displacement ? op->mem.disp.value : 0;
+    if (no_seg && op->mem.base != ZYDIS_REGISTER_NONE &&
+        op->mem.base != ZYDIS_REGISTER_RIP && op->mem.base != ZYDIS_REGISTER_EIP &&
+        op->mem.index == ZYDIS_REGISTER_NONE && disp >= 0 && (disp % 16) == 0 && ((disp + 16) / 16) < 4096) {
+        int b = emit_get_reg64_readonly(e, op->mem.base, A64_X10);
+        a64_str_q_uimm(e, v_lo, b, (uint32_t)disp);
+        a64_str_q_uimm(e, v_hi, b, (uint32_t)(disp + 16));
+        return;
+    }
+    emit_ea(e, A64_X10, A64_X11, op, next_rip);
+    a64_str_q_uimm(e, v_lo, A64_X10, 0);
+    a64_str_q_uimm(e, v_hi, A64_X10, 16);
+}
+
+static void emit_store_vec_dst(Arm64Emitter *e, int v_lo, int v_hi, int is256, int is_vex, int dst_idx) {
+    a64_str_q_uimm(e, v_lo, A64_X19, xmm_off(dst_idx));
+    if (is256) a64_str_q_uimm(e, v_hi, A64_X19, xmm_off(dst_idx) + 16u);
+    else if (is_vex) emit_zero_ymm_upper(e, dst_idx);
+}
+
+/* Shuffle 4x32-bit lanes of `vs` into `vd` (requires `vd != vs`). */
+static void emit_shuffle_4s_lane(Arm64Emitter *e, int vd, int vs, uint8_t imm) {
+    if (imm == 0xE4u) { a64_vorr16b(e, vd, vs, vs); return; }
+    if (imm == 0x00u || imm == 0x55u || imm == 0xAAu || imm == 0xFFu) {
+        a64_vdup_elem(e, 2, vd, vs, imm & 3u);
+        return;
+    }
+    if (imm == 0xA0u) { a64_vtrn1(e, 2, vd, vs, vs); return; }
+    if (imm == 0xF5u) { a64_vtrn2(e, 2, vd, vs, vs); return; }
+    if (imm == 0x4Eu) { a64_vext16b(e, vd, vs, vs, 8u); return; }
+    if (imm == 0xB1u) { a64_vrev64(e, 2, vd, vs); return; }
+    for (unsigned i = 0; i < 4u; ++i) {
+        a64_vins_elem(e, 2, vd, i, vs, (imm >> (i * 2u)) & 3u);
+    }
+}
+
+/* Immediate lane blend: picks `vb[i]` when bit i of `mask` is 1, else `va[i]`. Returns output vreg. */
+static int emit_blend_lane(Arm64Emitter *e, int sc, unsigned lanes, int va, int vb, uint8_t mask) {
+    unsigned pc = 0;
+    for (unsigned i = 0; i < lanes; ++i) pc += (mask >> i) & 1u;
+    if (pc == 0u) return va;
+    if (pc == lanes) return vb;
+    if (pc <= lanes / 2u) {
+        for (unsigned i = 0; i < lanes; ++i) {
+            if ((mask >> i) & 1u) a64_vins_elem(e, sc, va, i, vb, i);
+        }
+        return va;
+    }
+    for (unsigned i = 0; i < lanes; ++i) {
+        if (!((mask >> i) & 1u)) a64_vins_elem(e, sc, vb, i, va, i);
+    }
+    return vb;
+}
+
+/* Exact x86 CMPPS/CMPPD/CMPSS/CMPSD predicate lowering (predicates 0..31 via `imm & 15`).
+ * Requires `vd`, `vt1`, `vt2` distinct from `va` and `vb`. */
+static void emit_cmpfp_lane(Arm64Emitter *e, int is_dbl, int vd, int va, int vb, int vt1, int vt2, uint8_t imm) {
+    switch (imm & 15u) {
+    case 0:  /* EQ_OQ */
+        a64_vfcmeq(e, is_dbl, vd, va, vb);
+        break;
+    case 1:  /* LT_OS */
+        a64_vfcmgt(e, is_dbl, vd, vb, va);
+        break;
+    case 2:  /* LE_OS */
+        a64_vfcmge(e, is_dbl, vd, vb, va);
+        break;
+    case 3:  /* UNORD_Q */
+        a64_vfcmeq(e, is_dbl, vt1, va, va);
+        a64_vfcmeq(e, is_dbl, vt2, vb, vb);
+        a64_vand16b(e, vd, vt1, vt2);
+        a64_vnot16b(e, vd, vd);
+        break;
+    case 4:  /* NEQ_UQ */
+        a64_vfcmeq(e, is_dbl, vd, va, vb);
+        a64_vnot16b(e, vd, vd);
+        break;
+    case 5:  /* NLT_US */
+        a64_vfcmgt(e, is_dbl, vd, vb, va);
+        a64_vnot16b(e, vd, vd);
+        break;
+    case 6:  /* NLE_US */
+        a64_vfcmge(e, is_dbl, vd, vb, va);
+        a64_vnot16b(e, vd, vd);
+        break;
+    case 7:  /* ORD_Q */
+        a64_vfcmeq(e, is_dbl, vt1, va, va);
+        a64_vfcmeq(e, is_dbl, vt2, vb, vb);
+        a64_vand16b(e, vd, vt1, vt2);
+        break;
+    case 8:  /* EQ_UQ */
+        a64_vfcmeq(e, is_dbl, vt1, va, va);
+        a64_vfcmeq(e, is_dbl, vt2, vb, vb);
+        a64_vand16b(e, vt1, vt1, vt2);
+        a64_vnot16b(e, vt1, vt1);
+        a64_vfcmeq(e, is_dbl, vd, va, vb);
+        a64_vorr16b(e, vd, vd, vt1);
+        break;
+    case 9:  /* NGE_US */
+        a64_vfcmge(e, is_dbl, vd, va, vb);
+        a64_vnot16b(e, vd, vd);
+        break;
+    case 10: /* NGT_US */
+        a64_vfcmgt(e, is_dbl, vd, va, vb);
+        a64_vnot16b(e, vd, vd);
+        break;
+    case 11: /* FALSE_OQ */
+        a64_vmovi_zero(e, vd);
+        break;
+    case 12: /* NEQ_OQ */
+        a64_vfcmeq(e, is_dbl, vt1, va, va);
+        a64_vfcmeq(e, is_dbl, vt2, vb, vb);
+        a64_vand16b(e, vt1, vt1, vt2);
+        a64_vfcmeq(e, is_dbl, vt2, va, vb);
+        a64_vbic16b(e, vd, vt1, vt2);
+        break;
+    case 13: /* GE_OS */
+        a64_vfcmge(e, is_dbl, vd, va, vb);
+        break;
+    case 14: /* GT_OS */
+        a64_vfcmgt(e, is_dbl, vd, va, vb);
+        break;
+    default: /* 15: TRUE_UQ */
+        a64_vmovi_byte(e, vd, 0xFFu);
+        break;
+    }
+}
+
+/* Try to lower an SSE/SSE2/SSSE3/SSE4.1/AVX (128-bit XMM or 256-bit YMM) instruction
+ * directly to native ARM64 FP/NEON. Returns 1 if handled inline, 0 for C fallback. */
 static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *in,
                                const ZydisDecodedOperand *ops, uint64_t next_rip) {
     const ZydisMnemonic m = in->mnemonic;
     const int is_vex = (in->encoding == ZYDIS_INSTRUCTION_ENCODING_VEX);
-    /* Only handle 128-bit XMM (let 256-bit YMM use the exact C fallback). */
-    if (ops[0].size == 256 || (in->operand_count_visible >= 2 && ops[1].size == 256)) return 0;
 
-    int dst_x = -1, src1_x = -1, src2_x = -1;
-    const int dst_is_x = is_xmm_reg(&ops[0], &dst_x);
+    int dst_x = -1, dst_ymm = 0, src1_x = -1, src1_ymm = 0, src2_x = -1;
+    const int dst_is_v = is_vec_reg(&ops[0], &dst_x, &dst_ymm);
+    const int dst_is_x = dst_is_v && !dst_ymm;
+    const int is256 = (ops[0].size == 256) || (in->operand_count_visible >= 2 && ops[1].size == 256);
 
-    /* ---- 128-bit Vector Moves ---- */
     switch (m) {
+    /* ---- 128/256-bit Vector Moves ---- */
     case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS:
     case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVUPD:
     case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVDQU:
+    case ZYDIS_MNEMONIC_MOVNTDQ: case ZYDIS_MNEMONIC_MOVNTPS:
+    case ZYDIS_MNEMONIC_MOVNTPD: case ZYDIS_MNEMONIC_MOVNTDQA:
+    case ZYDIS_MNEMONIC_LDDQU:
     case ZYDIS_MNEMONIC_VMOVAPS: case ZYDIS_MNEMONIC_VMOVUPS:
     case ZYDIS_MNEMONIC_VMOVAPD: case ZYDIS_MNEMONIC_VMOVUPD:
     case ZYDIS_MNEMONIC_VMOVDQA: case ZYDIS_MNEMONIC_VMOVDQU:
-        if (dst_is_x) {
-            emit_load_xmm_op(e, 0, 16, &ops[1], next_rip);
-            a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
-            if (is_vex) emit_zero_ymm_upper(e, dst_x);
+    case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_VMOVNTPS:
+    case ZYDIS_MNEMONIC_VMOVNTPD: case ZYDIS_MNEMONIC_VMOVNTDQA:
+    case ZYDIS_MNEMONIC_VLDDQU:
+        if (dst_is_v) {
+            emit_load_vec_op(e, 0, 1, is256, &ops[1], next_rip);
+            emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
             return 1;
-        } else if (is_xmm_reg(&ops[1], &src1_x)) {
+        } else if (is_vec_reg(&ops[1], &src1_x, &src1_ymm)) {
             a64_ldr_q_uimm(e, 0, A64_X19, xmm_off(src1_x));
-            emit_store_fp_mem(e, 0, 16, &ops[0], next_rip);
+            if (is256) a64_ldr_q_uimm(e, 1, A64_X19, xmm_off(src1_x) + 16u);
+            emit_store_vec_mem(e, 0, 1, is256, &ops[0], next_rip);
             return 1;
         }
         return 0;
@@ -1065,7 +1282,6 @@ static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *i
             return 1;
         }
         if (dst_is_x && ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            /* LDR S0/D0 zeroes upper bits of V0 automatically -> STR Q0 zeroes lanes 1..3 / upper 64b! */
             emit_load_fp_mem(e, 0, sz, &ops[1], next_rip);
             a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
             return 1;
@@ -1128,7 +1344,7 @@ static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *i
         return 0;
     }
 
-    /* ---- 128-bit Bitwise Ops (XOR/AND/OR/ANDN) ---- */
+    /* ---- 128/256-bit Bitwise Ops (XOR/AND/OR/ANDN) ---- */
     case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR:
     case ZYDIS_MNEMONIC_ANDPS: case ZYDIS_MNEMONIC_ANDPD: case ZYDIS_MNEMONIC_PAND:
     case ZYDIS_MNEMONIC_ORPS:  case ZYDIS_MNEMONIC_ORPD:  case ZYDIS_MNEMONIC_POR:
@@ -1137,34 +1353,35 @@ static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *i
     case ZYDIS_MNEMONIC_VANDPS: case ZYDIS_MNEMONIC_VANDPD: case ZYDIS_MNEMONIC_VPAND:
     case ZYDIS_MNEMONIC_VORPS:  case ZYDIS_MNEMONIC_VORPD:  case ZYDIS_MNEMONIC_VPOR:
     case ZYDIS_MNEMONIC_VANDNPS: case ZYDIS_MNEMONIC_VANDNPD: case ZYDIS_MNEMONIC_VPANDN: {
-        if (!dst_is_x) return 0;
+        if (!dst_is_v) return 0;
         const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
         const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
         const int is_xor = (m == ZYDIS_MNEMONIC_XORPS || m == ZYDIS_MNEMONIC_XORPD || m == ZYDIS_MNEMONIC_PXOR ||
                             m == ZYDIS_MNEMONIC_VXORPS || m == ZYDIS_MNEMONIC_VXORPD || m == ZYDIS_MNEMONIC_VPXOR);
-        if (is_xor && is_xmm_reg(lhs, &src1_x) && is_xmm_reg(rhs, &src2_x) && src1_x == src2_x) {
-            /* Zero-idiom fast path! */
+        if (is_xor && is_vec_reg(lhs, &src1_x, NULL) && is_vec_reg(rhs, &src2_x, NULL) && src1_x == src2_x) {
             a64_vmovi_zero(e, 0);
-            a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
-            if (is_vex) emit_zero_ymm_upper(e, dst_x);
+            emit_store_vec_dst(e, 0, 0, is256, is_vex, dst_x);
             return 1;
         }
-        emit_load_xmm_op(e, 0, 16, lhs, next_rip);
-        emit_load_xmm_op(e, 1, 16, rhs, next_rip);
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
         if (is_xor) {
-            a64_veor16b(e, 0, 0, 1);
+            a64_veor16b(e, 0, 0, 2);
+            if (is256) a64_veor16b(e, 1, 1, 3);
         } else if (m == ZYDIS_MNEMONIC_ANDPS || m == ZYDIS_MNEMONIC_ANDPD || m == ZYDIS_MNEMONIC_PAND ||
                    m == ZYDIS_MNEMONIC_VANDPS || m == ZYDIS_MNEMONIC_VANDPD || m == ZYDIS_MNEMONIC_VPAND) {
-            a64_vand16b(e, 0, 0, 1);
+            a64_vand16b(e, 0, 0, 2);
+            if (is256) a64_vand16b(e, 1, 1, 3);
         } else if (m == ZYDIS_MNEMONIC_ORPS || m == ZYDIS_MNEMONIC_ORPD || m == ZYDIS_MNEMONIC_POR ||
                    m == ZYDIS_MNEMONIC_VORPS || m == ZYDIS_MNEMONIC_VORPD || m == ZYDIS_MNEMONIC_VPOR) {
-            a64_vorr16b(e, 0, 0, 1);
+            a64_vorr16b(e, 0, 0, 2);
+            if (is256) a64_vorr16b(e, 1, 1, 3);
         } else {
             /* ANDN: ~lhs & rhs = BIC(rhs, lhs) */
-            a64_vbic16b(e, 0, 1, 0);
+            a64_vbic16b(e, 0, 2, 0);
+            if (is256) a64_vbic16b(e, 1, 3, 1);
         }
-        a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
-        if (is_vex) emit_zero_ymm_upper(e, dst_x);
+        emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
         return 1;
     }
 
@@ -1186,7 +1403,7 @@ static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *i
         const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
         const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
         if (is_vex) {
-            emit_load_xmm_op(e, 2, 16, lhs, next_rip); /* preserve upper lanes of lhs */
+            emit_load_xmm_op(e, 2, 16, lhs, next_rip);
         }
         emit_load_xmm_op(e, 0, sz, lhs, next_rip);
         emit_load_xmm_op(e, 1, sz, rhs, next_rip);
@@ -1221,17 +1438,28 @@ static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *i
         return 1;
     }
 
-    case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_SQRTSD: {
+    case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_SQRTSD:
+    case ZYDIS_MNEMONIC_VSQRTSS: case ZYDIS_MNEMONIC_VSQRTSD: {
         if (!dst_is_x) return 0;
-        const int is_dbl = (m == ZYDIS_MNEMONIC_SQRTSD);
-        emit_load_xmm_op(e, 0, is_dbl ? 8 : 4, &ops[1], next_rip);
-        a64_fsqrt_s(e, is_dbl, 0, 0);
-        if (is_dbl) a64_str_d_uimm(e, 0, A64_X19, xmm_off(dst_x));
-        else        a64_str_s_uimm(e, 0, A64_X19, xmm_off(dst_x));
+        const int is_dbl = (m == ZYDIS_MNEMONIC_SQRTSD || m == ZYDIS_MNEMONIC_VSQRTSD);
+        if (is_vex) {
+            emit_load_xmm_op(e, 2, 16, &ops[1], next_rip);
+            emit_load_xmm_op(e, 0, is_dbl ? 8 : 4, &ops[2], next_rip);
+            a64_fsqrt_s(e, is_dbl, 0, 0);
+            if (is_dbl) a64_vins_d0(e, 2, 0);
+            else        a64_vins_s0(e, 2, 0);
+            a64_str_q_uimm(e, 2, A64_X19, xmm_off(dst_x));
+            emit_zero_ymm_upper(e, dst_x);
+        } else {
+            emit_load_xmm_op(e, 0, is_dbl ? 8 : 4, &ops[1], next_rip);
+            a64_fsqrt_s(e, is_dbl, 0, 0);
+            if (is_dbl) a64_str_d_uimm(e, 0, A64_X19, xmm_off(dst_x));
+            else        a64_str_s_uimm(e, 0, A64_X19, xmm_off(dst_x));
+        }
         return 1;
     }
 
-    /* ---- Packed 128-bit FP Arithmetic (ADD/SUB/MUL/DIV/SQRT/MIN/MAX PS & PD) ---- */
+    /* ---- Packed 128/256-bit FP Arithmetic (ADD/SUB/MUL/DIV/SQRT/MIN/MAX/RCP/RSQRT PS & PD) ---- */
     case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_MULPS:
     case ZYDIS_MNEMONIC_DIVPS: case ZYDIS_MNEMONIC_MINPS: case ZYDIS_MNEMONIC_MAXPS:
     case ZYDIS_MNEMONIC_ADDPD: case ZYDIS_MNEMONIC_SUBPD: case ZYDIS_MNEMONIC_MULPD:
@@ -1240,72 +1468,571 @@ static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *i
     case ZYDIS_MNEMONIC_VDIVPS: case ZYDIS_MNEMONIC_VMINPS: case ZYDIS_MNEMONIC_VMAXPS:
     case ZYDIS_MNEMONIC_VADDPD: case ZYDIS_MNEMONIC_VSUBPD: case ZYDIS_MNEMONIC_VMULPD:
     case ZYDIS_MNEMONIC_VDIVPD: case ZYDIS_MNEMONIC_VMINPD: case ZYDIS_MNEMONIC_VMAXPD: {
-        if (!dst_is_x) return 0;
+        if (!dst_is_v) return 0;
         const int is_dbl = (m == ZYDIS_MNEMONIC_ADDPD || m == ZYDIS_MNEMONIC_SUBPD || m == ZYDIS_MNEMONIC_MULPD ||
                             m == ZYDIS_MNEMONIC_DIVPD || m == ZYDIS_MNEMONIC_MINPD || m == ZYDIS_MNEMONIC_MAXPD ||
                             m == ZYDIS_MNEMONIC_VADDPD || m == ZYDIS_MNEMONIC_VSUBPD || m == ZYDIS_MNEMONIC_VMULPD ||
                             m == ZYDIS_MNEMONIC_VDIVPD || m == ZYDIS_MNEMONIC_VMINPD || m == ZYDIS_MNEMONIC_VMAXPD);
         const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
         const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
-        emit_load_xmm_op(e, 0, 16, lhs, next_rip);
-        emit_load_xmm_op(e, 1, 16, rhs, next_rip);
-        int out_v = 0;
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        int out_lo = 0, out_hi = 1;
         switch (m) {
         case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_ADDPD:
-        case ZYDIS_MNEMONIC_VADDPS: case ZYDIS_MNEMONIC_VADDPD: a64_vfadd(e, is_dbl, 0, 0, 1); break;
+        case ZYDIS_MNEMONIC_VADDPS: case ZYDIS_MNEMONIC_VADDPD:
+            a64_vfadd(e, is_dbl, 0, 0, 2);
+            if (is256) a64_vfadd(e, is_dbl, 1, 1, 3);
+            break;
         case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_SUBPD:
-        case ZYDIS_MNEMONIC_VSUBPS: case ZYDIS_MNEMONIC_VSUBPD: a64_vfsub(e, is_dbl, 0, 0, 1); break;
+        case ZYDIS_MNEMONIC_VSUBPS: case ZYDIS_MNEMONIC_VSUBPD:
+            a64_vfsub(e, is_dbl, 0, 0, 2);
+            if (is256) a64_vfsub(e, is_dbl, 1, 1, 3);
+            break;
         case ZYDIS_MNEMONIC_MULPS: case ZYDIS_MNEMONIC_MULPD:
-        case ZYDIS_MNEMONIC_VMULPS: case ZYDIS_MNEMONIC_VMULPD: a64_vfmul(e, is_dbl, 0, 0, 1); break;
+        case ZYDIS_MNEMONIC_VMULPS: case ZYDIS_MNEMONIC_VMULPD:
+            a64_vfmul(e, is_dbl, 0, 0, 2);
+            if (is256) a64_vfmul(e, is_dbl, 1, 1, 3);
+            break;
         case ZYDIS_MNEMONIC_DIVPS: case ZYDIS_MNEMONIC_DIVPD:
-        case ZYDIS_MNEMONIC_VDIVPS: case ZYDIS_MNEMONIC_VDIVPD: a64_vfdiv(e, is_dbl, 0, 0, 1); break;
+        case ZYDIS_MNEMONIC_VDIVPS: case ZYDIS_MNEMONIC_VDIVPD:
+            a64_vfdiv(e, is_dbl, 0, 0, 2);
+            if (is256) a64_vfdiv(e, is_dbl, 1, 1, 3);
+            break;
         case ZYDIS_MNEMONIC_MINPS: case ZYDIS_MNEMONIC_MINPD:
         case ZYDIS_MNEMONIC_VMINPS: case ZYDIS_MNEMONIC_VMINPD:
-            a64_vfcmgt(e, is_dbl, 2, 1, 0); /* rhs > lhs => lhs < rhs */
-            a64_vbsl16b(e, 2, 0, 1);
-            out_v = 2;
+            a64_vfcmgt(e, is_dbl, 4, 2, 0); /* rhs > lhs => lhs < rhs */
+            a64_vbsl16b(e, 4, 0, 2);
+            if (is256) {
+                a64_vfcmgt(e, is_dbl, 5, 3, 1);
+                a64_vbsl16b(e, 5, 1, 3);
+            }
+            out_lo = 4; out_hi = 5;
             break;
         default: /* MAX */
-            a64_vfcmgt(e, is_dbl, 2, 0, 1); /* lhs > rhs */
-            a64_vbsl16b(e, 2, 0, 1);
-            out_v = 2;
+            a64_vfcmgt(e, is_dbl, 4, 0, 2); /* lhs > rhs */
+            a64_vbsl16b(e, 4, 0, 2);
+            if (is256) {
+                a64_vfcmgt(e, is_dbl, 5, 1, 3);
+                a64_vbsl16b(e, 5, 1, 3);
+            }
+            out_lo = 4; out_hi = 5;
             break;
         }
-        a64_str_q_uimm(e, out_v, A64_X19, xmm_off(dst_x));
-        if (is_vex) emit_zero_ymm_upper(e, dst_x);
+        emit_store_vec_dst(e, out_lo, out_hi, is256, is_vex, dst_x);
         return 1;
     }
 
     case ZYDIS_MNEMONIC_SQRTPS: case ZYDIS_MNEMONIC_SQRTPD:
     case ZYDIS_MNEMONIC_VSQRTPS: case ZYDIS_MNEMONIC_VSQRTPD: {
-        if (!dst_is_x) return 0;
+        if (!dst_is_v) return 0;
         const int is_dbl = (m == ZYDIS_MNEMONIC_SQRTPD || m == ZYDIS_MNEMONIC_VSQRTPD);
-        emit_load_xmm_op(e, 0, 16, &ops[1], next_rip);
+        emit_load_vec_op(e, 0, 1, is256, &ops[1], next_rip);
         a64_vfsqrt(e, is_dbl, 0, 0);
+        if (is256) a64_vfsqrt(e, is_dbl, 1, 1);
+        emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_RCPPS: case ZYDIS_MNEMONIC_VRCPPS:
+    case ZYDIS_MNEMONIC_RSQRTPS: case ZYDIS_MNEMONIC_VRSQRTPS: {
+        if (!dst_is_v) return 0;
+        const int is_rsqrt = (m == ZYDIS_MNEMONIC_RSQRTPS || m == ZYDIS_MNEMONIC_VRSQRTPS);
+        emit_load_vec_op(e, 0, 1, is256, &ops[1], next_rip);
+        a64_vfmov_one_4s(e, 2);
+        if (is_rsqrt) {
+            a64_vfsqrt(e, 0, 0, 0);
+            if (is256) a64_vfsqrt(e, 0, 1, 1);
+        }
+        a64_vfdiv(e, 0, 0, 2, 0);
+        if (is256) a64_vfdiv(e, 0, 1, 2, 1);
+        emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    /* ---- Packed 128/256-bit Integer ADD / SUB / PCMPEQ ---- */
+    case ZYDIS_MNEMONIC_PADDB: case ZYDIS_MNEMONIC_PADDW: case ZYDIS_MNEMONIC_PADDD: case ZYDIS_MNEMONIC_PADDQ:
+    case ZYDIS_MNEMONIC_PSUBB: case ZYDIS_MNEMONIC_PSUBW: case ZYDIS_MNEMONIC_PSUBD: case ZYDIS_MNEMONIC_PSUBQ:
+    case ZYDIS_MNEMONIC_PCMPEQB: case ZYDIS_MNEMONIC_PCMPEQW: case ZYDIS_MNEMONIC_PCMPEQD: case ZYDIS_MNEMONIC_PCMPEQQ:
+    case ZYDIS_MNEMONIC_VPADDB: case ZYDIS_MNEMONIC_VPADDW: case ZYDIS_MNEMONIC_VPADDD: case ZYDIS_MNEMONIC_VPADDQ:
+    case ZYDIS_MNEMONIC_VPSUBB: case ZYDIS_MNEMONIC_VPSUBW: case ZYDIS_MNEMONIC_VPSUBD: case ZYDIS_MNEMONIC_VPSUBQ:
+    case ZYDIS_MNEMONIC_VPCMPEQB: case ZYDIS_MNEMONIC_VPCMPEQW: case ZYDIS_MNEMONIC_VPCMPEQD: case ZYDIS_MNEMONIC_VPCMPEQQ: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        int sc = (m == ZYDIS_MNEMONIC_PADDB || m == ZYDIS_MNEMONIC_PSUBB || m == ZYDIS_MNEMONIC_PCMPEQB ||
+                  m == ZYDIS_MNEMONIC_VPADDB || m == ZYDIS_MNEMONIC_VPSUBB || m == ZYDIS_MNEMONIC_VPCMPEQB) ? 0 :
+                 (m == ZYDIS_MNEMONIC_PADDW || m == ZYDIS_MNEMONIC_PSUBW || m == ZYDIS_MNEMONIC_PCMPEQW ||
+                  m == ZYDIS_MNEMONIC_VPADDW || m == ZYDIS_MNEMONIC_VPSUBW || m == ZYDIS_MNEMONIC_VPCMPEQW) ? 1 :
+                 (m == ZYDIS_MNEMONIC_PADDD || m == ZYDIS_MNEMONIC_PSUBD || m == ZYDIS_MNEMONIC_PCMPEQD ||
+                  m == ZYDIS_MNEMONIC_VPADDD || m == ZYDIS_MNEMONIC_VPSUBD || m == ZYDIS_MNEMONIC_VPCMPEQD) ? 2 : 3;
+        int is_sub = (m == ZYDIS_MNEMONIC_PSUBB || m == ZYDIS_MNEMONIC_PSUBW || m == ZYDIS_MNEMONIC_PSUBD || m == ZYDIS_MNEMONIC_PSUBQ ||
+                      m == ZYDIS_MNEMONIC_VPSUBB || m == ZYDIS_MNEMONIC_VPSUBW || m == ZYDIS_MNEMONIC_VPSUBD || m == ZYDIS_MNEMONIC_VPSUBQ);
+        int is_eq  = (m == ZYDIS_MNEMONIC_PCMPEQB || m == ZYDIS_MNEMONIC_PCMPEQW || m == ZYDIS_MNEMONIC_PCMPEQD || m == ZYDIS_MNEMONIC_PCMPEQQ ||
+                      m == ZYDIS_MNEMONIC_VPCMPEQB || m == ZYDIS_MNEMONIC_VPCMPEQW || m == ZYDIS_MNEMONIC_VPCMPEQD || m == ZYDIS_MNEMONIC_VPCMPEQQ);
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        if (is_eq) {
+            a64_vcmeq_int(e, sc, 0, 0, 2);
+            if (is256) a64_vcmeq_int(e, sc, 1, 1, 3);
+        } else if (is_sub) {
+            a64_vsub_int(e, sc, 0, 0, 2);
+            if (is256) a64_vsub_int(e, sc, 1, 1, 3);
+        } else {
+            a64_vadd_int(e, sc, 0, 0, 2);
+            if (is256) a64_vadd_int(e, sc, 1, 1, 3);
+        }
+        emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    /* ---- Packed Integer Immediate Shifts (PSLL/PSRL/PSRA W/D/Q + VEX 128/256) ---- */
+    case ZYDIS_MNEMONIC_PSLLW: case ZYDIS_MNEMONIC_VPSLLW:
+    case ZYDIS_MNEMONIC_PSRLW: case ZYDIS_MNEMONIC_VPSRLW:
+    case ZYDIS_MNEMONIC_PSRAW: case ZYDIS_MNEMONIC_VPSRAW:
+    case ZYDIS_MNEMONIC_PSLLD: case ZYDIS_MNEMONIC_VPSLLD:
+    case ZYDIS_MNEMONIC_PSRLD: case ZYDIS_MNEMONIC_VPSRLD:
+    case ZYDIS_MNEMONIC_PSRAD: case ZYDIS_MNEMONIC_VPSRAD:
+    case ZYDIS_MNEMONIC_PSLLQ: case ZYDIS_MNEMONIC_VPSLLQ:
+    case ZYDIS_MNEMONIC_PSRLQ: case ZYDIS_MNEMONIC_VPSRLQ: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *op1 = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *op2 = is_vex ? &ops[2] : &ops[1];
+        if (op2->type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
+        const int sc = (m == ZYDIS_MNEMONIC_PSLLW || m == ZYDIS_MNEMONIC_VPSLLW ||
+                        m == ZYDIS_MNEMONIC_PSRLW || m == ZYDIS_MNEMONIC_VPSRLW ||
+                        m == ZYDIS_MNEMONIC_PSRAW || m == ZYDIS_MNEMONIC_VPSRAW) ? 1 :
+                       (m == ZYDIS_MNEMONIC_PSLLD || m == ZYDIS_MNEMONIC_VPSLLD ||
+                        m == ZYDIS_MNEMONIC_PSRLD || m == ZYDIS_MNEMONIC_VPSRLD ||
+                        m == ZYDIS_MNEMONIC_PSRAD || m == ZYDIS_MNEMONIC_VPSRAD) ? 2 : 3;
+        const int is_sll = (m == ZYDIS_MNEMONIC_PSLLW || m == ZYDIS_MNEMONIC_VPSLLW ||
+                            m == ZYDIS_MNEMONIC_PSLLD || m == ZYDIS_MNEMONIC_VPSLLD ||
+                            m == ZYDIS_MNEMONIC_PSLLQ || m == ZYDIS_MNEMONIC_VPSLLQ);
+        const int is_sra = (m == ZYDIS_MNEMONIC_PSRAW || m == ZYDIS_MNEMONIC_VPSRAW ||
+                            m == ZYDIS_MNEMONIC_PSRAD || m == ZYDIS_MNEMONIC_VPSRAD);
+        const uint64_t width = UINT64_C(8) << sc;
+        const uint64_t cnt = op2->imm.value.u;
+        emit_load_vec_op(e, 0, 1, is256, op1, next_rip);
+        if (cnt != 0u) {
+            if (is_sra) {
+                int s = (cnt >= width) ? (int)(width - 1u) : (int)cnt;
+                a64_vsshr_imm(e, sc, 0, 0, s);
+                if (is256) a64_vsshr_imm(e, sc, 1, 1, s);
+            } else if (cnt >= width) {
+                a64_vmovi_zero(e, 0);
+                if (is256) a64_vmovi_zero(e, 1);
+            } else if (is_sll) {
+                a64_vshl_imm(e, sc, 0, 0, (int)cnt);
+                if (is256) a64_vshl_imm(e, sc, 1, 1, (int)cnt);
+            } else {
+                a64_vushr_imm(e, sc, 0, 0, (int)cnt);
+                if (is256) a64_vushr_imm(e, sc, 1, 1, (int)cnt);
+            }
+        }
+        emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    /* ---- Duplicate / Broadcast / Shuffle / Permute / Unpack / Insert / Extract ---- */
+    case ZYDIS_MNEMONIC_MOVSLDUP: case ZYDIS_MNEMONIC_VMOVSLDUP:
+    case ZYDIS_MNEMONIC_MOVSHDUP: case ZYDIS_MNEMONIC_VMOVSHDUP: {
+        if (!dst_is_v) return 0;
+        const int hi = (m == ZYDIS_MNEMONIC_MOVSHDUP || m == ZYDIS_MNEMONIC_VMOVSHDUP);
+        emit_load_vec_op(e, 0, 1, is256, &ops[1], next_rip);
+        if (hi) {
+            a64_vtrn2(e, 2, 0, 0, 0);
+            if (is256) a64_vtrn2(e, 2, 1, 1, 1);
+        } else {
+            a64_vtrn1(e, 2, 0, 0, 0);
+            if (is256) a64_vtrn1(e, 2, 1, 1, 1);
+        }
+        emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_MOVDDUP: case ZYDIS_MNEMONIC_VMOVDDUP: {
+        if (!dst_is_v) return 0;
+        if (is256) {
+            emit_load_vec_op(e, 0, 1, 1, &ops[1], next_rip);
+            a64_vdup_elem(e, 3, 0, 0, 0);
+            a64_vdup_elem(e, 3, 1, 1, 0);
+        } else {
+            /* 128-bit MOVDDUP reads only low 64 bits from reg or m64! */
+            emit_load_xmm_op(e, 0, 8, &ops[1], next_rip);
+            a64_vdup_elem(e, 3, 0, 0, 0);
+        }
+        emit_store_vec_dst(e, 0, 1, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_VBROADCASTSS: case ZYDIS_MNEMONIC_VBROADCASTSD:
+    case ZYDIS_MNEMONIC_VBROADCASTF128:
+    case ZYDIS_MNEMONIC_VPBROADCASTB: case ZYDIS_MNEMONIC_VPBROADCASTW:
+    case ZYDIS_MNEMONIC_VPBROADCASTD: case ZYDIS_MNEMONIC_VPBROADCASTQ: {
+        if (!dst_is_v) return 0;
+        if (m == ZYDIS_MNEMONIC_VBROADCASTF128) {
+            emit_load_fp_mem(e, 0, 16, &ops[1], next_rip);
+            emit_store_vec_dst(e, 0, 0, 1, 1, dst_x);
+            return 1;
+        }
+        if (m == ZYDIS_MNEMONIC_VBROADCASTSS || m == ZYDIS_MNEMONIC_VPBROADCASTD) {
+            emit_load_xmm_op(e, 0, 4, &ops[1], next_rip);
+            a64_vdup_elem(e, 2, 0, 0, 0);
+        } else if (m == ZYDIS_MNEMONIC_VBROADCASTSD || m == ZYDIS_MNEMONIC_VPBROADCASTQ) {
+            emit_load_xmm_op(e, 0, 8, &ops[1], next_rip);
+            a64_vdup_elem(e, 3, 0, 0, 0);
+        } else {
+            const int sc = (m == ZYDIS_MNEMONIC_VPBROADCASTW) ? 1 : 0;
+            const int es = (sc == 1) ? 2 : 1;
+            if (is_vec_reg(&ops[1], &src1_x, NULL)) {
+                a64_ldr_uimm(e, es, A64_X9, A64_X19, xmm_off(src1_x));
+            } else {
+                emit_load_mem(e, A64_X9, A64_X10, A64_X11, &ops[1], next_rip);
+            }
+            a64_vins_gp(e, sc, 0, 0, A64_X9);
+            a64_vdup_elem(e, sc, 0, 0, 0);
+        }
+        emit_store_vec_dst(e, 0, 0, dst_ymm, 1, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_INSERTPS: case ZYDIS_MNEMONIC_VINSERTPS: {
+        if (!dst_is_x) return 0;
+        const ZydisDecodedOperand *op1 = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *op2 = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        const unsigned cs = (op2->type == ZYDIS_OPERAND_TYPE_MEMORY) ? 0u : ((imm >> 6) & 3u);
+        const unsigned cd = (imm >> 4) & 3u;
+        emit_load_xmm_op(e, 0, 16, op1, next_rip);
+        if (is_vec_reg(op2, &src2_x, NULL)) {
+            a64_ldr_s_uimm(e, 1, A64_X19, xmm_off(src2_x) + cs * 4u);
+        } else {
+            emit_load_fp_mem(e, 1, 4, op2, next_rip);
+        }
+        a64_vins_elem(e, 2, 0, cd, 1, 0);
+        for (unsigned i = 0; i < 4u; ++i) {
+            if ((imm >> i) & 1u) a64_vins_gp(e, 2, 0, i, A64_XZR);
+        }
         a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
         if (is_vex) emit_zero_ymm_upper(e, dst_x);
         return 1;
     }
 
-    /* ---- Packed 128-bit Integer ADD / SUB ---- */
-    case ZYDIS_MNEMONIC_PADDB: case ZYDIS_MNEMONIC_PADDW: case ZYDIS_MNEMONIC_PADDD: case ZYDIS_MNEMONIC_PADDQ:
-    case ZYDIS_MNEMONIC_PSUBB: case ZYDIS_MNEMONIC_PSUBW: case ZYDIS_MNEMONIC_PSUBD: case ZYDIS_MNEMONIC_PSUBQ:
-    case ZYDIS_MNEMONIC_VPADDB: case ZYDIS_MNEMONIC_VPADDW: case ZYDIS_MNEMONIC_VPADDD: case ZYDIS_MNEMONIC_VPADDQ:
-    case ZYDIS_MNEMONIC_VPSUBB: case ZYDIS_MNEMONIC_VPSUBW: case ZYDIS_MNEMONIC_VPSUBD: case ZYDIS_MNEMONIC_VPSUBQ: {
+    case ZYDIS_MNEMONIC_EXTRACTPS: case ZYDIS_MNEMONIC_VEXTRACTPS: {
+        if (!is_xmm_reg(&ops[1], &src1_x)) return 0;
+        const unsigned sel = (unsigned)(ops[2].imm.value.u & 3u);
+        a64_ldr_uimm(e, 4, A64_X9, A64_X19, xmm_off(src1_x) + sel * 4u);
+        emit_store_op(e, &ops[0], A64_X9, A64_X10, A64_X11, next_rip);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_PINSRB: case ZYDIS_MNEMONIC_VPINSRB:
+    case ZYDIS_MNEMONIC_PINSRW: case ZYDIS_MNEMONIC_VPINSRW:
+    case ZYDIS_MNEMONIC_PINSRD: case ZYDIS_MNEMONIC_VPINSRD:
+    case ZYDIS_MNEMONIC_PINSRQ: case ZYDIS_MNEMONIC_VPINSRQ: {
         if (!dst_is_x) return 0;
-        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
-        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
-        int sc = (m == ZYDIS_MNEMONIC_PADDB || m == ZYDIS_MNEMONIC_PSUBB || m == ZYDIS_MNEMONIC_VPADDB || m == ZYDIS_MNEMONIC_VPSUBB) ? 0 :
-                 (m == ZYDIS_MNEMONIC_PADDW || m == ZYDIS_MNEMONIC_PSUBW || m == ZYDIS_MNEMONIC_VPADDW || m == ZYDIS_MNEMONIC_VPSUBW) ? 1 :
-                 (m == ZYDIS_MNEMONIC_PADDD || m == ZYDIS_MNEMONIC_PSUBD || m == ZYDIS_MNEMONIC_VPADDD || m == ZYDIS_MNEMONIC_VPSUBD) ? 2 : 3;
-        int is_sub = (m == ZYDIS_MNEMONIC_PSUBB || m == ZYDIS_MNEMONIC_PSUBW || m == ZYDIS_MNEMONIC_PSUBD || m == ZYDIS_MNEMONIC_PSUBQ ||
-                      m == ZYDIS_MNEMONIC_VPSUBB || m == ZYDIS_MNEMONIC_VPSUBW || m == ZYDIS_MNEMONIC_VPSUBD || m == ZYDIS_MNEMONIC_VPSUBQ);
-        emit_load_xmm_op(e, 0, 16, lhs, next_rip);
-        emit_load_xmm_op(e, 1, 16, rhs, next_rip);
-        if (is_sub) a64_vsub_int(e, sc, 0, 0, 1);
-        else        a64_vadd_int(e, sc, 0, 0, 1);
+        const ZydisDecodedOperand *op1 = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *op2 = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        const int sc = (m == ZYDIS_MNEMONIC_PINSRB || m == ZYDIS_MNEMONIC_VPINSRB) ? 0 :
+                       (m == ZYDIS_MNEMONIC_PINSRW || m == ZYDIS_MNEMONIC_VPINSRW) ? 1 :
+                       (m == ZYDIS_MNEMONIC_PINSRD || m == ZYDIS_MNEMONIC_VPINSRD) ? 2 : 3;
+        const unsigned idx = (unsigned)imm & ((16u >> sc) - 1u);
+        emit_load_xmm_op(e, 0, 16, op1, next_rip);
+        emit_load_op(e, A64_X9, A64_X10, A64_X11, op2, next_rip);
+        a64_vins_gp(e, sc, 0, idx, A64_X9);
         a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
         if (is_vex) emit_zero_ymm_upper(e, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_PEXTRB: case ZYDIS_MNEMONIC_VPEXTRB:
+    case ZYDIS_MNEMONIC_PEXTRW: case ZYDIS_MNEMONIC_VPEXTRW:
+    case ZYDIS_MNEMONIC_PEXTRD: case ZYDIS_MNEMONIC_VPEXTRD:
+    case ZYDIS_MNEMONIC_PEXTRQ: case ZYDIS_MNEMONIC_VPEXTRQ: {
+        if (!is_xmm_reg(&ops[1], &src1_x)) return 0;
+        const int sc = (m == ZYDIS_MNEMONIC_PEXTRB || m == ZYDIS_MNEMONIC_VPEXTRB) ? 0 :
+                       (m == ZYDIS_MNEMONIC_PEXTRW || m == ZYDIS_MNEMONIC_VPEXTRW) ? 1 :
+                       (m == ZYDIS_MNEMONIC_PEXTRD || m == ZYDIS_MNEMONIC_VPEXTRD) ? 2 : 3;
+        const unsigned es = 1u << sc;
+        const unsigned idx = (unsigned)ops[2].imm.value.u & ((16u >> sc) - 1u);
+        a64_ldr_uimm(e, (int)es, A64_X9, A64_X19, xmm_off(src1_x) + idx * es);
+        emit_store_op(e, &ops[0], A64_X9, A64_X10, A64_X11, next_rip);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_VINSERTF128: {
+        if (!dst_is_v || !dst_ymm) return 0;
+        const unsigned sel = (unsigned)(ops[3].imm.value.u & 1u);
+        emit_load_vec_op(e, 0, 1, 1, &ops[1], next_rip);
+        emit_load_xmm_op(e, 2, 16, &ops[2], next_rip);
+        emit_store_vec_dst(e, sel == 0u ? 2 : 0, sel == 1u ? 2 : 1, 1, 1, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_VEXTRACTF128: {
+        if (!is_vec_reg(&ops[1], &src1_x, &src1_ymm) || !src1_ymm) return 0;
+        const unsigned sel = (unsigned)(ops[2].imm.value.u & 1u);
+        a64_ldr_q_uimm(e, 0, A64_X19, xmm_off(src1_x) + sel * 16u);
+        if (dst_is_x) {
+            a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
+            emit_zero_ymm_upper(e, dst_x);
+            return 1;
+        } else if (ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            emit_store_fp_mem(e, 0, 16, &ops[0], next_rip);
+            return 1;
+        }
+        return 0;
+    }
+
+    case ZYDIS_MNEMONIC_PSHUFD: case ZYDIS_MNEMONIC_VPSHUFD:
+    case ZYDIS_MNEMONIC_VPERMILPS: {
+        if (!dst_is_v || ops[2].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
+        const uint8_t imm = (uint8_t)ops[2].imm.value.u;
+        emit_load_vec_op(e, 0, 1, is256, &ops[1], next_rip);
+        emit_shuffle_4s_lane(e, 4, 0, imm);
+        if (is256) emit_shuffle_4s_lane(e, 5, 1, imm);
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_VPERMILPD: {
+        if (!dst_is_v || ops[2].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
+        const uint8_t imm = (uint8_t)ops[2].imm.value.u;
+        emit_load_vec_op(e, 0, 1, is256, &ops[1], next_rip);
+        a64_vins_elem(e, 3, 4, 0, 0, (imm >> 0) & 1u);
+        a64_vins_elem(e, 3, 4, 1, 0, (imm >> 1) & 1u);
+        if (is256) {
+            a64_vins_elem(e, 3, 5, 0, 1, (imm >> 2) & 1u);
+            a64_vins_elem(e, 3, 5, 1, 1, (imm >> 3) & 1u);
+        }
+        emit_store_vec_dst(e, 4, 5, is256, 1, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_SHUFPS: case ZYDIS_MNEMONIC_VSHUFPS: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        a64_vins_elem(e, 2, 4, 0, 0, (imm >> 0) & 3u);
+        a64_vins_elem(e, 2, 4, 1, 0, (imm >> 2) & 3u);
+        a64_vins_elem(e, 2, 4, 2, 2, (imm >> 4) & 3u);
+        a64_vins_elem(e, 2, 4, 3, 2, (imm >> 6) & 3u);
+        if (is256) {
+            a64_vins_elem(e, 2, 5, 0, 1, (imm >> 0) & 3u);
+            a64_vins_elem(e, 2, 5, 1, 1, (imm >> 2) & 3u);
+            a64_vins_elem(e, 2, 5, 2, 3, (imm >> 4) & 3u);
+            a64_vins_elem(e, 2, 5, 3, 3, (imm >> 6) & 3u);
+        }
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_SHUFPD: case ZYDIS_MNEMONIC_VSHUFPD: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        a64_vins_elem(e, 3, 4, 0, 0, (imm >> 0) & 1u);
+        a64_vins_elem(e, 3, 4, 1, 2, (imm >> 1) & 1u);
+        if (is256) {
+            a64_vins_elem(e, 3, 5, 0, 1, (imm >> 2) & 1u);
+            a64_vins_elem(e, 3, 5, 1, 3, (imm >> 3) & 1u);
+        }
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_UNPCKLPS: case ZYDIS_MNEMONIC_VUNPCKLPS:
+    case ZYDIS_MNEMONIC_UNPCKHPS: case ZYDIS_MNEMONIC_VUNPCKHPS:
+    case ZYDIS_MNEMONIC_PUNPCKLDQ: case ZYDIS_MNEMONIC_VPUNPCKLDQ:
+    case ZYDIS_MNEMONIC_PUNPCKHDQ: case ZYDIS_MNEMONIC_VPUNPCKHDQ:
+    case ZYDIS_MNEMONIC_PUNPCKLBW: case ZYDIS_MNEMONIC_VPUNPCKLBW:
+    case ZYDIS_MNEMONIC_PUNPCKHBW: case ZYDIS_MNEMONIC_VPUNPCKHBW:
+    case ZYDIS_MNEMONIC_PUNPCKLWD: case ZYDIS_MNEMONIC_VPUNPCKLWD:
+    case ZYDIS_MNEMONIC_PUNPCKHWD: case ZYDIS_MNEMONIC_VPUNPCKHWD:
+    case ZYDIS_MNEMONIC_PUNPCKLQDQ: case ZYDIS_MNEMONIC_VPUNPCKLQDQ:
+    case ZYDIS_MNEMONIC_PUNPCKHQDQ: case ZYDIS_MNEMONIC_VPUNPCKHQDQ:
+    case ZYDIS_MNEMONIC_UNPCKLPD: case ZYDIS_MNEMONIC_VUNPCKLPD:
+    case ZYDIS_MNEMONIC_UNPCKHPD: case ZYDIS_MNEMONIC_VUNPCKHPD:
+    case ZYDIS_MNEMONIC_MOVLHPS: case ZYDIS_MNEMONIC_VMOVLHPS:
+    case ZYDIS_MNEMONIC_MOVHLPS: case ZYDIS_MNEMONIC_VMOVHLPS: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        if (m == ZYDIS_MNEMONIC_MOVHLPS || m == ZYDIS_MNEMONIC_VMOVHLPS) {
+            a64_vzip2(e, 3, 4, 2, 0);
+            if (is256) a64_vzip2(e, 3, 5, 3, 1);
+        } else {
+            const int sc = (m == ZYDIS_MNEMONIC_PUNPCKLBW || m == ZYDIS_MNEMONIC_VPUNPCKLBW ||
+                            m == ZYDIS_MNEMONIC_PUNPCKHBW || m == ZYDIS_MNEMONIC_VPUNPCKHBW) ? 0 :
+                           (m == ZYDIS_MNEMONIC_PUNPCKLWD || m == ZYDIS_MNEMONIC_VPUNPCKLWD ||
+                            m == ZYDIS_MNEMONIC_PUNPCKHWD || m == ZYDIS_MNEMONIC_VPUNPCKHWD) ? 1 :
+                           (m == ZYDIS_MNEMONIC_UNPCKLPS || m == ZYDIS_MNEMONIC_VUNPCKLPS ||
+                            m == ZYDIS_MNEMONIC_UNPCKHPS || m == ZYDIS_MNEMONIC_VUNPCKHPS ||
+                            m == ZYDIS_MNEMONIC_PUNPCKLDQ || m == ZYDIS_MNEMONIC_VPUNPCKLDQ ||
+                            m == ZYDIS_MNEMONIC_PUNPCKHDQ || m == ZYDIS_MNEMONIC_VPUNPCKHDQ) ? 2 : 3;
+            const int hi = (m == ZYDIS_MNEMONIC_UNPCKHPS || m == ZYDIS_MNEMONIC_VUNPCKHPS ||
+                            m == ZYDIS_MNEMONIC_PUNPCKHDQ || m == ZYDIS_MNEMONIC_VPUNPCKHDQ ||
+                            m == ZYDIS_MNEMONIC_PUNPCKHBW || m == ZYDIS_MNEMONIC_VPUNPCKHBW ||
+                            m == ZYDIS_MNEMONIC_PUNPCKHWD || m == ZYDIS_MNEMONIC_VPUNPCKHWD ||
+                            m == ZYDIS_MNEMONIC_PUNPCKHQDQ || m == ZYDIS_MNEMONIC_VPUNPCKHQDQ ||
+                            m == ZYDIS_MNEMONIC_UNPCKHPD || m == ZYDIS_MNEMONIC_VUNPCKHPD);
+            if (hi) {
+                a64_vzip2(e, sc, 4, 0, 2);
+                if (is256) a64_vzip2(e, sc, 5, 1, 3);
+            } else {
+                a64_vzip1(e, sc, 4, 0, 2);
+                if (is256) a64_vzip1(e, sc, 5, 1, 3);
+            }
+        }
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_PSHUFB: case ZYDIS_MNEMONIC_VPSHUFB: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        /* Keep bit 7 (zero-out >= 16 for TBL) and low 4 bits (index 0..15). */
+        a64_vmovi_byte(e, 6, 0x8Fu);
+        a64_vand16b(e, 2, 2, 6);
+        a64_vtbl1(e, 4, 0, 2);
+        if (is256) {
+            a64_vand16b(e, 3, 3, 6);
+            a64_vtbl1(e, 5, 1, 3);
+        }
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    /* ---- Blends (BLENDPS/PD/PBLENDW & BLENDVPS/VPD/PBLENDVB) ---- */
+    case ZYDIS_MNEMONIC_BLENDPS: case ZYDIS_MNEMONIC_VBLENDPS:
+    case ZYDIS_MNEMONIC_BLENDPD: case ZYDIS_MNEMONIC_VBLENDPD:
+    case ZYDIS_MNEMONIC_PBLENDW: case ZYDIS_MNEMONIC_VPBLENDW: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        int out_lo, out_hi = 1;
+        if (m == ZYDIS_MNEMONIC_PBLENDW || m == ZYDIS_MNEMONIC_VPBLENDW) {
+            out_lo = emit_blend_lane(e, 1, 8u, 0, 2, imm);
+            if (is256) out_hi = emit_blend_lane(e, 1, 8u, 1, 3, imm);
+        } else if (m == ZYDIS_MNEMONIC_BLENDPD || m == ZYDIS_MNEMONIC_VBLENDPD) {
+            out_lo = emit_blend_lane(e, 3, 2u, 0, 2, imm & 3u);
+            if (is256) out_hi = emit_blend_lane(e, 3, 2u, 1, 3, (imm >> 2) & 3u);
+        } else {
+            out_lo = emit_blend_lane(e, 2, 4u, 0, 2, imm & 0xFu);
+            if (is256) out_hi = emit_blend_lane(e, 2, 4u, 1, 3, (imm >> 4) & 0xFu);
+        }
+        emit_store_vec_dst(e, out_lo, out_hi, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_BLENDVPS: case ZYDIS_MNEMONIC_VBLENDVPS:
+    case ZYDIS_MNEMONIC_BLENDVPD: case ZYDIS_MNEMONIC_VBLENDVPD:
+    case ZYDIS_MNEMONIC_PBLENDVB: case ZYDIS_MNEMONIC_VPBLENDVB: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        const int sc = (m == ZYDIS_MNEMONIC_BLENDVPS || m == ZYDIS_MNEMONIC_VBLENDVPS) ? 2 :
+                       (m == ZYDIS_MNEMONIC_BLENDVPD || m == ZYDIS_MNEMONIC_VBLENDVPD) ? 3 : 0;
+        const int sh = (sc == 2) ? 31 : (sc == 3) ? 63 : 7;
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        if (is_vex) {
+            emit_load_vec_op(e, 4, 5, is256, &ops[3], next_rip);
+        } else {
+            a64_ldr_q_uimm(e, 4, A64_X19, xmm_off(0)); /* implicit XMM0 mask */
+        }
+        a64_vsshr_imm(e, sc, 4, 4, sh);
+        a64_vbsl16b(e, 4, 2, 0);
+        if (is256) {
+            a64_vsshr_imm(e, sc, 5, 5, sh);
+            a64_vbsl16b(e, 5, 3, 1);
+        }
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    /* ---- Dot Product (DPPS / VDPPS) ---- */
+    case ZYDIS_MNEMONIC_DPPS: case ZYDIS_MNEMONIC_VDPPS: {
+        if (!dst_is_v) return 0;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        const unsigned smask = (imm >> 4) & 0xFu;
+        const unsigned dmask = imm & 0xFu;
+        if (smask == 0u || dmask == 0u) {
+            a64_vmovi_zero(e, 4);
+            emit_store_vec_dst(e, 4, 4, is256, is_vex, dst_x);
+            return 1;
+        }
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        for (int l = 0; l < (is256 ? 2 : 1); ++l) {
+            int va = l, vb = 2 + l, vd = 4 + l;
+            a64_vfmul(e, 0, vd, va, vb);
+            for (unsigned i = 0; i < 4u; ++i) {
+                if (!((smask >> i) & 1u)) a64_vins_gp(e, 2, vd, i, A64_XZR);
+            }
+            a64_vfaddp_4s(e, vd, vd, vd);
+            a64_vfaddp_4s(e, vd, vd, vd);
+            for (unsigned i = 0; i < 4u; ++i) {
+                if (!((dmask >> i) & 1u)) a64_vins_gp(e, 2, vd, i, A64_XZR);
+            }
+        }
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    /* ---- Packed & Scalar FP Compares (CMPPS / CMPPD / CMPSS / CMPSD + VEX) ---- */
+    case ZYDIS_MNEMONIC_CMPPS: case ZYDIS_MNEMONIC_VCMPPS:
+    case ZYDIS_MNEMONIC_CMPPD: case ZYDIS_MNEMONIC_VCMPPD: {
+        if (!dst_is_v) return 0;
+        const int is_dbl = (m == ZYDIS_MNEMONIC_CMPPD || m == ZYDIS_MNEMONIC_VCMPPD);
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        emit_load_vec_op(e, 0, 1, is256, lhs, next_rip);
+        emit_load_vec_op(e, 2, 3, is256, rhs, next_rip);
+        emit_cmpfp_lane(e, is_dbl, 4, 0, 2, 6, 7, imm);
+        if (is256) emit_cmpfp_lane(e, is_dbl, 5, 1, 3, 6, 7, imm);
+        emit_store_vec_dst(e, 4, 5, is256, is_vex, dst_x);
+        return 1;
+    }
+
+    case ZYDIS_MNEMONIC_CMPSS: case ZYDIS_MNEMONIC_VCMPSS:
+    case ZYDIS_MNEMONIC_CMPSD: case ZYDIS_MNEMONIC_VCMPSD: {
+        if (!dst_is_x) return 0;
+        const int is_dbl = (m == ZYDIS_MNEMONIC_CMPSD || m == ZYDIS_MNEMONIC_VCMPSD);
+        const int sz = is_dbl ? 8 : 4;
+        const ZydisDecodedOperand *lhs = is_vex ? &ops[1] : &ops[0];
+        const ZydisDecodedOperand *rhs = is_vex ? &ops[2] : &ops[1];
+        const uint8_t imm = (uint8_t)(is_vex ? ops[3].imm.value.u : ops[2].imm.value.u);
+        emit_load_xmm_op(e, 0, is_vex ? 16 : sz, lhs, next_rip);
+        emit_load_xmm_op(e, 2, sz, rhs, next_rip);
+        emit_cmpfp_lane(e, is_dbl, 4, 0, 2, 6, 7, imm);
+        if (is_vex) {
+            if (is_dbl) a64_vins_d0(e, 0, 4);
+            else        a64_vins_s0(e, 0, 4);
+            a64_str_q_uimm(e, 0, A64_X19, xmm_off(dst_x));
+            emit_zero_ymm_upper(e, dst_x);
+        } else {
+            if (is_dbl) a64_str_d_uimm(e, 4, A64_X19, xmm_off(dst_x));
+            else        a64_str_s_uimm(e, 4, A64_X19, xmm_off(dst_x));
+        }
         return 1;
     }
 
@@ -1337,27 +2064,43 @@ static int try_emit_sse_inline(Arm64Emitter *e, const ZydisDecodedInstruction *i
     }
 
     /* ---- Scalar FP <-> Int / Float <-> Double Conversions ---- */
-    case ZYDIS_MNEMONIC_CVTSS2SD: case ZYDIS_MNEMONIC_CVTSD2SS: {
+    case ZYDIS_MNEMONIC_CVTSS2SD: case ZYDIS_MNEMONIC_CVTSD2SS:
+    case ZYDIS_MNEMONIC_VCVTSS2SD: case ZYDIS_MNEMONIC_VCVTSD2SS: {
         if (!dst_is_x) return 0;
-        if (m == ZYDIS_MNEMONIC_CVTSS2SD) {
-            emit_load_xmm_op(e, 0, 4, &ops[1], next_rip);
+        const int to_dbl = (m == ZYDIS_MNEMONIC_CVTSS2SD || m == ZYDIS_MNEMONIC_VCVTSS2SD);
+        const ZydisDecodedOperand *src_op = is_vex ? &ops[2] : &ops[1];
+        if (is_vex) emit_load_xmm_op(e, 2, 16, &ops[1], next_rip);
+        if (to_dbl) {
+            emit_load_xmm_op(e, 0, 4, src_op, next_rip);
             a64_fcvt_s_to_d(e, 0, 0);
-            a64_str_d_uimm(e, 0, A64_X19, xmm_off(dst_x));
+            if (is_vex) { a64_vins_d0(e, 2, 0); a64_str_q_uimm(e, 2, A64_X19, xmm_off(dst_x)); emit_zero_ymm_upper(e, dst_x); }
+            else        { a64_str_d_uimm(e, 0, A64_X19, xmm_off(dst_x)); }
         } else {
-            emit_load_xmm_op(e, 0, 8, &ops[1], next_rip);
+            emit_load_xmm_op(e, 0, 8, src_op, next_rip);
             a64_fcvt_d_to_s(e, 0, 0);
-            a64_str_s_uimm(e, 0, A64_X19, xmm_off(dst_x));
+            if (is_vex) { a64_vins_s0(e, 2, 0); a64_str_q_uimm(e, 2, A64_X19, xmm_off(dst_x)); emit_zero_ymm_upper(e, dst_x); }
+            else        { a64_str_s_uimm(e, 0, A64_X19, xmm_off(dst_x)); }
         }
         return 1;
     }
 
-    case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_CVTSI2SD: {
+    case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_CVTSI2SD:
+    case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD: {
         if (!dst_is_x) return 0;
-        const int is_dbl = (m == ZYDIS_MNEMONIC_CVTSI2SD);
-        emit_load_op(e, A64_X9, A64_X10, A64_X11, &ops[1], next_rip);
-        a64_scvtf(e, ops[1].size == 64, is_dbl, 0, A64_X9);
-        if (is_dbl) a64_str_d_uimm(e, 0, A64_X19, xmm_off(dst_x));
-        else        a64_str_s_uimm(e, 0, A64_X19, xmm_off(dst_x));
+        const int is_dbl = (m == ZYDIS_MNEMONIC_CVTSI2SD || m == ZYDIS_MNEMONIC_VCVTSI2SD);
+        const ZydisDecodedOperand *src_op = is_vex ? &ops[2] : &ops[1];
+        if (is_vex) emit_load_xmm_op(e, 2, 16, &ops[1], next_rip);
+        emit_load_op(e, A64_X9, A64_X10, A64_X11, src_op, next_rip);
+        a64_scvtf(e, src_op->size == 64, is_dbl, 0, A64_X9);
+        if (is_vex) {
+            if (is_dbl) a64_vins_d0(e, 2, 0);
+            else        a64_vins_s0(e, 2, 0);
+            a64_str_q_uimm(e, 2, A64_X19, xmm_off(dst_x));
+            emit_zero_ymm_upper(e, dst_x);
+        } else {
+            if (is_dbl) a64_str_d_uimm(e, 0, A64_X19, xmm_off(dst_x));
+            else        a64_str_s_uimm(e, 0, A64_X19, xmm_off(dst_x));
+        }
         return 1;
     }
 
@@ -1427,30 +2170,104 @@ static int insn_reads_flags(const ZydisDecodedInstruction *in) {
     case ZYDIS_MNEMONIC_JMP: case ZYDIS_MNEMONIC_JRCXZ: case ZYDIS_MNEMONIC_JECXZ:
     case ZYDIS_MNEMONIC_CALL: case ZYDIS_MNEMONIC_RET:
     case ZYDIS_MNEMONIC_INT3: case ZYDIS_MNEMONIC_UD2: case ZYDIS_MNEMONIC_HLT:
-    /* SSE/SSE2/VEX ops never read integer RFLAGS: */
+    /* SSE/SSE2/SSSE3/SSE4/AVX ops never read integer RFLAGS: */
     case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVUPD:
     case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVDQU: case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD:
     case ZYDIS_MNEMONIC_MOVD: case ZYDIS_MNEMONIC_MOVQ:
+    case ZYDIS_MNEMONIC_MOVNTDQ: case ZYDIS_MNEMONIC_MOVNTPS: case ZYDIS_MNEMONIC_MOVNTPD: case ZYDIS_MNEMONIC_MOVNTDQA:
+    case ZYDIS_MNEMONIC_LDDQU:
     case ZYDIS_MNEMONIC_VMOVAPS: case ZYDIS_MNEMONIC_VMOVUPS: case ZYDIS_MNEMONIC_VMOVAPD: case ZYDIS_MNEMONIC_VMOVUPD:
     case ZYDIS_MNEMONIC_VMOVDQA: case ZYDIS_MNEMONIC_VMOVDQU: case ZYDIS_MNEMONIC_VMOVSS: case ZYDIS_MNEMONIC_VMOVSD:
     case ZYDIS_MNEMONIC_VMOVD: case ZYDIS_MNEMONIC_VMOVQ:
+    case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_VMOVNTPS: case ZYDIS_MNEMONIC_VMOVNTPD: case ZYDIS_MNEMONIC_VMOVNTDQA:
+    case ZYDIS_MNEMONIC_VLDDQU:
     case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR:
     case ZYDIS_MNEMONIC_ANDPS: case ZYDIS_MNEMONIC_ANDPD: case ZYDIS_MNEMONIC_PAND:
     case ZYDIS_MNEMONIC_ORPS:  case ZYDIS_MNEMONIC_ORPD:  case ZYDIS_MNEMONIC_POR:
     case ZYDIS_MNEMONIC_ANDNPS: case ZYDIS_MNEMONIC_ANDNPD: case ZYDIS_MNEMONIC_PANDN:
+    case ZYDIS_MNEMONIC_VXORPS: case ZYDIS_MNEMONIC_VXORPD: case ZYDIS_MNEMONIC_VPXOR:
+    case ZYDIS_MNEMONIC_VANDPS: case ZYDIS_MNEMONIC_VANDPD: case ZYDIS_MNEMONIC_VPAND:
+    case ZYDIS_MNEMONIC_VORPS:  case ZYDIS_MNEMONIC_VORPD:  case ZYDIS_MNEMONIC_VPOR:
+    case ZYDIS_MNEMONIC_VANDNPS: case ZYDIS_MNEMONIC_VANDNPD: case ZYDIS_MNEMONIC_VPANDN:
     case ZYDIS_MNEMONIC_ADDSS: case ZYDIS_MNEMONIC_SUBSS: case ZYDIS_MNEMONIC_MULSS: case ZYDIS_MNEMONIC_DIVSS:
     case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_MINSS: case ZYDIS_MNEMONIC_MAXSS:
     case ZYDIS_MNEMONIC_ADDSD: case ZYDIS_MNEMONIC_SUBSD: case ZYDIS_MNEMONIC_MULSD: case ZYDIS_MNEMONIC_DIVSD:
     case ZYDIS_MNEMONIC_SQRTSD: case ZYDIS_MNEMONIC_MINSD: case ZYDIS_MNEMONIC_MAXSD:
+    case ZYDIS_MNEMONIC_VADDSS: case ZYDIS_MNEMONIC_VSUBSS: case ZYDIS_MNEMONIC_VMULSS: case ZYDIS_MNEMONIC_VDIVSS:
+    case ZYDIS_MNEMONIC_VSQRTSS: case ZYDIS_MNEMONIC_VMINSS: case ZYDIS_MNEMONIC_VMAXSS:
+    case ZYDIS_MNEMONIC_VADDSD: case ZYDIS_MNEMONIC_VSUBSD: case ZYDIS_MNEMONIC_VMULSD: case ZYDIS_MNEMONIC_VDIVSD:
+    case ZYDIS_MNEMONIC_VSQRTSD: case ZYDIS_MNEMONIC_VMINSD: case ZYDIS_MNEMONIC_VMAXSD:
     case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_MULPS: case ZYDIS_MNEMONIC_DIVPS:
     case ZYDIS_MNEMONIC_SQRTPS: case ZYDIS_MNEMONIC_MINPS: case ZYDIS_MNEMONIC_MAXPS:
+    case ZYDIS_MNEMONIC_RCPPS: case ZYDIS_MNEMONIC_RSQRTPS:
     case ZYDIS_MNEMONIC_ADDPD: case ZYDIS_MNEMONIC_SUBPD: case ZYDIS_MNEMONIC_MULPD: case ZYDIS_MNEMONIC_DIVPD:
     case ZYDIS_MNEMONIC_SQRTPD: case ZYDIS_MNEMONIC_MINPD: case ZYDIS_MNEMONIC_MAXPD:
+    case ZYDIS_MNEMONIC_VADDPS: case ZYDIS_MNEMONIC_VSUBPS: case ZYDIS_MNEMONIC_VMULPS: case ZYDIS_MNEMONIC_VDIVPS:
+    case ZYDIS_MNEMONIC_VSQRTPS: case ZYDIS_MNEMONIC_VMINPS: case ZYDIS_MNEMONIC_VMAXPS:
+    case ZYDIS_MNEMONIC_VRCPPS: case ZYDIS_MNEMONIC_VRSQRTPS:
+    case ZYDIS_MNEMONIC_VADDPD: case ZYDIS_MNEMONIC_VSUBPD: case ZYDIS_MNEMONIC_VMULPD: case ZYDIS_MNEMONIC_VDIVPD:
+    case ZYDIS_MNEMONIC_VSQRTPD: case ZYDIS_MNEMONIC_VMINPD: case ZYDIS_MNEMONIC_VMAXPD:
     case ZYDIS_MNEMONIC_UCOMISS: case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_UCOMISD: case ZYDIS_MNEMONIC_COMISD:
+    case ZYDIS_MNEMONIC_VUCOMISS: case ZYDIS_MNEMONIC_VCOMISS: case ZYDIS_MNEMONIC_VUCOMISD: case ZYDIS_MNEMONIC_VCOMISD:
+    case ZYDIS_MNEMONIC_CMPPS: case ZYDIS_MNEMONIC_VCMPPS: case ZYDIS_MNEMONIC_CMPPD: case ZYDIS_MNEMONIC_VCMPPD:
+    case ZYDIS_MNEMONIC_CMPSS: case ZYDIS_MNEMONIC_VCMPSS: case ZYDIS_MNEMONIC_CMPSD: case ZYDIS_MNEMONIC_VCMPSD:
     case ZYDIS_MNEMONIC_CVTSS2SD: case ZYDIS_MNEMONIC_CVTSD2SS: case ZYDIS_MNEMONIC_CVTSI2SS:
     case ZYDIS_MNEMONIC_CVTSI2SD: case ZYDIS_MNEMONIC_CVTTSS2SI: case ZYDIS_MNEMONIC_CVTTSD2SI:
+    case ZYDIS_MNEMONIC_VCVTSS2SD: case ZYDIS_MNEMONIC_VCVTSD2SS: case ZYDIS_MNEMONIC_VCVTSI2SS:
+    case ZYDIS_MNEMONIC_VCVTSI2SD: case ZYDIS_MNEMONIC_VCVTTSS2SI: case ZYDIS_MNEMONIC_VCVTTSD2SI:
     case ZYDIS_MNEMONIC_PADDB: case ZYDIS_MNEMONIC_PADDW: case ZYDIS_MNEMONIC_PADDD: case ZYDIS_MNEMONIC_PADDQ:
     case ZYDIS_MNEMONIC_PSUBB: case ZYDIS_MNEMONIC_PSUBW: case ZYDIS_MNEMONIC_PSUBD: case ZYDIS_MNEMONIC_PSUBQ:
+    case ZYDIS_MNEMONIC_PCMPEQB: case ZYDIS_MNEMONIC_PCMPEQW: case ZYDIS_MNEMONIC_PCMPEQD: case ZYDIS_MNEMONIC_PCMPEQQ:
+    case ZYDIS_MNEMONIC_VPADDB: case ZYDIS_MNEMONIC_VPADDW: case ZYDIS_MNEMONIC_VPADDD: case ZYDIS_MNEMONIC_VPADDQ:
+    case ZYDIS_MNEMONIC_VPSUBB: case ZYDIS_MNEMONIC_VPSUBW: case ZYDIS_MNEMONIC_VPSUBD: case ZYDIS_MNEMONIC_VPSUBQ:
+    case ZYDIS_MNEMONIC_VPCMPEQB: case ZYDIS_MNEMONIC_VPCMPEQW: case ZYDIS_MNEMONIC_VPCMPEQD: case ZYDIS_MNEMONIC_VPCMPEQQ:
+    case ZYDIS_MNEMONIC_PSLLW: case ZYDIS_MNEMONIC_VPSLLW: case ZYDIS_MNEMONIC_PSRLW: case ZYDIS_MNEMONIC_VPSRLW:
+    case ZYDIS_MNEMONIC_PSRAW: case ZYDIS_MNEMONIC_VPSRAW: case ZYDIS_MNEMONIC_PSLLD: case ZYDIS_MNEMONIC_VPSLLD:
+    case ZYDIS_MNEMONIC_PSRLD: case ZYDIS_MNEMONIC_VPSRLD: case ZYDIS_MNEMONIC_PSRAD: case ZYDIS_MNEMONIC_VPSRAD:
+    case ZYDIS_MNEMONIC_PSLLQ: case ZYDIS_MNEMONIC_VPSLLQ: case ZYDIS_MNEMONIC_PSRLQ: case ZYDIS_MNEMONIC_VPSRLQ:
+    case ZYDIS_MNEMONIC_MOVSLDUP: case ZYDIS_MNEMONIC_VMOVSLDUP:
+    case ZYDIS_MNEMONIC_MOVSHDUP: case ZYDIS_MNEMONIC_VMOVSHDUP:
+    case ZYDIS_MNEMONIC_MOVDDUP:  case ZYDIS_MNEMONIC_VMOVDDUP:
+    case ZYDIS_MNEMONIC_VBROADCASTSS: case ZYDIS_MNEMONIC_VBROADCASTSD: case ZYDIS_MNEMONIC_VBROADCASTF128:
+    case ZYDIS_MNEMONIC_VPBROADCASTB: case ZYDIS_MNEMONIC_VPBROADCASTW:
+    case ZYDIS_MNEMONIC_VPBROADCASTD: case ZYDIS_MNEMONIC_VPBROADCASTQ:
+    case ZYDIS_MNEMONIC_INSERTPS: case ZYDIS_MNEMONIC_VINSERTPS:
+    case ZYDIS_MNEMONIC_EXTRACTPS: case ZYDIS_MNEMONIC_VEXTRACTPS:
+    case ZYDIS_MNEMONIC_PINSRB: case ZYDIS_MNEMONIC_VPINSRB:
+    case ZYDIS_MNEMONIC_PINSRW: case ZYDIS_MNEMONIC_VPINSRW:
+    case ZYDIS_MNEMONIC_PINSRD: case ZYDIS_MNEMONIC_VPINSRD:
+    case ZYDIS_MNEMONIC_PINSRQ: case ZYDIS_MNEMONIC_VPINSRQ:
+    case ZYDIS_MNEMONIC_PEXTRB: case ZYDIS_MNEMONIC_VPEXTRB:
+    case ZYDIS_MNEMONIC_PEXTRW: case ZYDIS_MNEMONIC_VPEXTRW:
+    case ZYDIS_MNEMONIC_PEXTRD: case ZYDIS_MNEMONIC_VPEXTRD:
+    case ZYDIS_MNEMONIC_PEXTRQ: case ZYDIS_MNEMONIC_VPEXTRQ:
+    case ZYDIS_MNEMONIC_VINSERTF128: case ZYDIS_MNEMONIC_VEXTRACTF128:
+    case ZYDIS_MNEMONIC_PSHUFD: case ZYDIS_MNEMONIC_VPSHUFD:
+    case ZYDIS_MNEMONIC_VPERMILPS: case ZYDIS_MNEMONIC_VPERMILPD:
+    case ZYDIS_MNEMONIC_SHUFPS: case ZYDIS_MNEMONIC_VSHUFPS:
+    case ZYDIS_MNEMONIC_SHUFPD: case ZYDIS_MNEMONIC_VSHUFPD:
+    case ZYDIS_MNEMONIC_UNPCKLPS: case ZYDIS_MNEMONIC_VUNPCKLPS:
+    case ZYDIS_MNEMONIC_UNPCKHPS: case ZYDIS_MNEMONIC_VUNPCKHPS:
+    case ZYDIS_MNEMONIC_PUNPCKLDQ: case ZYDIS_MNEMONIC_VPUNPCKLDQ:
+    case ZYDIS_MNEMONIC_PUNPCKHDQ: case ZYDIS_MNEMONIC_VPUNPCKHDQ:
+    case ZYDIS_MNEMONIC_PUNPCKLBW: case ZYDIS_MNEMONIC_VPUNPCKLBW:
+    case ZYDIS_MNEMONIC_PUNPCKHBW: case ZYDIS_MNEMONIC_VPUNPCKHBW:
+    case ZYDIS_MNEMONIC_PUNPCKLWD: case ZYDIS_MNEMONIC_VPUNPCKLWD:
+    case ZYDIS_MNEMONIC_PUNPCKHWD: case ZYDIS_MNEMONIC_VPUNPCKHWD:
+    case ZYDIS_MNEMONIC_PUNPCKLQDQ: case ZYDIS_MNEMONIC_VPUNPCKLQDQ:
+    case ZYDIS_MNEMONIC_PUNPCKHQDQ: case ZYDIS_MNEMONIC_VPUNPCKHQDQ:
+    case ZYDIS_MNEMONIC_UNPCKLPD: case ZYDIS_MNEMONIC_VUNPCKLPD:
+    case ZYDIS_MNEMONIC_UNPCKHPD: case ZYDIS_MNEMONIC_VUNPCKHPD:
+    case ZYDIS_MNEMONIC_MOVLHPS: case ZYDIS_MNEMONIC_VMOVLHPS:
+    case ZYDIS_MNEMONIC_MOVHLPS: case ZYDIS_MNEMONIC_VMOVHLPS:
+    case ZYDIS_MNEMONIC_PSHUFB: case ZYDIS_MNEMONIC_VPSHUFB:
+    case ZYDIS_MNEMONIC_BLENDPS: case ZYDIS_MNEMONIC_VBLENDPS:
+    case ZYDIS_MNEMONIC_BLENDPD: case ZYDIS_MNEMONIC_VBLENDPD:
+    case ZYDIS_MNEMONIC_PBLENDW: case ZYDIS_MNEMONIC_VPBLENDW:
+    case ZYDIS_MNEMONIC_BLENDVPS: case ZYDIS_MNEMONIC_VBLENDVPS:
+    case ZYDIS_MNEMONIC_BLENDVPD: case ZYDIS_MNEMONIC_VBLENDVPD:
+    case ZYDIS_MNEMONIC_PBLENDVB: case ZYDIS_MNEMONIC_VPBLENDVB:
+    case ZYDIS_MNEMONIC_DPPS: case ZYDIS_MNEMONIC_VDPPS:
         return 0;
     default:
         return 1; /* Conservative for unknown slow_op */
@@ -1529,6 +2346,13 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
     int decode_failed = 0;
 
     while (count < JIT_MAX_BLOCK_INSNS) {
+        if (count > 0 && g_jit.pre_hook_count > 0) {
+            int hit_hook = 0;
+            for (uint32_t hi = 0; hi < g_jit.pre_hook_count; ++hi) {
+                if (g_jit.pre_hooks[hi].guest_rip == rip) { hit_hook = 1; break; }
+            }
+            if (hit_hook) break;
+        }
         DecodedInsn *di = &blk[count];
         ZyanStatus st = ZydisDecoderDecodeFull(&g_jit.decoder, (const void *)(uintptr_t)rip, 15,
                                                &di->insn, di->ops);
@@ -1571,8 +2395,10 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
 
     /* 3. Reserve space in 128 MiB MAP_JIT cache */
     g_jit.code_used = (g_jit.code_used + 15u) & ~(size_t)15u;
-    if (g_jit.code_used + 65536u > g_jit.code_cap) {
-        memset(g_jit.blocks, 0, JIT_BLOCK_TABLE_SIZE * sizeof(JitBlock));
+    if (g_jit.code_used + 65536u > g_jit.code_cap ||
+        g_jit.slow_used + 256u >= g_jit.slow_cap ||
+        g_jit.link_used + 256u >= g_jit.link_cap) {
+        memset(g_jit.blocks, 0, g_jit.block_table_size * sizeof(JitBlock));
         g_jit.code_used = 0;
         g_jit.slow_used = 0;
         g_jit.link_used = 0;
@@ -1590,6 +2416,16 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
     pthread_jit_write_protect_np(0);
 
     /* NO prologue! X19=cpu, X20..X26=pinned GPRs, X27=_jit_exit_to_c, X28=fast_cache */
+    for (uint32_t hi = 0; hi < g_jit.pre_hook_count; ++hi) {
+        if (g_jit.pre_hooks[hi].guest_rip == start_rip) {
+            emit_sync_pinned_out(&em);
+            a64_mov_reg(&em, 1, A64_X0, A64_X19);
+            a64_mov_imm64(&em, A64_X1, (uint64_t)(uintptr_t)g_jit.pre_hooks[hi].user_data);
+            a64_call_abs(&em, (uintptr_t)g_jit.pre_hooks[hi].fn);
+            emit_sync_pinned_in(&em);
+        }
+    }
+
     int block_ended = 0;
 
     for (uint32_t bi = 0; bi < count; ++bi) {
@@ -2346,7 +3182,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
     uint32_t h = jit_hash_rip(start_rip);
     JitBlockFn fn = (JitBlockFn)(uintptr_t)code_start;
     for (uint32_t probe = 0; probe < 256; ++probe) {
-        JitBlock *slot = &g_jit.blocks[(h + probe) & JIT_BLOCK_TABLE_MASK];
+        JitBlock *slot = &g_jit.blocks[(h + probe) & g_jit.block_table_mask];
         if (slot->guest_rip == 0 || slot->guest_rip == start_rip) {
             slot->code        = fn;
             slot->guest_bytes = (uint32_t)(rip - start_rip);
@@ -2593,7 +3429,7 @@ void guest_cpu_dump_fault(uintptr_t arm64_pc, const uint64_t arm64_x[29], void *
     const JitBlock *found = NULL;
     if (g_jit.code_base && arm64_pc >= (uintptr_t)g_jit.code_base &&
         arm64_pc < (uintptr_t)(g_jit.code_base + g_jit.code_cap)) {
-        for (uint32_t i = 0; i < JIT_BLOCK_TABLE_SIZE; ++i) {
+        for (uint32_t i = 0; i < g_jit.block_table_size; ++i) {
             const JitBlock *b = &g_jit.blocks[i];
             if (!b->guest_rip || !b->code) continue;
             uintptr_t s_pc = (uintptr_t)b->code;
@@ -2662,6 +3498,21 @@ void guest_cpu_dump_fault(uintptr_t arm64_pc, const uint64_t arm64_x[29], void *
                 (unsigned long long)cpu->fs_base, (unsigned long long)cpu->gs_base);
     }
     fflush(stderr);
+}
+
+int guest_cpu_add_pre_hook(uintptr_t guest_rip, GuestPreHookFn fn, void *user_data) {
+    if (!guest_rip || !fn) return -1;
+    pthread_mutex_lock(&g_jit.compile_lock);
+    if (g_jit.pre_hook_count >= JIT_MAX_PRE_HOOKS) {
+        pthread_mutex_unlock(&g_jit.compile_lock);
+        return -1;
+    }
+    JitPreHook *h = &g_jit.pre_hooks[g_jit.pre_hook_count++];
+    h->guest_rip = guest_rip;
+    h->fn = fn;
+    h->user_data = user_data;
+    pthread_mutex_unlock(&g_jit.compile_lock);
+    return 0;
 }
 
 void guest_cpu_report(FILE *out) {

@@ -68,7 +68,7 @@ struct ControlsSectionView: View {
                     Spacer()
                     Slider(
                         value: Binding(
-                            get: { store.launcherIni.double("pad_deadzone", default: 0.12) },
+                            get: { store.launcherIni.double("pad_deadzone", default: 0.06) },
                             set: {
                                 store.launcherIni.set("pad_deadzone", String(format: "%.2f", $0))
                                 store.saveLauncherIni()
@@ -78,7 +78,7 @@ struct ControlsSectionView: View {
                         step: 0.01
                     )
                     .frame(width: 200)
-                    Text(String(format: "%.0f%%", store.launcherIni.double("pad_deadzone", default: 0.12) * 100))
+                    Text(String(format: "%.0f%%", store.launcherIni.double("pad_deadzone", default: 0.06) * 100))
                         .font(.caption.monospacedDigit())
                         .frame(width: 44, alignment: .trailing)
                 }
@@ -110,6 +110,17 @@ struct ControlsSectionView: View {
                         store.saveLauncherIni()
                     }
                 ))
+
+                Toggle("Controller Vibration (Rumble)", isOn: Binding(
+                    get: { store.launcherIni.bool("pad_rumble", default: true) },
+                    set: {
+                        store.launcherIni.setBool("pad_rumble", $0)
+                        store.saveLauncherIni()
+                    }
+                ))
+                Text("Dispatched asynchronously with rate-limiting to prevent DualSense Bluetooth input lag; turn off to eliminate rumble HID traffic completely.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Keyboard & Overlay Shortcuts") {
@@ -126,8 +137,11 @@ struct ControlsSectionView: View {
 
 struct SavesSectionView: View {
     @Bindable var store: LauncherStore
+    @State private var pendingCloudRestore: CloudSaveVersion?
 
     var body: some View {
+        let cleanHost = RyuNetPortal.cleanHost(store.effectiveOnlineServer)
+
         Form {
             Section {
                 HStack(spacing: 10) {
@@ -162,6 +176,102 @@ struct SavesSectionView: View {
                 Text("Save Actions (\(store.activeTitleID))")
             } footer: {
                 Text("Supports decrypted PS4 saves exported by Apollo Save Tool / Save Wizard (containing sce_sys/param.sfo) as well as CTR-NitroFueled-PC user/savedata folders.")
+            }
+
+            Section {
+                if store.onlineNicknameValidation.isValid {
+                    HStack(spacing: 10) {
+                        Button {
+                            store.refreshCloudSaves()
+                        } label: {
+                            if store.isLoadingCloudSaves {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Loading…")
+                                }
+                            } else {
+                                Label(
+                                    store.cloudSavesLoaded ? "Refresh Cloud Saves" : "Load Cloud Saves",
+                                    systemImage: "icloud.and.arrow.down"
+                                )
+                            }
+                        }
+                        .disabled(store.isLoadingCloudSaves || store.isSyncingCloudSave)
+
+                        Button {
+                            store.uploadCloudSaveNow()
+                        } label: {
+                            if store.isSyncingCloudSave {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Syncing…")
+                                }
+                            } else {
+                                Label("Upload Current Save", systemImage: "icloud.and.arrow.up")
+                            }
+                        }
+                        .disabled(store.isSyncingCloudSave || store.isGameRunning || store.saveSlots.isEmpty)
+
+                        Spacer()
+
+                        Toggle("Auto-Sync", isOn: Binding(
+                            get: { store.isCloudSyncEnabled },
+                            set: { store.setCloudSyncEnabled($0) }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .help("Automatically sync trophies before/after online play and upload changed saves on exit")
+                    }
+
+                    if !store.cloudSaveStatus.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: store.cloudSaveError ? "exclamationmark.triangle.fill" : "info.circle")
+                                .foregroundStyle(store.cloudSaveError ? Color.orange : Color.secondary)
+                            Text(store.cloudSaveStatus)
+                                .font(.caption)
+                                .foregroundStyle(store.cloudSaveError ? Color.orange : Color.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    ForEach(store.cloudSaves) { version in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(version.regionLabel) • \(version.formattedDate)")
+                                    .font(.body.weight(.medium))
+                                Text("Version #\(version.id) • \(version.formattedSize)\(version.source.isEmpty ? "" : " • \(version.source)")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Bring to This Mac…") {
+                                pendingCloudRestore = version
+                            }
+                            .controlSize(.small)
+                            .disabled(store.isSyncingCloudSave || store.isGameRunning)
+                        }
+                    }
+                } else {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sign in to \(cleanHost) to sync saves and trophies across devices.")
+                                .font(.callout)
+                            Text("After playing online, your last 5 save versions are stored on your OCTR account.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Open Online Tab") {
+                            store.selectedSection = .online
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } header: {
+                Text("OCTR Cloud Saves (\(cleanHost))")
+            } footer: {
+                Text("Restoring a cloud save automatically backs up your current local save to user/cloud/backup-<TitleID>.zip first.")
             }
 
             Section("Active Save Slots") {
@@ -225,6 +335,24 @@ struct SavesSectionView: View {
             }
         }
         .formStyle(.grouped)
+        .alert(
+            "Restore Cloud Save?",
+            isPresented: Binding(
+                get: { pendingCloudRestore != nil },
+                set: { if !$0 { pendingCloudRestore = nil } }
+            ),
+            presenting: pendingCloudRestore
+        ) { version in
+            Button("Restore", role: .destructive) {
+                store.restoreCloudSave(version)
+                pendingCloudRestore = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingCloudRestore = nil
+            }
+        } message: { version in
+            Text("This will replace your local save for \(version.regionLabel) with cloud version #\(version.id) (\(version.formattedDate)). Your current local save will be backed up to user/cloud/backup-\(version.title.isEmpty ? store.activeTitleID : version.title).zip first.")
+        }
     }
 }
 
@@ -359,6 +487,12 @@ struct MacEngineBuildView: View {
                     "Host OS",
                     value: "macOS \(store.envStatus.macOSVersionString) (\(store.envStatus.isSupportedNativeHost ? "Apple Silicon arm64 — Native" : "Unsupported — Requires Native Apple Silicon"))"
                 )
+                LabeledContent(
+                    "Unified Memory",
+                    value: store.envStatus.physicalMemoryGB > 0
+                        ? "\(store.envStatus.physicalMemoryGB) GB (\(store.isEffectiveLowMemoryMode ? "Low-Memory Mode Active" : "Standard Mode"))"
+                        : "Unknown"
+                )
                 LabeledContent("CPU Execution Backend", value: "Native Apple Silicon (arm64 MAP_JIT — Zero Rosetta 2)")
                 LabeledContent(
                     "sacredfire Runtime (Native arm64)",
@@ -395,6 +529,33 @@ struct MacEngineBuildView: View {
 
             if store.envStatus.hasBuildSources {
                 Section {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("OCTR Content Key File (Optional — SACREDFIRE_CONTENT_KEY_FILE)")
+                                .font(.callout.weight(.medium))
+                            Text(store.hasConfiguredContentKeyFile
+                                 ? store.contentKeyFilePath
+                                 : "Not set — unencrypted custom tracks work without a key; select a key file before building to enable OCTRENC1 server tracks.")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(store.hasConfiguredContentKeyFile ? .primary : .secondary)
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+                        }
+                        Spacer()
+                        Button("Choose Key…") {
+                            store.chooseContentKeyFile()
+                        }
+                        .controlSize(.small)
+                        .disabled(store.isBuildingEngine || store.isGameRunning)
+                        if !store.contentKeyFilePath.isEmpty {
+                            Button("Clear") {
+                                store.clearContentKeyFile()
+                            }
+                            .controlSize(.small)
+                            .disabled(store.isBuildingEngine || store.isGameRunning)
+                        }
+                    }
+
                     HStack(spacing: 12) {
                         Button {
                             store.buildMacRuntime(installDepsFirst: false)

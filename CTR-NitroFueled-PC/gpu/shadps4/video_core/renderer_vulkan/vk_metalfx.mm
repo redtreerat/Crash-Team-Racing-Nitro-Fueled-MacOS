@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 #include <vulkan/vulkan_metal.h>
 
@@ -523,6 +524,7 @@ void MetalFxUpscaler::Destroy() {
         return;
     }
     @autoreleasepool {
+        std::scoped_lock metal_lock{Scheduler::submit_mutex};
         impl->ReleaseScalerAndBuffers(instance.GetDevice());
         impl->DestroyGpuSync(instance.GetDevice());
     }
@@ -548,6 +550,7 @@ bool MetalFxUpscaler::Upscale(Scheduler& scheduler, const DispatchParams& params
             impl->vk_format != params.format;
         if (need_reconfig) {
             scheduler.Finish();
+            std::scoped_lock metal_lock{Scheduler::submit_mutex};
             if (!impl->Configure(instance, params.mode, params.render_width, params.render_height,
                                  params.output_width, params.output_height, params.format,
                                  problem)) {
@@ -705,8 +708,14 @@ bool MetalFxUpscaler::Upscale(Scheduler& scheduler, const DispatchParams& params
         }
 
         // 2. Run MetalFX directly on the Apple Silicon GPU.
-        id<MTLCommandBuffer> mcb = [impl->queue commandBuffer];
-        if (!mcb) {
+        // Hold Scheduler::submit_mutex across Metal command encoding & commit so Apple AGX/IOGPU
+        // never races on IOGPUResourceListReset with SwapThread/KosmicKrisp, and release it before
+        // [mcb waitUntilCompleted].
+        id<MTLCommandBuffer> mcb = nil;
+        {
+            std::scoped_lock metal_encode_lock{Scheduler::submit_mutex};
+            mcb = [impl->queue commandBuffer];
+            if (!mcb) {
             if (gpu_sync) {
                 // Nothing will signal metal_done_value: drop it so later waits stop at the
                 // value Vulkan signals, and leave the timeline to Vulkan (it must only grow).
@@ -808,6 +817,10 @@ bool MetalFxUpscaler::Upscale(Scheduler& scheduler, const DispatchParams& params
             [mcb commit];
         } else {
             [mcb commit];
+        }
+        } // Release Scheduler::submit_mutex before waiting on the GPU.
+
+        if (!gpu_sync) {
             [mcb waitUntilCompleted];
             if (mcb.status != MTLCommandBufferStatusCompleted) {
                 problem = mcb.error ? mcb.error.localizedDescription.UTF8String

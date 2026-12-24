@@ -105,6 +105,10 @@ uintptr_t runtime_file_resolve(const char *name);
 uintptr_t runtime_services_resolve(const char *name);
 /* OCTR / RyuNET online play hooks */
 void runtime_np_set_title(const char *title_id);
+void runtime_install_custo_guard(uint8_t *image, size_t size);
+int runtime_save_inventory_start(unsigned char *image, size_t size);
+int runtime_save_inventory_merge(void);
+int runtime_content_crypt_key_ready(void);
 void runtime_party_server_init(void);
 int runtime_party_server_enabled(void);
 int runtime_party_server_create(const char *sid);

@@ -10,6 +10,7 @@ again (BB_RESTART_EXIT_CODE); `--after PID` (the older BB_RESTART_COMMAND way) w
 previous process to end first.
 Works from the MSYS2 CLANG64 Python, a python.org Python, or macOS Python 3.
 """
+import collections
 import ctypes
 import hashlib
 import hmac
@@ -33,11 +34,118 @@ IS_WINDOWS = sys.platform == 'win32'
 IS_MACOS = sys.platform == 'darwin'
 
 
+_LOG_LOCK = threading.Lock()
+_STDOUT_LOCK = threading.Condition()
+_STDOUT_QUEUE = collections.deque()
+_STDOUT_QUEUED_BYTES = 0
+_STDOUT_MAX_BYTES = 256 * 1024
+_STDOUT_DROPPED = 0
+_STDOUT_BROKEN = False
+_STDOUT_THREAD = None
+_STDOUT_IN_FLIGHT = False
+
+
+def _stdout_worker():
+    global _STDOUT_QUEUED_BYTES, _STDOUT_DROPPED, _STDOUT_BROKEN, _STDOUT_IN_FLIGHT
+    while True:
+        with _STDOUT_LOCK:
+            while not _STDOUT_QUEUE and not _STDOUT_BROKEN:
+                _STDOUT_LOCK.wait()
+            if _STDOUT_BROKEN:
+                _STDOUT_QUEUE.clear()
+                _STDOUT_QUEUED_BYTES = 0
+                _STDOUT_LOCK.notify_all()
+                return
+            dropped = _STDOUT_DROPPED
+            _STDOUT_DROPPED = 0
+            chunks = list(_STDOUT_QUEUE)
+            _STDOUT_QUEUE.clear()
+            _STDOUT_QUEUED_BYTES = 0
+            _STDOUT_IN_FLIGHT = True
+        payload = ''.join(chunks)
+        if dropped:
+            payload = (f'[run.py] stdout pipe stalled; skipped {dropped} console chunk(s) '
+                       '(full output is in the log file)\n') + payload
+        try:
+            try:
+                stdout_fd = sys.stdout.fileno()
+            except (AttributeError, OSError, ValueError):
+                stdout_fd = None
+            if stdout_fd is not None:
+                # Write directly to the underlying fd so a stalled pipe never holds sys.stdout's
+                # BufferedWriter lock across interpreter shutdown.
+                raw = payload.encode('utf-8', errors='replace')
+                view = memoryview(raw)
+                written = 0
+                while written < len(raw):
+                    n = os.write(stdout_fd, view[written:])
+                    if n <= 0:
+                        raise BrokenPipeError('stdout closed')
+                    written += n
+            else:
+                sys.stdout.write(payload)
+                sys.stdout.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            with _STDOUT_LOCK:
+                _STDOUT_BROKEN = True
+                _STDOUT_IN_FLIGHT = False
+                _STDOUT_QUEUE.clear()
+                _STDOUT_QUEUED_BYTES = 0
+                _STDOUT_LOCK.notify_all()
+            return
+        with _STDOUT_LOCK:
+            _STDOUT_IN_FLIGHT = False
+            if not _STDOUT_QUEUE:
+                _STDOUT_LOCK.notify_all()
+
+
+def _enqueue_stdout(text):
+    global _STDOUT_QUEUED_BYTES, _STDOUT_DROPPED, _STDOUT_THREAD
+    if not text:
+        return
+    with _STDOUT_LOCK:
+        if _STDOUT_BROKEN:
+            return
+        if _STDOUT_THREAD is None or not _STDOUT_THREAD.is_alive():
+            _STDOUT_THREAD = threading.Thread(target=_stdout_worker, name='stdout-mirror', daemon=True)
+            _STDOUT_THREAD.start()
+        size = len(text)
+        while _STDOUT_QUEUE and _STDOUT_QUEUED_BYTES + size > _STDOUT_MAX_BYTES:
+            old = _STDOUT_QUEUE.popleft()
+            _STDOUT_QUEUED_BYTES -= len(old)
+            _STDOUT_DROPPED += 1
+        if size > _STDOUT_MAX_BYTES:
+            text = text[-_STDOUT_MAX_BYTES:]
+            size = len(text)
+            _STDOUT_DROPPED += 1
+        _STDOUT_QUEUE.append(text)
+        _STDOUT_QUEUED_BYTES += size
+        _STDOUT_LOCK.notify()
+
+
+def flush_stdout(timeout=1.0):
+    deadline = time.monotonic() + timeout
+    with _STDOUT_LOCK:
+        while (_STDOUT_QUEUE or _STDOUT_IN_FLIGHT) and not _STDOUT_BROKEN:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _STDOUT_LOCK.wait(remaining)
+
+
 def fail(message, code=1):
-    print(message, file=sys.stderr)
-    if LOG:
-        LOG.write(message + '\n')
-        LOG.flush()
+    with _LOG_LOCK:
+        if LOG:
+            try:
+                LOG.write(message + '\n')
+                LOG.flush()
+            except OSError:
+                pass
+    flush_stdout(timeout=0.5)
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except OSError:
+        pass
     sys.exit(code)
 
 
@@ -83,25 +191,33 @@ def isa_rewrite_wanted(missing, env):
 
 
 def emit(text):
-    sys.stdout.write(text)
-    sys.stdout.flush()
-    if LOG:
-        LOG.write(text)
-        LOG.flush()
+    if not text:
+        return
+    # Write to the disk log first and forward to stdout asynchronously so a stalled parent pipe
+    # (e.g., macOS App Nap on a launcher window while the game is fullscreen) can never block
+    # pump() and back-pressure sacredfire into a stdout write deadlock.
+    with _LOG_LOCK:
+        if LOG:
+            try:
+                LOG.write(text)
+                LOG.flush()
+            except OSError:
+                pass
+    _enqueue_stdout(text)
 
 
 def say(message):
     emit(message + '\n')
 
 
-def run_python(script, *args, capture=False, check=True):
+def run_python(script, *args, capture=False, check=True, env=None):
     # -B: never write __pycache__ into read-only/signed .app bundles.
     # -X utf8: the embeddable Python of the portable package ignores PYTHONUTF8, and the scripts
     # print the game's title (with its trademark sign) to a pipe.
     command = [sys.executable, '-B', '-X', 'utf8', str(PORT / script), *map(str, args)]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=None if capture else subprocess.STDOUT, text=True,
-                            encoding='utf-8', errors='replace', creationflags=no_console())
+                            encoding='utf-8', errors='replace', env=env, creationflags=no_console())
     if not capture and result.stdout:
         emit(result.stdout)
     if check and result.returncode:
@@ -274,7 +390,7 @@ uw_shaders = uw_shaders_native
 # RyuNET online play (ported from Ryu7w7/OCTR-NitroFueled-PC): connects to octr.ryu7w7.xyz
 # (or a custom RyuNET server), registers/proves the player's nickname key, syncs clock offset
 # and server settings, and writes host_overrides.json for the C runtime.
-OCTR_CLIENT_VERSION = '0.9.7'
+OCTR_CLIENT_VERSION = '0.9.9'
 RESERVED_NICKS = {'ryupc', 'ryunet', 'player', 'jugador', 'guest'}
 OFFLINE_NAME = 'Player'
 SERVER_CLOCK_OFFSET = 0
@@ -612,6 +728,12 @@ def server_settings(host, port, session=None):
 
 
 def setup_online(env, config, data):
+    # Item-box rules come exclusively from the server when online.
+    env.pop('BB_ITEM_RULES', None)
+    env.pop('BB_ITEM_RULES_SERVER_ID', None)
+    env.pop('BB_ITEM_RULES_ID', None)
+    env['BB_PUBLIC_ITEMLESS'] = '0'
+
     ini_values = {}
     try:
         for line in Path(config).read_text(encoding='utf-8', errors='replace').splitlines():
@@ -662,6 +784,8 @@ def setup_online(env, config, data):
 
     with ryunet_session.Session() as session:
         announced = server_settings(host, auth_port, session=session)
+        if announced.get('itemless_matchmaking') == 1:
+            env['BB_PUBLIC_ITEMLESS'] = '1'
         if SERVER_CLOCK_OFFSET:
             env['BB_ONLINE_CLOCK_OFFSET'] = str(SERVER_CLOCK_OFFSET)
             if abs(SERVER_CLOCK_OFFSET) > 60:
@@ -700,9 +824,43 @@ def setup_online(env, config, data):
         if val:
             env[env_k] = val
 
+    # Live server event announcements from /ryunet/theme:
+    # - theme: default | halloween | golden | christmas
+    # - hidden_objects: 0 none | 1 Spooky ghosts | 2 Golden Wumpa
+    # - golden_odds: [p1, p2, p3]
+    # - end_race_timeout: seconds (10..120)
+    # - items + items_id: server item-box rules preset
+    theme = announced.get('theme')
+    if not env.get('BB_THEME') and theme in ('default', 'halloween', 'golden', 'christmas'):
+        env['BB_THEME'] = theme
+        if theme != 'default':
+            say(f'Season theme from the server: {theme}')
+    hidden = announced.get('hidden_objects')
+    if not env.get('BB_HIDDEN_OBJECTS') and isinstance(hidden, int) and not isinstance(hidden, bool) and 0 <= hidden <= 2:
+        env['BB_HIDDEN_OBJECTS'] = str(hidden)
+    odds = announced.get('golden_odds')
+    if not env.get('BB_GOLDEN_ODDS') and isinstance(odds, list) and len(odds) == 3 and \
+            all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 for v in odds):
+        env['BB_GOLDEN_ODDS'] = ','.join(str(float(v)) for v in odds)
+    end_race = announced.get('end_race_timeout')
+    if not env.get('BB_END_RACE_TIMEOUT') and isinstance(end_race, (int, float)) and 10 <= end_race <= 120:
+        env['BB_END_RACE_TIMEOUT'] = str(end_race)
+        say(f'Online race end countdown from the server: {end_race} s')
+
+    items = announced.get('items')
     items_id = announced.get('items_id')
-    if isinstance(items_id, str) and items_id.isalnum():
-        env.setdefault('BB_ITEM_RULES_ID', items_id)
+    env['BB_ITEM_RULES_SERVER_ID'] = items_id if isinstance(items_id, str) and items_id.isalnum() else ''
+    if not (isinstance(items, dict) and items) and env['BB_ITEM_RULES_SERVER_ID']:
+        env['BB_ITEM_RULES_SERVER_ID'] = 'none'
+    if isinstance(items, dict) and items:
+        rules_file = Path(data) / 'out' / 'item_rules' / 'server.json'
+        try:
+            rules_file.parent.mkdir(parents=True, exist_ok=True)
+            rules_file.write_text(json.dumps(items, sort_keys=True), encoding='utf-8')
+            env['BB_ITEM_RULES'] = str(rules_file)
+            say(f'Item rules from the server: {items.get("name") or "custom"}')
+        except OSError as error:
+            say(f'Item rules: could not save server rules ({error})')
 
     overrides_file = Path(data) / 'host_overrides.json'
     overrides = {
@@ -730,10 +888,253 @@ def setup_online(env, config, data):
     say(f'RyuNET Online active -> server {host}:{auth_port}, user {name} (client octr/{env["BB_OCTR_VERSION"]})')
 
 
+def detect_mac_physical_ram_gb():
+    """Return macOS unified memory size in GiB, or 0 on non-macOS / error."""
+    if sys.platform != 'darwin':
+        return 0
+    try:
+        out = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'hw.memsize'],
+                                      stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+        return int(out) // (1024 ** 3)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def apply_memory_profile(env, config):
+    """Tune JIT, Vulkan staging/arenas, VMA heaps, and texture GC for 8 GB Apple Silicon Macs."""
+    ram_gb = detect_mac_physical_ram_gb()
+    profile = (ini_value(config, 'memory_profile') or 'auto').strip().lower()
+    explicit = env.get('BB_LOW_MEMORY')
+    if explicit in ('0', '1'):
+        low_mem = (explicit == '1')
+    elif profile in ('low', 'low_memory', '8gb'):
+        low_mem = True
+    elif profile in ('standard', 'high', 'normal'):
+        low_mem = False
+    else:
+        low_mem = (sys.platform == 'darwin' and 0 < ram_gb <= 10)
+
+    if low_mem:
+        env['BB_LOW_MEMORY'] = '1'
+        env.setdefault('BB_JIT_CODE_MB', '128')
+        env.setdefault('BB_VMA_BLOCK_MB', '16')
+        env.setdefault('BB_STAGING_KEEP_MB', '64')
+        env.setdefault('BB_STREAM_BUFFER_MB', '48')
+        env.setdefault('BB_ARENA_PAGE_MB', '32')
+        env.setdefault('BB_TEXTURE_BUDGET_MB', '896')
+        env.setdefault('BB_GC_IDLE_SECONDS', '8')
+        env.setdefault('BB_GC_PRESSURE_IDLE_SECONDS', '2')
+        env.setdefault('BB_GPU_WRITE_TWINS_MAX', '8192')
+        env.setdefault('BB_PREUPLOAD', '0')
+        ram_note = f'{ram_gb} GB Mac' if ram_gb else 'low-memory mode'
+        say(f'Memory profile: Low Memory (8 GB optimization active for {ram_note} — 32 MiB arenas, 896 MiB texture budget, 64 MiB staging, 128 MiB JIT)')
+    elif sys.platform == 'darwin':
+        env.setdefault('BB_VMA_BLOCK_MB', '32')
+        env.setdefault('BB_STAGING_KEEP_MB', '256')
+        env.setdefault('BB_ARENA_PAGE_MB', '64')
+        if ram_gb:
+            say(f'Memory profile: Standard ({ram_gb} GB unified memory — 64 MiB arenas, 256 MiB staging)')
+
+
+def prepare_online_content(game, out, data, config, env, title_id, app_version, key_ready):
+    """Prepare OCTR built-in content pack, custom/server tracks, 40-track online voting playlist,
+    seasonal title art, Golden Wumpa odds, and server item-box rules without mutating the PS4 dump.
+    """
+    scripts_dir = str(PORT / 'scripts')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    import archive_patch
+    import builtin_content
+    import golden_odds
+    import item_rules
+    import mod_file_paths
+    import online_playlist
+    import season_art
+    import track_content
+
+    content_dir = Path(env['BB_CONTENT_DIR'])
+
+    # 1. Built-in OCTR content pack (Hatsune Miku + Tacho's Grand Prix pack): file map first so
+    # subsequent archive builders see any extra updateN.pak files.
+    env.pop('BB_MOD_FILE_MAP', None)
+    env.pop('BB_MOD_SOURCE_GAME', None)
+    env.pop('BB_MOD_ARCHIVE_PLAN', None)
+    pack = None
+    try:
+        pack = builtin_content.load_pack(data, title_id, env, log=say)
+        if pack:
+            file_map_path, plan_path = builtin_content.prepare_file_map(pack, out, log=say)
+            if file_map_path:
+                env['BB_MOD_FILE_MAP'] = str(file_map_path)
+                env['BB_MOD_SOURCE_GAME'] = str(game)
+            if plan_path:
+                env['BB_MOD_ARCHIVE_PLAN'] = str(plan_path)
+    except (OSError, ValueError, KeyError) as error:
+        say(f'Built-in content: skipped ({error})')
+        pack = None
+    mod_file_paths.configure(env)
+
+    # 2. Server-synced tracks: sync automatically only when the OCTRENC1 content key is built in;
+    # open-source builds gracefully skip encrypted server tracks and load any unencrypted local tracks.
+    if key_ready and env.get('BB_ONLINE') == '1':
+        try:
+            track_content.sync(config, content_dir, log=say)
+        except (track_content.RequiredContent, OSError, ValueError, KeyError) as error:
+            say(f'Server tracks sync: {error}')
+
+    # 3. Readable custom tracks (unencrypted tracks, plus encrypted tracks if key_ready).
+    env.pop('BB_GRAPHICS_TAB_ARCHIVE', None)
+    env.pop('BB_GRAPHICS_TAB_SLOT', None)
+    env.pop('BB_CONTENT_FILES', None)
+    env.pop('BB_CONTENT_REQUIRED', None)
+    if 'BB_DISABLED_TRACKS' not in env:
+        disabled_cfg = ini_value(config, 'disabled_tracks')
+        if disabled_cfg:
+            env['BB_DISABLED_TRACKS'] = disabled_cfg
+    os.environ['BB_CONTENT_DIR'] = str(content_dir)
+    os.environ['BB_CONTENT_KEY_READY'] = '1' if key_ready else '0'
+    if env.get('BB_DISABLED_TRACKS'):
+        os.environ['BB_DISABLED_TRACKS'] = env['BB_DISABLED_TRACKS']
+    else:
+        os.environ.pop('BB_DISABLED_TRACKS', None)
+    disabled_ids = track_content.disabled_track_ids(config)
+    readable = track_content.readable_packages(content_dir, key_ready=key_ready, log=say,
+                                               disabled=disabled_ids)
+    if readable and title_id in ('CUSA13795', 'CUSA14876') and app_version == '01.21':
+        result = run_python('scripts/graphics_tab.py', game, '--out', out, '--settings', config,
+                            capture=True, check=False, env=env)
+        for line in result.stdout.splitlines():
+            name, sep, value = line.partition('=')
+            if sep and re.fullmatch(r'archives/update[0-9]+\.pak', name):
+                env['BB_GRAPHICS_TAB_ARCHIVE'] = value.strip()
+                env['BB_GRAPHICS_TAB_SLOT'] = name.partition('/')[2]
+            elif line.strip():
+                say(line.strip())
+        if result.returncode:
+            say(f'Custom tracks archive: skipped (graphics_tab.py exited {result.returncode})')
+        content_files = [(r.as_posix(), str(s))
+                         for r, s in track_content.level_archives(content_dir, key_ready=key_ready,
+                                                                  disabled=disabled_ids)]
+        if content_files and env.get('BB_GRAPHICS_TAB_ARCHIVE'):
+            env['BB_CONTENT_FILES'] = '|'.join(f'{r}={s}' for r, s in content_files if '|' not in r + s)
+            env['BB_CONTENT_REQUIRED'] = '1'
+            # Official encrypted tracks and approved digests keep public matchmaking clean;
+            # custom unofficial tracks mark the session as modified (private rooms & offline work).
+            approved_digests = {
+                'archives/t929_neo_bowser_city.pak': '63176e1e3fe8553003693cd9b21d3f896bc3963de345a30038d3d66024d7e444',
+                'archives/octane_ui_race_select_neo_bowser_city.bk2': 'c8a126e96573c01489508600b40aa2319765e277be40750e5c577eed25f0f22f',
+            }
+            unofficial = []
+            for rel_p, src_p in content_files:
+                src_path = Path(src_p)
+                if archive_patch.encrypted(src_path):
+                    continue
+                want_sha = approved_digests.get(rel_p.lower())
+                if not want_sha or track_content.file_sha(src_path) != want_sha:
+                    unofficial.append(rel_p)
+            if unofficial:
+                env['BB_ONLINE_CONTENT'] = 'modified'
+                say(f'Custom tracks: mounted {len(readable)} package(s) in {env["BB_GRAPHICS_TAB_SLOT"]} (custom track session: private rooms & offline)')
+            else:
+                say(f'Custom tracks: mounted {len(readable)} package(s) in {env["BB_GRAPHICS_TAB_SLOT"]}')
+
+    # 4. Full 40-track online voting playlist (adds post-Spooky GP tracks + readable custom tracks).
+    env.pop('BB_ARCHIVE_PATCHES', None)
+    base_patches = {}
+    try:
+        online_playlist.build(game, out, 100)
+        playlist_patch = out / 'online_playlist.bbpatch'
+        if playlist_patch.is_file():
+            base_patches[archive_patch.read(playlist_patch)[1]] = playlist_patch
+    except Exception as error:
+        say(f"Online playlist: not built ({error}); the game keeps its own")
+
+    # 5. Built-in content pack archive_asset patches (composed on top of online_playlist).
+    if pack:
+        try:
+            base_patches = builtin_content.prepare_archive_patches(pack, game, out, base_patches, log=say)
+        except (OSError, ValueError, KeyError) as error:
+            say(f'Built-in content archive patches: skipped ({error})')
+
+    # 6. Seasonal title screen art (Christmas theme or bbport.ini title_theme=christmas|off).
+    try:
+        base_patches.update(season_art.prepare(game, out, config, env, base_patches))
+    except (OSError, ValueError, KeyError) as error:
+        say(f"Title theme: {error}; the game's own")
+
+    # 7. Golden Wumpa season event odds (from server /ryunet/theme or BB_GOLDEN_ODDS).
+    try:
+        base_patches.update(golden_odds.prepare(game, out, config, env, base_patches))
+    except (OSError, ValueError, KeyError) as error:
+        say(f"Golden Wumpa: {error}; the game's own odds")
+
+    # 8. Custom tracks level archive patches (zone names & hidden game-wide files).
+    if readable:
+        try:
+            base_patches.update(track_content.prepare(game, out, config, env, base_patches))
+        except (OSError, ValueError, KeyError) as error:
+            say(f'Custom tracks level patches: {error}')
+
+    # 9. Server item-box rules (composed LAST over all systemData.igz copies).
+    archives = '|'.join(str(p) for p in base_patches.values())
+    env.pop('BB_ITEM_RULES_ID', None)
+    try:
+        rules_path = env.get('BB_ITEM_RULES')
+        rules = json.loads(Path(rules_path).read_text(encoding='utf-8')) if rules_path else None
+        before = archives
+        archives = item_rules.with_rules(game, out, rules, archives, log=say)
+        server_id = env.get('BB_ITEM_RULES_SERVER_ID', '')
+        if server_id == 'none' or (server_id and rules and archives != before):
+            env['BB_ITEM_RULES_ID'] = server_id
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        say(f"Item rules: {error}; the game's own odds")
+
+    if archives:
+        env['BB_ARCHIVE_PATCHES'] = archives
+    else:
+        env.pop('BB_ARCHIVE_PATCHES', None)
+
+
+def cloud_sync_game(env, config, progress, title_id, after):
+    """Sync trophies (before & after) and changed saves (after) with the OCTR RyuNET account."""
+    host, port = env.get('BB_ONLINE_SERVER'), env.get('BB_ONLINE_HTTP_PORT', '8080')
+    khash, name = env.get('BB_ONLINE_KEYHASH'), env.get('BB_ONLINE_NAME')
+    if env.get('BB_ONLINE') != '1' or not (host and khash and name) or title_id not in ('CUSA13795', 'CUSA14876'):
+        return
+    if ini_has(config, 'cloud_sync=0'):
+        return
+
+    def call(method, target, body=None, timeout=10):
+        answer, _ = ryunet_json(host, port, target, timeout, method=method, body=body,
+                                headers=lambda m, t: {'X-RyuNET-Proof': proof_header(khash, m, t)})
+        return answer
+
+    scripts_dir = str(PORT / 'scripts')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import cloud_sync
+    try:
+        cloud_sync.sync_trophies(call, name, progress, title_id, say=say)
+    except (OSError, ValueError) as error:
+        say(f'Trophies: not synced with the server ({error})')
+    if after:
+        try:
+            cloud_sync.upload_save(call, name, progress, title_id, say=say)
+        except (OSError, ValueError) as error:
+            say(f'Cloud save: not uploaded ({error})')
+
+
 def pump(stream):
-    for raw in iter(stream.readline, b''):
-        # The game writes CRLF; the log is a text file that adds its own CR.
-        emit(raw.decode('utf-8', errors='replace').replace('\r\n', '\n'))
+    try:
+        for raw in iter(stream.readline, b''):
+            # The game writes CRLF; the log is a text file that adds its own CR.
+            emit(raw.decode('utf-8', errors='replace').replace('\r\n', '\n'))
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def main():
@@ -756,11 +1157,16 @@ def main():
     out = data / 'out'
     out.mkdir(parents=True, exist_ok=True)
     env.setdefault('BB_CONFIG', str(data / 'bbport.ini'))
+    env.setdefault('BB_CONTENT_DIR', str(data / 'content'))
     config = env['BB_CONFIG']
     # A portable package ships bbport.default.ini, so a new version unzipped over an old one keeps
     # the player's bbport.ini.
     if not Path(config).exists() and (PORT / 'bbport.default.ini').is_file():
         shutil.copyfile(PORT / 'bbport.default.ini', config)
+    if 'BB_BUILTIN_CONTENT' not in env:
+        bc = ini_value(config, 'builtin_content')
+        if bc is not None:
+            env['BB_BUILTIN_CONTENT'] = bc
 
     probe = Path(env['BB_PROBE']) if env.get('BB_PROBE') else find_executable('sacredfire.exe')
     if not probe or not probe.is_file():
@@ -806,6 +1212,14 @@ def main():
         print(features.stdout, end='', flush=True)
         sys.exit(20)
     missing = parse_cpu_features(features.stdout)
+    try:
+        key_probe = subprocess.run([str(probe), '--content-key-ready'], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                   timeout=5, creationflags=no_console())
+        key_ready = key_probe.returncode == 0 and key_probe.stdout.strip() == '1'
+    except (OSError, subprocess.SubprocessError):
+        key_ready = False
+    env['BB_CONTENT_KEY_READY'] = '1' if key_ready else '0'
 
     # The output of every launch also goes to last_run.log (an in-game restart appends to it);
     # BB_SAVE_LOG=1 (with frame statistics) writes logs/<time>.log instead.
@@ -889,11 +1303,13 @@ def main():
         env.setdefault('BB_NEO', '0')
         apply_render_res(env, uw_mode.render_config if uw_mode.enabled else config)
         setup_online(env, config, data)
+        prepare_online_content(game, out, data, config, env, title_id, app_version, key_ready)
         say(f'PS4 Pro mode: {env["BB_NEO"]} (BB_NEO=1 turns it on)')
         user_dir = Path(env.get('BB_USER_DIR', data / 'user')).resolve()
         if env.get('BB_CLEAR_SHADER_CACHE', '0') == '1':
             shutil.rmtree(user_dir / 'cache' / title_id, ignore_errors=True)
             say('Shader cache: cleared for this launch (BB_CLEAR_SHADER_CACHE=1)')
+        apply_memory_profile(env, config)
         env.setdefault('BB_PREUPLOAD', '1')
         # The PC memory model (dma-buf guest memory) is Linux only: the 0.3 model on Windows/macOS.
         env['BB_GUEST_IN_PLACE'] = '0'
@@ -913,6 +1329,7 @@ def main():
         # The GPU library builds its path table when it loads: the user directory must exist.
         user_dir.mkdir(parents=True, exist_ok=True)
         env['BB_GPU_USER_DIR'] = str(user_dir)
+        cloud_sync_game(env, config, user_dir, title_id, False)
         # The in-game "Apply and restart" ends the game with RESTART_CODE; it is started again
         # here, with the patches chosen in the menu, in the same console and log.
         env['BB_RESTART_EXIT_CODE'] = str(RESTART_CODE)
@@ -958,15 +1375,26 @@ def main():
             reader.join(timeout=5)
             if code != RESTART_CODE:
                 say(f'--- the game ended with code {code}')
+                cloud_sync_game(env, config, user_dir, title_id, True)
                 return code
             say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")} (restart from the menu)')
     finally:
         if mod_view:
             shutil.rmtree(mod_view, ignore_errors=True)
+        flush_stdout(timeout=1.0)
+        with _LOG_LOCK:
+            if LOG:
+                try:
+                    LOG.flush()
+                    LOG.close()
+                except OSError:
+                    pass
+                LOG = None
 
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
     except KeyboardInterrupt:
+        flush_stdout(timeout=0.2)
         sys.exit(130)

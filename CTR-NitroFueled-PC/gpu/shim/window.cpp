@@ -64,6 +64,16 @@ SDL_DisplayID ChooseDisplay() {
 
 WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}, height{height_} {
     // Gamepads are sampled by runtime_pad.c; their events are pumped here with the window's.
+#ifdef __APPLE__
+    // Prefer SDL3's direct HIDAPI PS5 driver (low-latency USB/BT reports + full touchpad) and keep
+    // gamepad input responsive across macOS fullscreen space and focus transitions.
+    if (!std::getenv("SDL_JOYSTICK_HIDAPI_PS5")) {
+        SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
+    }
+    if (!std::getenv("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS")) {
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    }
+#endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         UNREACHABLE_MSG("Failed to initialize SDL video: {}", SDL_GetError());
     }

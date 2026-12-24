@@ -809,8 +809,14 @@ namespace {
 /// SacredFire: a flip slot is kept to well under a millisecond. Windows sleeps in steps of the
 /// timer resolution (1 ms at best, SDL's request): the last stretch is waited out in a yield loop.
 void SleepUntilPrecise(std::chrono::steady_clock::time_point deadline) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
+#ifdef __APPLE__
+    // macOS nanosleep/sleep_until can overshoot by 1-3 ms due to timer slack, missing VSync
+    // windows and causing periodic 60 FPS micro-stutters; yield through the final millisecond.
+    constexpr auto margin = std::chrono::microseconds(1000);
+#else
     constexpr auto margin = std::chrono::microseconds(1500);
+#endif
     if (deadline - std::chrono::steady_clock::now() > margin) {
         std::this_thread::sleep_until(deadline - margin);
     }
@@ -1000,7 +1006,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 FRAME_END;
             }
         }
-        std::this_thread::sleep_until(tick_deadline);
+        SleepUntilPrecise(tick_deadline);
     }
 }
 

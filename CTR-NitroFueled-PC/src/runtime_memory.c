@@ -24,6 +24,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #ifndef MAP_NORESERVE
@@ -396,7 +397,41 @@ static void *map_phys(uintptr_t address, uint64_t size, int prot, uint64_t phys)
 /* Returns released physical memory to zero: hole punching in the memfd, a clear in a chunk. */
 static void zero_phys(uint64_t phys, uint64_t size) {
 #ifdef __APPLE__
-    memset(backing_base+phys,0,size);
+    if (size == 0) return;
+    /* On macOS APFS, memset() faults in and dirties every freed page, leaking gigabytes of
+     * physical RAM across level transitions. Punch a sparse hole in the backing file via
+     * F_PUNCHHOLE and release resident VM pages with MADV_DONTNEED so freed guest memory
+     * genuinely returns to macOS (essential on 8 GB unified-memory Macs). */
+    static uint64_t punch_align;
+    if (!punch_align) {
+        struct stat st;
+        uint64_t blk = 4096u;
+        if (pool_fd >= 0 && fstat(pool_fd, &st) == 0 && st.st_blksize > 0) {
+            uint64_t s = (uint64_t)st.st_blksize;
+            if ((s & (s - 1u)) == 0 && s >= 4096u) blk = s;
+        }
+        punch_align = blk;
+    }
+    const uint64_t end = phys + size;
+    const uint64_t a_start = (phys + punch_align - 1u) & ~(punch_align - 1u);
+    const uint64_t a_end = end & ~(punch_align - 1u);
+    if (pool_fd >= 0 && a_end > a_start) {
+        if (a_start > phys) memset(backing_base + phys, 0, (size_t)(a_start - phys));
+        struct fpunchhole ph = {
+            .fp_flags = 0,
+            .reserved = 0,
+            .fp_offset = (off_t)a_start,
+            .fp_length = (off_t)(a_end - a_start),
+        };
+        if (fcntl(pool_fd, F_PUNCHHOLE, &ph) == 0) {
+            (void)madvise(backing_base + a_start, (size_t)(a_end - a_start), MADV_DONTNEED);
+        } else {
+            memset(backing_base + a_start, 0, (size_t)(a_end - a_start));
+        }
+        if (end > a_end) memset(backing_base + a_end, 0, (size_t)(end - a_end));
+    } else {
+        memset(backing_base + phys, 0, (size_t)size);
+    }
 #else
     for (uint64_t done=0;done<size;) {
         const uint64_t at=phys+done;

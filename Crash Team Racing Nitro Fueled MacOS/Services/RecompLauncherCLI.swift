@@ -457,6 +457,11 @@ nonisolated enum RecompLauncherCLI {
         let selectedSacredfirePath = tools.arm64SacredfirePath
 
         var gameIniDirty = false
+        let physicalGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / Double(1024 * 1024 * 1024)).rounded())
+        if gameIni.string("render_res").isEmpty && physicalGB > 0 && physicalGB <= 10 {
+            gameIni.set("render_res", "720")
+            gameIniDirty = true
+        }
         if gameIni.string("fps_limit").isEmpty {
             gameIni.set("fps_limit", LauncherDefaults.fpsLimit)
             gameIniDirty = true
@@ -540,6 +545,8 @@ nonisolated enum RecompLauncherCLI {
             "BB_DLC_DIR": dataRoot.appendingPathComponent("dlc").path,
             "BB_MODS_DIR": dataRoot.appendingPathComponent("mods").path,
             "BB_MODS_CONFIG": dataRoot.appendingPathComponent("mods.json").path,
+            "BB_CONTENT_DIR": dataRoot.appendingPathComponent("content").path,
+            "BB_BUILTIN_CONTENT": gameIni.bool("builtin_content", default: true) ? "1" : "0",
             "BB_NEO": renderRes != "1080" ? "1" : "0",
             "BB_LANGUAGE": effectiveLanguage,
             "BB_PRESENT_MODE": effectivePresentMode,
@@ -548,9 +555,10 @@ nonisolated enum RecompLauncherCLI {
             "BB_DLC": launcherIni.bool("dlc", default: true) ? "1" : "0",
             "BB_DLC_DISABLED": launcherIni.string("dlc_disabled"),
             "BB_GRAPHICS_DRIVER": driverChoice.rawValue,
-            "BB_PAD_DEADZONE": String(min(126, max(0, Int((launcherIni.double("pad_deadzone", default: 0.12) * 127.0).rounded())))),
+            "BB_PAD_DEADZONE": String(min(126, max(0, Int((launcherIni.double("pad_deadzone", default: 0.06) * 127.0).rounded())))),
             "BB_PAD_DEADZONE_OUTER": String(min(127, max(1, Int((launcherIni.double("pad_deadzone_outer", default: 0.95) * 127.0).rounded())))),
             "BB_PAD_CENTER_CAL": launcherIni.bool("pad_center_cal", default: true) ? "1" : "0",
+            "BB_PAD_RUMBLE": launcherIni.bool("pad_rumble", default: true) ? "1" : "0",
             "BB_PROBE": selectedSacredfirePath,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
@@ -576,6 +584,21 @@ nonisolated enum RecompLauncherCLI {
         }
         if launcherIni.bool("pre_extracted_install", default: false) {
             env["BB_SKIP_GAME_CHECK"] = "1"
+        }
+        let memoryProfile = MemoryProfileChoice(
+            rawValue: gameIni.string("memory_profile", default: "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ) ?? .auto
+        switch memoryProfile {
+        case .lowMemory8GB:
+            env["BB_LOW_MEMORY"] = "1"
+        case .standard:
+            env["BB_LOW_MEMORY"] = "0"
+        case .auto:
+            break
+        }
+        let disabledTracks = gameIni.string("disabled_tracks").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !disabledTracks.isEmpty {
+            env["BB_DISABLED_TRACKS"] = disabledTracks
         }
 
         let selectedKKICD = tools.arm64KosmicKrispICDPath

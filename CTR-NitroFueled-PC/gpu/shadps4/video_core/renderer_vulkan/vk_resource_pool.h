@@ -54,6 +54,8 @@ protected:
     /// Timestamp when each resource's GPU tick was first observed complete.
     /// min() = never used, max() = currently in-flight, otherwise steady_clock timestamp.
     std::vector<std::chrono::steady_clock::time_point> completed_at;
+    /// Last time work_semaphore was refreshed to proactively stamp completed slots.
+    std::chrono::steady_clock::time_point last_refresh{};
 #endif
 };
 

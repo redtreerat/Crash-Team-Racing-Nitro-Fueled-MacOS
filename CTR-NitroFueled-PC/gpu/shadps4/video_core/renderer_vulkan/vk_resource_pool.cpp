@@ -3,11 +3,13 @@
 
 #ifdef __APPLE__
 #include <chrono>
+#include <thread>
 #endif
 #include <cstddef>
 #include <optional>
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
@@ -32,11 +34,35 @@ ResourcePool::ResourcePool(Semaphore* work_semaphore_, std::size_t grow_step_)
 std::size_t ResourcePool::CommitResource() {
     u64 gpu_tick = work_semaphore->KnownGpuTick();
 #ifdef __APPLE__
-    const auto now = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
     static constexpr auto never_used = std::chrono::steady_clock::time_point::min();
     static constexpr auto in_flight = std::chrono::steady_clock::time_point::max();
-    const auto search = [this, &gpu_tick, now](std::size_t begin,
-                                               std::size_t end) -> std::optional<std::size_t> {
+    constexpr auto kProactiveRefreshInterval = std::chrono::milliseconds(2);
+    constexpr std::size_t kMaxCooldownPoolMultiplier = 2;
+
+    const auto stamp_completed = [&](u64 tick, std::chrono::steady_clock::time_point ts) {
+        for (std::size_t i = 0; i < ticks.size(); ++i) {
+            if (completed_at[i] == in_flight && tick >= ticks[i]) {
+                completed_at[i] = ts;
+            }
+        }
+    };
+
+    // Proactively stamp completed_at on finished in-flight slots before hint_iterator wraps
+    // around, so slots finish their 8 ms Metal 4 cooldown in the background instead of causing
+    // ManageOverflow() to grow the pool and leak MTL4CommandAllocators on every wraparound.
+    if (!ticks.empty()) {
+        if (last_refresh.time_since_epoch().count() == 0 ||
+            now - last_refresh >= kProactiveRefreshInterval) {
+            work_semaphore->Refresh();
+            gpu_tick = work_semaphore->KnownGpuTick();
+            last_refresh = now;
+        }
+        stamp_completed(gpu_tick, now);
+    }
+
+    const auto search = [this, &gpu_tick, &now](std::size_t begin,
+                                                std::size_t end) -> std::optional<std::size_t> {
         for (std::size_t iterator = begin; iterator < end; ++iterator) {
             if (gpu_tick >= ticks[iterator]) {
                 if (completed_at[iterator] == in_flight) {
@@ -73,11 +99,41 @@ std::size_t ResourcePool::CommitResource() {
         // Refresh semaphore to query updated results
         work_semaphore->Refresh();
         gpu_tick = work_semaphore->KnownGpuTick();
+#ifdef __APPLE__
+        now = std::chrono::steady_clock::now();
+        last_refresh = now;
+        stamp_completed(gpu_tick, now);
+#endif
         found = search(hint_iterator, ticks.size());
     }
     if (!found) {
         // Search from beginning to the hinted position.
         found = search(0, hint_iterator);
+#ifdef __APPLE__
+        if (!found && ticks.size() >= grow_step * kMaxCooldownPoolMultiplier) {
+            // If the pool has already grown and existing slots are GPU-complete and only waiting
+            // out the brief Metal 4 cooldown, wait for the oldest cooling slot instead of growing
+            // the pool without bound during high-frequency submission bursts.
+            std::optional<std::size_t> oldest_cooling;
+            for (std::size_t i = 0; i < ticks.size(); ++i) {
+                if (gpu_tick >= ticks[i] && completed_at[i] != in_flight &&
+                    completed_at[i] != never_used) {
+                    if (!oldest_cooling || completed_at[i] < completed_at[*oldest_cooling]) {
+                        oldest_cooling = i;
+                    }
+                }
+            }
+            if (oldest_cooling) {
+                const auto elapsed = now - completed_at[*oldest_cooling];
+                if (elapsed < APPLE_METAL4_COMPLETION_COOLDOWN) {
+                    std::this_thread::sleep_for(APPLE_METAL4_COMPLETION_COOLDOWN - elapsed);
+                }
+                completed_at[*oldest_cooling] = in_flight;
+                ticks[*oldest_cooling] = work_semaphore->CurrentTick();
+                found = *oldest_cooling;
+            }
+        }
+#endif
         if (!found) {
             // Both searches failed, the pool is full; handle it.
             const std::size_t free_resource = ManageOverflow();
@@ -134,21 +190,44 @@ void CommandPool::Allocate(std::size_t begin, std::size_t end) {
     const vk::CommandBufferAllocateInfo buffer_alloc_info = {
         .commandPool = *cmd_pool,
         .level = vk::CommandBufferLevel::ePrimary,
-        .commandBufferCount = COMMAND_BUFFER_POOL_SIZE,
+        .commandBufferCount = static_cast<u32>(end - begin),
     };
 
     const vk::Device device = instance.GetDevice();
     const auto result =
         device.allocateCommandBuffers(&buffer_alloc_info, cmd_buffers.data() + begin);
-    ASSERT(result == vk::Result::eSuccess);
+    ASSERT_MSG(result == vk::Result::eSuccess,
+               "Failed to allocate {} command buffers (begin={}, end={}): {}", end - begin, begin,
+               end, vk::to_string(result));
 
     for (std::size_t i = begin; i < end; ++i) {
+        ASSERT_MSG(static_cast<bool>(cmd_buffers[i]),
+                   "vkAllocateCommandBuffers returned VK_NULL_HANDLE at slot {} (pool size {})", i,
+                   end);
         SetObjectName(device, cmd_buffers[i], "CommandPool: Command Buffer {}", i);
     }
 }
 
 vk::CommandBuffer CommandPool::Commit() {
     const std::size_t index = CommitResource();
+    if (!cmd_buffers[index]) [[unlikely]] {
+        LOG_ERROR(Render_Vulkan,
+                  "CommandPool::Commit() detected null VkCommandBuffer at slot {} (size={}); "
+                  "reallocating handle",
+                  index, cmd_buffers.size());
+        const vk::CommandBufferAllocateInfo buffer_alloc_info = {
+            .commandPool = *cmd_pool,
+            .level = vk::CommandBufferLevel::ePrimary,
+            .commandBufferCount = 1,
+        };
+        const vk::Device device = instance.GetDevice();
+        const auto result =
+            device.allocateCommandBuffers(&buffer_alloc_info, &cmd_buffers[index]);
+        ASSERT_MSG(result == vk::Result::eSuccess && static_cast<bool>(cmd_buffers[index]),
+                   "Failed to reallocate null command buffer at slot {}: {}", index,
+                   vk::to_string(result));
+        SetObjectName(device, cmd_buffers[index], "CommandPool: Command Buffer {}", index);
+    }
     return cmd_buffers[index];
 }
 

@@ -547,6 +547,7 @@ MetalFxFrameGen::MetalFxFrameGen(const Instance& instance_)
 MetalFxFrameGen::~MetalFxFrameGen() {
     @autoreleasepool {
         if (impl) {
+            std::scoped_lock metal_lock{Scheduler::submit_mutex};
             std::scoped_lock lk{impl->state_mutex};
             impl->ReleaseResourcesLocked();
         }
@@ -560,6 +561,7 @@ bool MetalFxFrameGen::IsSupported() const {
 void MetalFxFrameGen::Reset() {
     @autoreleasepool {
         if (impl) {
+            std::scoped_lock metal_lock{Scheduler::submit_mutex};
             std::scoped_lock lk{impl->state_mutex};
             impl->ReleaseResourcesLocked();
         }
@@ -599,11 +601,18 @@ bool MetalFxFrameGen::RecordInputs(Scheduler& draw_scheduler, u32 slot, const Pa
             (has_vectors && !impl->has_vector_slots);
         if (need_config) {
             draw_scheduler.Finish();
-            std::scoped_lock lk{impl->state_mutex};
-            if (!impl->ConfigureLocked(instance, params.width, params.height, params.color_format,
-                                       slot + 1, has_vectors || impl->has_vector_slots, problem)) {
-                return false;
+            {
+                std::scoped_lock metal_lock{Scheduler::submit_mutex};
+                std::scoped_lock lk{impl->state_mutex};
+                if (!impl->ConfigureLocked(instance, params.width, params.height,
+                                           params.color_format, slot + 1,
+                                           has_vectors || impl->has_vector_slots, problem)) {
+                    return false;
+                }
             }
+            // Begin a fresh command buffer AFTER ConfigureLocked() imports the external MTLHeap
+            // so Metal 4's command buffer residency snapshot includes dst_vk_buf.
+            draw_scheduler.Flush();
         }
 
         const std::shared_ptr<SharedBuffer> buf = impl->shared;
@@ -733,48 +742,65 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
         if (!impl || slot >= kMaxSlots) {
             return false;
         }
-        std::scoped_lock lk{impl->state_mutex};
-        PendingSlot p = impl->pending[slot];
-        impl->pending[slot].valid = false;
-        impl->output_ready_buf.reset();
-        impl->output_ready_width = 0;
-        impl->output_ready_height = 0;
+        // Global lock order: Scheduler::submit_mutex -> impl->state_mutex (matching
+        // PresentGenerated / DiscardSlot). Holding submit_mutex across Metal command encoding
+        // and commit prevents Apple AGX/IOGPU from racing on IOGPUResourceListReset with
+        // KosmicKrisp's RecorderThread/Liverpool, while releasing it before [mcb waitUntilCompleted]
+        // keeps Vulkan recording running in parallel on CPU.
+        std::unique_lock state_lk{impl->state_mutex, std::defer_lock};
+        PendingSlot p{};
+        std::shared_ptr<SharedBuffer> sb;
+        bool will_emit = false;
+        id<MTLCommandBuffer> mcb = nil;
 
-        if (!impl->configured || !impl->shared || !p.valid || p.generation != impl->generation) {
-            return false;
-        }
+        {
+            std::scoped_lock metal_encode_lock{Scheduler::submit_mutex};
+            state_lk.lock();
 
-        const bool effective_reset = p.reset || !impl->has_prev_color;
-        // If the overlay menu is open (produce_output == false) and this wasn't already a reset,
-        // skip MetalFX GPU work and mark history stale so resuming cleanly resets.
-        if (!produce_output && !effective_reset) {
-            impl->has_prev_color = false;
-            return false;
-        }
+            p = impl->pending[slot];
+            impl->pending[slot].valid = false;
+            impl->output_ready_buf.reset();
+            impl->output_ready_width = 0;
+            impl->output_ready_height = 0;
 
-        const auto& sb = impl->shared;
-        if (!sb->using_metal_heap && !sb->using_nocopy_host && sb->mapped_ptr) {
-            auto* dst = static_cast<u8*>(sb->mtl_buf.contents);
-            const auto* src = static_cast<const u8*>(sb->mapped_ptr);
-            const size_t bytes = static_cast<size_t>(impl->plane_bytes);
-            std::memcpy(dst + impl->color_offset[slot], src + impl->color_offset[slot], bytes);
-            if (p.has_hudless) {
-                std::memcpy(dst + impl->ui_offset[slot], src + impl->ui_offset[slot], bytes);
-            }
-            if (p.has_vectors) {
-                std::memcpy(dst + impl->depth_offset[slot], src + impl->depth_offset[slot], bytes);
-                std::memcpy(dst + impl->motion_offset[slot], src + impl->motion_offset[slot], bytes);
-            }
-        }
-
-        const bool will_emit = produce_output && !effective_reset;
-
-        if (@available(macOS 26.0, *)) {
-            id<MTLCommandBuffer> mcb = [impl->queue commandBuffer];
-            if (!mcb) {
-                problem = "failed to create Metal command buffer for FrameGen";
+            if (!impl->configured || !impl->shared || !p.valid ||
+                p.generation != impl->generation) {
                 return false;
             }
+
+            const bool effective_reset = p.reset || !impl->has_prev_color;
+            // If the overlay menu is open (produce_output == false) and this wasn't already a
+            // reset, skip MetalFX GPU work and mark history stale so resuming cleanly resets.
+            if (!produce_output && !effective_reset) {
+                impl->has_prev_color = false;
+                return false;
+            }
+
+            sb = impl->shared;
+            if (!sb->using_metal_heap && !sb->using_nocopy_host && sb->mapped_ptr) {
+                auto* dst = static_cast<u8*>(sb->mtl_buf.contents);
+                const auto* src = static_cast<const u8*>(sb->mapped_ptr);
+                const size_t bytes = static_cast<size_t>(impl->plane_bytes);
+                std::memcpy(dst + impl->color_offset[slot], src + impl->color_offset[slot], bytes);
+                if (p.has_hudless) {
+                    std::memcpy(dst + impl->ui_offset[slot], src + impl->ui_offset[slot], bytes);
+                }
+                if (p.has_vectors) {
+                    std::memcpy(dst + impl->depth_offset[slot], src + impl->depth_offset[slot],
+                                bytes);
+                    std::memcpy(dst + impl->motion_offset[slot], src + impl->motion_offset[slot],
+                                bytes);
+                }
+            }
+
+            will_emit = produce_output && !effective_reset;
+
+            if (@available(macOS 26.0, *)) {
+                mcb = [impl->queue commandBuffer];
+                if (!mcb) {
+                    problem = "failed to create Metal command buffer for FrameGen";
+                    return false;
+                }
 
             if (!impl->using_linear_inputs) {
                 id<MTLBlitCommandEncoder> blit = [mcb blitCommandEncoder];
@@ -866,7 +892,11 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
                 [blit endEncoding];
             }
 
-            [mcb commit];
+                [mcb commit];
+            }
+        } // Release Scheduler::submit_mutex before waiting on the GPU.
+
+        if (mcb) {
             [mcb waitUntilCompleted];
             if (mcb.status != MTLCommandBufferStatusCompleted) {
                 problem = mcb.error ? mcb.error.localizedDescription.UTF8String

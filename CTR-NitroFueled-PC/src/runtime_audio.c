@@ -195,7 +195,12 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         if (p->stream) {
             /* The device drains the queue in quanta (21 ms on PipeWire), so the level
                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
+#ifdef __APPLE__
+            /* CoreAudio drains in 512..1024-frame quanta; 3 buffers (16 ms) absorbs jitter without audible latency. */
+            int low=3*(int)bytes, queued=SDL_GetAudioStreamQueued(p->stream);
+#else
             int low=2*(int)bytes, queued=SDL_GetAudioStreamQueued(p->stream);
+#endif
             if (queued<(int)bytes) {
                 static const unsigned char silence[2048*8*4];
                 SDL_PutAudioStreamData(p->stream,silence,low-queued<(int)bytes ? low-queued : (int)bytes);

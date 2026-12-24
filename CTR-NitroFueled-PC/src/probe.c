@@ -762,6 +762,10 @@ int main(int argc, char **argv) {
         else puts("CPU: complete");
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--content-key-ready")) {
+        puts(runtime_content_crypt_key_ready() ? "1" : "0");
+        return 0;
+    }
 #ifdef _WIN32
     /* The PS4 user range must stay free of host allocations (GPU driver, heaps), and the guest
      * TCB needs one of the 64 TEB TLS slots before DLLs (Vulkan drivers) take them. */
@@ -1101,6 +1105,8 @@ int main(int argc, char **argv) {
     printf("Guest TCB loads redirected to the TEB/pthread TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
     if (!cpu_only) bbgpu_patch_image(image, size);
+    runtime_install_custo_guard(image, size);
+    runtime_save_inventory_start(image, size);
 #if !BB_GUEST_CPU_JIT
     if (isa_table) {
         IsaReport r = isa_rewrite_apply(isa_table, image, stubs, isa_sets);

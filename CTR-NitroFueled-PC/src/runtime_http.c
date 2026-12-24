@@ -860,7 +860,8 @@ static int http_exchange(const HttpConnection *c, const HttpRequest *r, const st
      * launcher's Online tab): the server then leaves the game its save's inventory. */
     const char *inventory = c->is_plain_http ? getenv("BB_ONLINE_INVENTORY") : NULL;
     if (inventory && strcmp(inventory, "save") == 0 && hlen < (int)sizeof(header_buf) - 48) {
-        hlen += snprintf(header_buf + hlen, sizeof(header_buf) - hlen, "X-RyuNET-Inventory: save\r\n");
+        hlen += snprintf(header_buf + hlen, sizeof(header_buf) - hlen,
+                         "X-RyuNET-Inventory: %s\r\n", runtime_save_inventory_merge() ? "save-gp" : "save");
     }
     /* v0.8: this port's version (BB_OCTR_VERSION) and the server's item-box rules it plays with
      * (BB_ITEM_RULES_ID: the id /ryunet/theme gave them, set by run.py/run.sh only once they

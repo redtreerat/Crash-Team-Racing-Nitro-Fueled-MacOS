@@ -40,10 +40,23 @@ u64 RoundAllocationSize(u64 size) {
 
 StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
+    const char* low_env = std::getenv("BB_LOW_MEMORY");
+    const bool low_mem = (low_env && low_env[0] == '1');
     const char* env = std::getenv("BB_STAGING_KEEP_MB");
-    keep_blocks = (env ? std::strtoull(env, nullptr, 10) : 512) * 1_MB / BLOCK_SIZE;
+#ifdef __APPLE__
+    const u64 default_keep_mb = low_mem ? 64 : 256;
+    ring_idle_frames = low_mem ? 300 : 1200;
+    large_idle_frames = low_mem ? 300 : 1200;
+#else
+    const u64 default_keep_mb = low_mem ? 64 : 512;
+    ring_idle_frames = low_mem ? 300 : RING_IDLE_FRAMES;
+    large_idle_frames = low_mem ? 300 : LARGE_IDLE_FRAMES;
+#endif
+    keep_blocks = (env ? std::strtoull(env, nullptr, 10) : default_keep_mb) * 1_MB / BLOCK_SIZE;
+    const u64 prewarm_cap = low_mem ? 2 : PREWARM_BLOCKS;
+    const u64 prewarm_blocks = std::min<u64>(prewarm_cap, std::max<u64>(1, keep_blocks));
     Ring& ring = rings[u32(MemoryType::HostUncached)];
-    for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
+    for (u64 i = 0; i < prewarm_blocks; ++i) {
         auto& block = ring.blocks.emplace_back(Block{
             .buffer = std::make_unique<VideoCore::StreamBuffer>(
                 instance, scheduler, MemoryType::HostUncached, BLOCK_SIZE),
@@ -174,7 +187,7 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     auto& blocks = ring.blocks;
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
-        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < RING_IDLE_FRAMES ||
+        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < ring_idle_frames ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }
@@ -192,7 +205,7 @@ void StagingBufferPool::TrimRing(Ring& ring) {
 
 void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
     std::erase_if(cache, [this](const LargeBuffer& entry) {
-        return !entry.held && frame - entry.last_used_frame >= LARGE_IDLE_FRAMES &&
+        return !entry.held && frame - entry.last_used_frame >= large_idle_frames &&
                scheduler.IsFree(entry.tick);
     });
 }

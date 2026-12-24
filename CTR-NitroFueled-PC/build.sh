@@ -119,7 +119,24 @@ if [[ $(uname -s) == Darwin ]]; then
         for source in "${atrac9[@]}"; do "$CC" -std=c99 "${arm64_opt[@]}" -g -w -arch arm64 -c "$source" -o "out/arm64/atrac9/$(basename "${source%.c}").o"; done
         ar rcs out/arm64/libatrac9.a out/arm64/atrac9/*.o
     fi
-    "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -I/opt/homebrew/include "${includes[@]}" -I. -Isrc \
+    content_key_flags=()
+    if [[ -n ${SACREDFIRE_CONTENT_KEY_FILE:-} && -f ${SACREDFIRE_CONTENT_KEY_FILE:-} ]]; then
+        python3 - "${SACREDFIRE_CONTENT_KEY_FILE}" out/arm64/content_key.h <<'PYKEY'
+import os, sys
+raw = open(sys.argv[1], "rb").read()
+if len(raw) != 32:
+    raise SystemExit(f"SACREDFIRE_CONTENT_KEY_FILE must be 32 bytes, got {len(raw)}")
+mask = os.urandom(32)
+masked = bytes(a ^ b for a, b in zip(raw, mask))
+fmt = lambda bs: ", ".join(f"0x{b:02x}" for b in bs)
+with open(sys.argv[2], "w") as out:
+    out.write(f"static const uint8_t content_key_a[32] = {{{fmt(masked)}}};\n")
+    out.write(f"static const uint8_t content_key_b[32] = {{{fmt(mask)}}};\n")
+PYKEY
+        content_key_flags=(-DHAVE_CONTENT_KEY -Iout/arm64)
+        echo "Content key: embedded from SACREDFIRE_CONTENT_KEY_FILE"
+    fi
+    "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" ${content_key_flags[@]+"${content_key_flags[@]}"} -pthread -I/opt/homebrew/include "${includes[@]}" -I. -Isrc \
         src/probe.c "${runtime[@]}" src/cpu_check.c src/vulkan_smoke.c out/arm64/libatrac9.a -lm \
         "${gpu[@]}" "${jit_libs[@]}" "${libraries[@]}" -o out/arm64/sacredfire
     echo "Built $PWD/out/arm64/sacredfire (native arm64, zero Rosetta 2)"
@@ -138,7 +155,7 @@ if [[ $(uname -s) == Darwin ]]; then
         out/arm64/pad-test
         "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -I/opt/homebrew/include -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/arm64/libatrac9.a -lm "${gpu[@]}" "${jit_libs[@]}" "${libraries[@]}" -o out/arm64/runtime-test
         out/arm64/runtime-test
-        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -Isrc tests/test_file_mods.c -o out/arm64/file-mods-test
+        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" ${content_key_flags[@]+"${content_key_flags[@]}"} -pthread -Isrc tests/test_file_mods.c src/runtime_content_crypt.c -o out/arm64/file-mods-test
         out/arm64/file-mods-test
         "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -I/opt/homebrew/include -I. -Isrc tests/test_sema.c "${runtime[@]}" out/arm64/libatrac9.a -lm "${gpu[@]}" "${jit_libs[@]}" "${libraries[@]}" -o out/arm64/sema-test
         out/arm64/sema-test

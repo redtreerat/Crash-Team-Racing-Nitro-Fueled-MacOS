@@ -929,8 +929,27 @@ Frame* Presenter::GetRenderFrame() {
     // Wait for free presentation frames
     Frame* frame;
     {
+#ifdef __APPLE__
+        // On macOS FIFO (VSync), capping the Liverpool -> PresentThread -> SwapThread pipeline to
+        // at most 2 in-flight frames (1 rendering, 1 presenting) instead of all swapchain frames
+        // prevents multi-frame FIFO backlog and cuts controller-to-display latency by 1-2 frames
+        // while keeping CAMetalLayer triple-buffered. Disabled when FrameGen or Immediate is active
+        // or if BB_LOW_LATENCY=0.
+        static const bool low_latency_enabled = [] {
+            const char* env = std::getenv("BB_LOW_LATENCY");
+            return !(env && env[0] == '0');
+        }();
+        const std::size_t min_free =
+            (low_latency_enabled && !framegen.Enabled() &&
+             swapchain.GetPresentMode() != vk::PresentModeKHR::eImmediate &&
+             present_frames.size() > 2)
+                ? (present_frames.size() - 1)
+                : 1;
+#else
+        const std::size_t min_free = 1;
+#endif
         std::unique_lock lock{free_mutex};
-        free_cv.wait(lock, [this] { return !free_queue.empty(); });
+        free_cv.wait(lock, [this, min_free] { return free_queue.size() >= min_free; });
         LOG_DEBUG(Render_Vulkan, "Got render frame, remaining {}", free_queue.size() - 1);
 
         // Take the frame from the queue

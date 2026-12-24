@@ -1,6 +1,7 @@
 /* Comprehensive native Apple Silicon (arm64) test & benchmark suite for the Zydis-to-ARM64 JIT backend.
  * Runs real x86-64 machine code sequences via MAP_JIT without Rosetta 2. */
 #include "guest_cpu.h"
+#include "jit_arm64_emit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -855,6 +856,264 @@ static int test_cross_block_flags(void) {
     return 0;
 }
 
+
+/* ---- Test 11: Native ARM64 NEON lowering for 256-bit AVX & FMOD hot SIMD ops ---- */
+static int test_avx_fmod_neon_inline(void) {
+    /* 1. 256-bit AVX: vmovups, vmovshdup, vmovsldup, vaddps, vpermilps, vblendps, vdpps, vrcpps */
+    static const uint8_t code_fmod_avx256[] = {
+        0xc5, 0xfc, 0x10, 0x07, 0xc5, 0xfc, 0x10, 0x0e, 0xc5, 0xfe, 0x16, 0xd0, 0xc5, 0xfe, 0x12, 0xd9,
+        0xc5, 0xec, 0x58, 0xd3, 0xc5, 0xfc, 0x11, 0x12, 0xc4, 0xe3, 0x7d, 0x04, 0xe0, 0x39, 0xc4, 0xe3,
+        0x5d, 0x0c, 0xe1, 0xa5, 0xc5, 0xfc, 0x11, 0x62, 0x20, 0xc4, 0xe3, 0x7d, 0x40, 0xe9, 0x75, 0xc5,
+        0xfc, 0x11, 0x6a, 0x40, 0xc5, 0xfc, 0x53, 0xf0, 0xc5, 0xfc, 0x11, 0x72, 0x60, 0xc3
+    };
+    const float a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const float b[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    float out[32] = {0};
+    guest_cpu_call((uintptr_t)code_fmod_avx256, (uintptr_t)a, (uintptr_t)b, (uintptr_t)out, 0, 0);
+    /* vmovshdup(a) + vmovsldup(b) */
+    const float exp_dup[8] = { 12, 12, 34, 34, 56, 56, 78, 78 };
+    for (int i = 0; i < 8; ++i) CHECK_EQ("avx256_dup_add", (int)out[i], (int)exp_dup[i]);
+    /* vpermilps(a, 0x39) blended with b via 0xA5 */
+    const float exp_blend[8] = { 10, 3, 30, 1, 6, 60, 8, 80 };
+    for (int i = 0; i < 8; ++i) CHECK_EQ("avx256_permil_blend", (int)out[8 + i], (int)exp_blend[i]);
+    /* vdpps(a, b, 0x75): lo=140 at lanes 0,2; hi=1100 at lanes 4,6 */
+    const float exp_dp[8] = { 140, 0, 140, 0, 1100, 0, 1100, 0 };
+    for (int i = 0; i < 8; ++i) CHECK_EQ("avx256_dpps", (int)out[16 + i], (int)exp_dp[i]);
+    /* vrcpps(a): lane 0=1.0, lane 1=0.5, lane 3=0.25, lane 7=0.125 */
+    CHECK_EQ("avx256_rcpps_0", (int)(out[24] * 1000.0f), 1000);
+    CHECK_EQ("avx256_rcpps_1", (int)(out[25] * 1000.0f), 500);
+    CHECK_EQ("avx256_rcpps_3", (int)(out[27] * 1000.0f), 250);
+    CHECK_EQ("avx256_rcpps_7", (int)(out[31] * 1000.0f), 125);
+
+    /* 2. vinsertps (reg + mem + zmask), vextractps, vpinsrb/w/q, vpextrb/w/q, movddup m64, vbroadcastss, vextractf128 */
+    static const uint8_t code_insert_pinsr[] = {
+        0x0f, 0x10, 0x07, 0x0f, 0x10, 0x4f, 0x10, 0xc4, 0xe3, 0x79, 0x21, 0xd1, 0x94, 0xc4, 0xe3, 0x69,
+        0x21, 0x57, 0x1c, 0x30, 0xc5, 0xf8, 0x11, 0x16, 0xc4, 0xe3, 0x79, 0x17, 0xd0, 0x01, 0x89, 0x46,
+        0x10, 0xb8, 0xab, 0x00, 0x00, 0x00, 0xc4, 0xe3, 0x69, 0x20, 0xd8, 0x05, 0xc4, 0xe3, 0x79, 0x14,
+        0xd9, 0x05, 0x89, 0x4e, 0x14, 0xb8, 0xef, 0xbe, 0x00, 0x00, 0xc5, 0xe1, 0xc4, 0xd8, 0x06, 0xc5,
+        0xf9, 0xc5, 0xcb, 0x06, 0x89, 0x4e, 0x18, 0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+        0x11, 0xc4, 0xe3, 0xe1, 0x22, 0xd8, 0x01, 0xc4, 0xe3, 0xf9, 0x16, 0xd9, 0x01, 0x48, 0x89, 0x4e,
+        0x20, 0xf2, 0x0f, 0x12, 0x27, 0x0f, 0x11, 0x66, 0x30, 0xc4, 0xe2, 0x7d, 0x18, 0x6f, 0x0c, 0xc4,
+        0xe3, 0x7d, 0x19, 0x6e, 0x40, 0x01, 0xc3
+    };
+    const float in2[8] = { 1.0f, 2.0f, 3.0f, 4.0f, 10.0f, 20.0f, 30.0f, 40.0f };
+    uint8_t out2[96] = {0};
+    guest_cpu_call((uintptr_t)code_insert_pinsr, (uintptr_t)in2, (uintptr_t)out2, 0, 0, 0);
+    float f2[4]; memcpy(f2, out2, 16);
+    CHECK_EQ("vinsertps_l0", (int)f2[0], 1);
+    CHECK_EQ("vinsertps_l1", (int)f2[1], 30);
+    CHECK_EQ("vinsertps_l2_zero", (int)f2[2], 0);
+    CHECK_EQ("vinsertps_l3_mem", (int)f2[3], 40);
+    uint32_t ext_bits = 0, pb = 0, pw = 0; uint64_t pq = 0;
+    memcpy(&ext_bits, out2 + 16, 4);
+    memcpy(&pb, out2 + 20, 4);
+    memcpy(&pw, out2 + 24, 4);
+    memcpy(&pq, out2 + 32, 8);
+    float ext_f = 0; memcpy(&ext_f, &ext_bits, 4);
+    CHECK_EQ("vextractps_l1", (int)ext_f, 30);
+    CHECK_EQ("vpinsrb_vpextrb", pb, 0xABu);
+    CHECK_EQ("vpinsrw_vpextrw", pw, 0xBEEFu);
+    CHECK_EQ("vpinsrq_vpextrq", pq, UINT64_C(0x1122334455667788));
+    float ddup[4]; memcpy(ddup, out2 + 48, 16);
+    CHECK_EQ("movddup_m64_l2", (int)ddup[2], 1);
+    CHECK_EQ("movddup_m64_l3", (int)ddup[3], 2);
+    float bcast[4]; memcpy(bcast, out2 + 64, 16);
+    CHECK_EQ("vbroadcastss_hi_l0", (int)bcast[0], 4);
+    CHECK_EQ("vbroadcastss_hi_l3", (int)bcast[3], 4);
+
+    /* 3. blendvps (implicit xmm0), unpcklps, movhlps, pshufb (0x13/0x81), psrad (4 & 40), vcmpps (with NaN) */
+    static const uint8_t code_blend_cmp_shift[] = {
+        0x0f, 0x10, 0x07, 0x0f, 0x10, 0x4f, 0x10, 0x0f, 0x10, 0x57, 0x20, 0x66, 0x0f, 0x38, 0x14, 0xca,
+        0x0f, 0x11, 0x0e, 0x0f, 0x10, 0x5f, 0x10, 0x0f, 0x10, 0x67, 0x20, 0x0f, 0x14, 0xdc, 0x0f, 0x11,
+        0x5e, 0x10, 0x0f, 0x10, 0x5f, 0x10, 0x0f, 0x12, 0xdc, 0x0f, 0x11, 0x5e, 0x20, 0xf3, 0x0f, 0x6f,
+        0x6f, 0x30, 0xf3, 0x0f, 0x6f, 0x77, 0x40, 0x66, 0x0f, 0x38, 0x00, 0xee, 0xf3, 0x0f, 0x7f, 0x6e,
+        0x30, 0xf3, 0x0f, 0x6f, 0x7f, 0x50, 0x66, 0x0f, 0x72, 0xe7, 0x04, 0xf3, 0x0f, 0x7f, 0x7e, 0x40,
+        0xf3, 0x0f, 0x6f, 0x7f, 0x50, 0x66, 0x0f, 0x72, 0xe7, 0x28, 0xf3, 0x0f, 0x7f, 0x7e, 0x50, 0xc5,
+        0xf8, 0x10, 0x4f, 0x60, 0xc5, 0xf8, 0x10, 0x57, 0x70, 0xc5, 0xf0, 0xc2, 0xda, 0x01, 0xc5, 0xf8,
+        0x11, 0x5e, 0x60, 0xc5, 0xf0, 0xc2, 0xda, 0x05, 0xc5, 0xf8, 0x11, 0x5e, 0x70, 0xc5, 0xf0, 0xc2,
+        0xda, 0x03, 0xc5, 0xf8, 0x11, 0x9e, 0x80, 0x00, 0x00, 0x00, 0xc5, 0xf0, 0xc2, 0xda, 0x0c, 0xc5,
+        0xf8, 0x11, 0x9e, 0x90, 0x00, 0x00, 0x00, 0xc3
+    };
+    uint8_t in3[128] = {0}, out3[160] = {0};
+    const float mask3[4] = { -1.0f, 1.0f, -0.0f, 2.0f };
+    const float va3[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    const float vb3[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+    memcpy(in3 + 0, mask3, 16);
+    memcpy(in3 + 16, va3, 16);
+    memcpy(in3 + 32, vb3, 16);
+    for (int i = 0; i < 16; ++i) in3[48 + i] = (uint8_t)(0x10 + i);
+    const uint8_t ctrl3[16] = { 0x13, 0x81, 0x7F, 0x00, 0x80, 0x25, 0x01, 0xFF, 0, 1, 2, 3, 4, 5, 6, 7 };
+    memcpy(in3 + 64, ctrl3, 16);
+    const int32_t s3[4] = { -16, 32, -1, 0x7FFFFFFF };
+    memcpy(in3 + 80, s3, 16);
+    const float ca3[4] = { 1.0f, 2.0f, 0.0f / 0.0f, 4.0f };
+    const float cb3[4] = { 2.0f, 2.0f, 1.0f, 3.0f };
+    memcpy(in3 + 96, ca3, 16);
+    memcpy(in3 + 112, cb3, 16);
+    guest_cpu_call((uintptr_t)code_blend_cmp_shift, (uintptr_t)in3, (uintptr_t)out3, 0, 0, 0);
+    float r_bv[4], r_ul[4], r_hl[4];
+    memcpy(r_bv, out3 + 0, 16);
+    memcpy(r_ul, out3 + 16, 16);
+    memcpy(r_hl, out3 + 32, 16);
+    CHECK_EQ("blendvps_l0", (int)r_bv[0], 10);
+    CHECK_EQ("blendvps_l1", (int)r_bv[1], 2);
+    CHECK_EQ("blendvps_l2_negzero", (int)r_bv[2], 30);
+    CHECK_EQ("blendvps_l3", (int)r_bv[3], 4);
+    CHECK_EQ("unpcklps_l1", (int)r_ul[1], 10);
+    CHECK_EQ("unpcklps_l3", (int)r_ul[3], 20);
+    CHECK_EQ("movhlps_l0", (int)r_hl[0], 30);
+    CHECK_EQ("movhlps_l2", (int)r_hl[2], 3);
+    CHECK_EQ("pshufb_hi_bits_masked", out3[48 + 0], 0x13u);
+    CHECK_EQ("pshufb_bit7_zero",      out3[48 + 1], 0x00u);
+    CHECK_EQ("pshufb_0x7f_idx15",     out3[48 + 2], 0x1Fu);
+    int32_t r_s4[4], r_s40[4];
+    memcpy(r_s4, out3 + 64, 16);
+    memcpy(r_s40, out3 + 80, 16);
+    CHECK_EQ("psrad4_neg", r_s4[0], -1);
+    CHECK_EQ("psrad4_pos", r_s4[1], 2);
+    CHECK_EQ("psrad40_neg", r_s40[0], -1);
+    CHECK_EQ("psrad40_pos", r_s40[1], 0);
+    uint32_t c_lt[4], c_nlt[4], c_un[4], c_neqo[4];
+    memcpy(c_lt,   out3 + 96,  16);
+    memcpy(c_nlt,  out3 + 112, 16);
+    memcpy(c_un,   out3 + 128, 16);
+    memcpy(c_neqo, out3 + 144, 16);
+    CHECK_EQ("vcmpps_lt_0", c_lt[0], 0xFFFFFFFFu);
+    CHECK_EQ("vcmpps_lt_nan", c_lt[2], 0u);
+    CHECK_EQ("vcmpps_nlt_nan", c_nlt[2], 0xFFFFFFFFu);
+    CHECK_EQ("vcmpps_unord_nan", c_un[2], 0xFFFFFFFFu);
+    CHECK_EQ("vcmpps_unord_ord", c_un[0], 0u);
+    CHECK_EQ("vcmpps_neq_oq_nan", c_neqo[2], 0u);
+    CHECK_EQ("vcmpps_neq_oq_gt",  c_neqo[3], 0xFFFFFFFFu);
+    return 0;
+}
+
+static void test_pre_hook_clamp_cb(GuestCpuState *cpu, void *user_data) {
+    int *calls = (int *)user_data;
+    (*calls)++;
+    int32_t *slot = (int32_t *)(uintptr_t)cpu->gpr[GUEST_RDI];
+    if (*slot >= 100) *slot = 0;
+    cpu->gpr[GUEST_RSI] = cpu->gpr[GUEST_RSI] + 7;
+}
+
+static int test_pre_hooks(void) {
+    /* Guest function: mov eax, [rdi]; add rax, rsi; ret */
+    static const uint8_t fn_code[] = {
+        0x8b, 0x07,             /* mov eax, [rdi] */
+        0x48, 0x01, 0xf0,       /* add rax, rsi */
+        0xc3                    /* ret */
+    };
+    /* Fallthrough wrapper: nop; nop; mov eax, [rdi]; add rax, rsi; ret
+     * Hook installed at offset +2 to verify block boundary splitting! */
+    static const uint8_t fallthrough_code[] = {
+        0x90, 0x90,             /* nop; nop */
+        0x8b, 0x07,             /* mov eax, [rdi]  <-- hooked RIP */
+        0x48, 0x01, 0xf0,       /* add rax, rsi */
+        0xc3                    /* ret */
+    };
+
+    int calls1 = 0, calls2 = 0;
+    CHECK_EQ("pre_hook_register_1",
+             guest_cpu_add_pre_hook((uintptr_t)fn_code, test_pre_hook_clamp_cb, &calls1), 0);
+    CHECK_EQ("pre_hook_register_2",
+             guest_cpu_add_pre_hook((uintptr_t)(fallthrough_code + 2), test_pre_hook_clamp_cb, &calls2), 0);
+
+    int32_t val = 184; /* out-of-bounds, should clamp to 0 */
+    CHECK_EQ("pre_hook_clamps_mem_and_gpr",
+             guest_cpu_call((uintptr_t)fn_code, (uintptr_t)&val, 10, 0, 0, 0), 17);
+    CHECK_EQ("pre_hook_mem_clamped", val, 0);
+    CHECK_EQ("pre_hook_calls1", calls1, 1);
+
+    int32_t val_ok = 42; /* in-bounds, stays 42 */
+    CHECK_EQ("pre_hook_preserves_in_bounds",
+             guest_cpu_call((uintptr_t)fn_code, (uintptr_t)&val_ok, 10, 0, 0, 0), 59);
+    CHECK_EQ("pre_hook_calls1_second", calls1, 2);
+
+    int32_t val_ft = 129; /* fallthrough into hooked instruction at +2 */
+    CHECK_EQ("pre_hook_fallthrough_split",
+             guest_cpu_call((uintptr_t)fallthrough_code, (uintptr_t)&val_ft, 3, 0, 0, 0), 10);
+    CHECK_EQ("pre_hook_fallthrough_clamped", val_ft, 0);
+    CHECK_EQ("pre_hook_calls2", calls2, 1);
+
+    return 0;
+}
+
+/* ---- Test 13: YMM10..15 upper-128-bit zeroing & ARM64 STP/LDUR immediate bounds ----
+ * Regression test for signed 7-bit STP immediate overflow in emit_zero_ymm_upper():
+ * YMM10..15 upper halves sit at GuestCpuState+0x210..0x2B0 (+528..+688), exceeding
+ * ARM64 STP's [+504] max and previously wrapping negative to clobber host heap memory
+ * before GuestCpuState while leaving YMM10..15[16..31] unzeroed. */
+static int test_ymm_high_zeroing_and_emit_bounds(void) {
+    /* 1. Verify emitter rejects out-of-range STP/LDP/STUR/LDUR offsets via e->overflow. */
+    uint8_t scratch[64];
+    Arm64Emitter e = { .buf = scratch, .cap = sizeof(scratch), .pos = 0, .overflow = 0 };
+    a64_stp_off(&e, A64_XZR, A64_XZR, A64_X19, 504);
+    CHECK_EQ("emit_stp_max_valid", e.overflow, 0);
+    a64_stp_off(&e, A64_XZR, A64_XZR, A64_X19, -512);
+    CHECK_EQ("emit_stp_min_valid", e.overflow, 0);
+    a64_stp_off(&e, A64_XZR, A64_XZR, A64_X19, 528); /* YMM10 upper offset 0x210 */
+    CHECK_EQ("emit_stp_528_rejected", e.overflow, 1);
+
+    e.pos = 0; e.overflow = 0;
+    a64_stp_off(&e, A64_XZR, A64_XZR, A64_X19, -520);
+    CHECK_EQ("emit_stp_neg520_rejected", e.overflow, 1);
+
+    e.pos = 0; e.overflow = 0;
+    a64_stp_off(&e, A64_XZR, A64_XZR, A64_X19, 12); /* unaligned */
+    CHECK_EQ("emit_stp_unaligned_rejected", e.overflow, 1);
+
+    e.pos = 0; e.overflow = 0;
+    a64_stur(&e, 8, A64_XZR, A64_X19, 256);
+    CHECK_EQ("emit_stur_256_rejected", e.overflow, 1);
+
+    /* 2. Execute 256-bit loads into YMM10..15, then 128-bit VEX loads into XMM10..15,
+     *    then store full 256-bit YMM10..15 out and inspect both output and GuestCpuState. */
+    static const uint8_t code_ymm_hi[] = {
+        /* vmovdqu ymm10..15, [rdi] (fill all 32 bytes of each YMM10..15 with 0xA5) */
+        0xc5, 0x7e, 0x6f, 0x17,
+        0xc5, 0x7e, 0x6f, 0x1f,
+        0xc5, 0x7e, 0x6f, 0x27,
+        0xc5, 0x7e, 0x6f, 0x2f,
+        0xc5, 0x7e, 0x6f, 0x37,
+        0xc5, 0x7e, 0x6f, 0x3f,
+        /* vmovdqu xmm10..15, [rsi] (must load low 16B and ZERO upper 16B of YMM10..15!) */
+        0xc5, 0x7a, 0x6f, 0x16,
+        0xc5, 0x7a, 0x6f, 0x1e,
+        0xc5, 0x7a, 0x6f, 0x26,
+        0xc5, 0x7a, 0x6f, 0x2e,
+        0xc5, 0x7a, 0x6f, 0x36,
+        0xc5, 0x7a, 0x6f, 0x3e,
+        /* vmovdqu [rdx + 0x00..0x60], ymm10..13; vmovdqu [rcx + 0x00..0x20], ymm14..15 */
+        0xc5, 0x7e, 0x7f, 0x52, 0x00,
+        0xc5, 0x7e, 0x7f, 0x5a, 0x20,
+        0xc5, 0x7e, 0x7f, 0x62, 0x40,
+        0xc5, 0x7e, 0x7f, 0x6a, 0x60,
+        0xc5, 0x7e, 0x7f, 0x71, 0x00,
+        0xc5, 0x7e, 0x7f, 0x79, 0x20,
+        0xc3,
+    };
+    uint8_t fill256[32], lo128[16], out_ymms[6][32];
+    memset(fill256, 0xA5, sizeof(fill256));
+    for (int i = 0; i < 16; ++i) lo128[i] = (uint8_t)(0x10 + i);
+    memset(out_ymms, 0xCC, sizeof(out_ymms));
+
+    guest_cpu_call((uintptr_t)code_ymm_hi, (uintptr_t)fill256, (uintptr_t)lo128,
+                   (uintptr_t)out_ymms[0], (uintptr_t)out_ymms[4], 0);
+
+    static const uint8_t zeros16[16] = {0};
+    GuestCpuState *cpu = guest_cpu_current();
+    for (int r = 0; r < 6; ++r) {
+        char label_lo[48], label_hi[48], label_cpu[48];
+        snprintf(label_lo, sizeof(label_lo), "ymm%d_lo128_loaded", 10 + r);
+        snprintf(label_hi, sizeof(label_hi), "ymm%d_hi128_zeroed_out", 10 + r);
+        snprintf(label_cpu, sizeof(label_cpu), "ymm%d_hi128_zeroed_cpu", 10 + r);
+        CHECK_EQ(label_lo, memcmp(out_ymms[r], lo128, 16), 0);
+        CHECK_EQ(label_hi, memcmp(out_ymms[r] + 16, zeros16, 16), 0);
+        CHECK_EQ(label_cpu, memcmp(cpu->ymm[10 + r] + 16, zeros16, 16), 0);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (guest_cpu_init(0, 0) != 0) {
         fprintf(stderr, "guest_cpu_init failed\n");
@@ -870,6 +1129,9 @@ int main(int argc, char **argv) {
     if (test_avx_sse4_bmi1()) return 1;
     if (test_regressions_and_x87()) return 1;
     if (test_cross_block_flags()) return 1;
+    if (test_avx_fmod_neon_inline()) return 1;
+    if (test_pre_hooks()) return 1;
+    if (test_ymm_high_zeroing_and_emit_bounds()) return 1;
 
     if (argc > 1 && strcmp(argv[1], "--bench") == 0) {
         run_benchmarks();

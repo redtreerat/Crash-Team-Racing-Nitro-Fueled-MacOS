@@ -102,6 +102,9 @@ _Static_assert(offsetof(GuestCpuState, return_sentinel) == 0x0B0, "GuestCpuState
 _Static_assert(offsetof(GuestCpuState, mxcsr) == 0x0B8, "GuestCpuState.mxcsr offset mismatch");
 _Static_assert(offsetof(GuestCpuState, ymm) == 0x0C0, "GuestCpuState.ymm offset mismatch");
 
+/* Native C pre-hook callback invoked right before executing guest code at a hooked RIP. */
+typedef void (*GuestPreHookFn)(GuestCpuState *cpu, void *user_data);
+
 #if defined(__aarch64__) || defined(__arm64__)
 #define BB_GUEST_CPU_JIT 1
 
@@ -118,6 +121,10 @@ GuestCpuState *guest_cpu_current(void);
 /* Register a native arm64 C function as a guest-callable SysV x86-64 HLE thunk.
  * Returns a low-40-bit guest stub address suitable for storing in PS4 GOT/reloc slots. */
 uintptr_t guest_cpu_register_host_fn(void *host_fn, const char *name);
+
+/* Register a native C pre-hook that runs right before guest execution enters `guest_rip`.
+ * Must be registered before the target guest block is compiled. Returns 0 on success, -1 if full. */
+int guest_cpu_add_pre_hook(uintptr_t guest_rip, GuestPreHookFn fn, void *user_data);
 
 /* Register an unresolved PS4 import trap stub. */
 uintptr_t guest_cpu_register_unresolved(uint32_t import_idx, const char *name,
@@ -179,6 +186,9 @@ static inline void guest_cpu_set_tcb(void *tcb) { (void)tcb; }
 static inline GuestCpuState *guest_cpu_current(void) { return NULL; }
 static inline uintptr_t guest_cpu_register_host_fn(void *host_fn, const char *name) {
     (void)name; return (uintptr_t)host_fn;
+}
+static inline int guest_cpu_add_pre_hook(uintptr_t guest_rip, GuestPreHookFn fn, void *user_data) {
+    (void)guest_rip; (void)fn; (void)user_data; return -1;
 }
 static inline int guest_cpu_is_thunk(uintptr_t addr) { (void)addr; return 0; }
 static inline int guest_cpu_is_guest_code(uintptr_t addr) { (void)addr; return 0; }

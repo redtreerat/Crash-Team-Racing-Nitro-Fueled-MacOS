@@ -41,6 +41,28 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     critical_gc_samplers = max_samplers * 15 / 16;
 
     // Set up garbage collection parameters.
+    const char* low_env = std::getenv("BB_LOW_MEMORY");
+    const bool low_mem = (low_env && low_env[0] == '1');
+    const char* budget_env = std::getenv("BB_TEXTURE_BUDGET_MB");
+    if (budget_env && budget_env[0] != '\0') {
+        const u64 budget_mb = std::clamp<u64>(std::strtoull(budget_env, nullptr, 10), 384, 8192);
+        critical_gc_memory = budget_mb * 1_MB;
+        pressure_gc_memory = (critical_gc_memory * 60) / 100;
+        trigger_gc_memory = (critical_gc_memory * 25) / 100;
+        std::printf("GPU: texture GC budget %llu MiB (trigger %llu / pressure %llu / critical %llu MiB)\n",
+                    static_cast<unsigned long long>(budget_mb),
+                    static_cast<unsigned long long>(trigger_gc_memory >> 20),
+                    static_cast<unsigned long long>(pressure_gc_memory >> 20),
+                    static_cast<unsigned long long>(critical_gc_memory >> 20));
+        return;
+    }
+    if (low_mem) {
+        trigger_gc_memory = 192_MB;
+        pressure_gc_memory = 512_MB;
+        critical_gc_memory = 896_MB;
+        std::printf("GPU: low-memory texture GC active (trigger 192 / pressure 512 / critical 896 MiB)\n");
+        return;
+    }
     if (!instance.CanReportMemoryUsage()) {
         trigger_gc_memory = 0;
         pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
@@ -61,6 +83,17 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
         std::max<u64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
                       DEFAULT_CRITICAL_GC_MEMORY));
     trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
+#ifdef __APPLE__
+    // On Apple Silicon unified memory, leave headroom for macOS, guest RAM, and JIT.
+    if (device_local_memory > 0) {
+        const u64 unified_cap = static_cast<u64>(device_local_memory) / 2;
+        if (unified_cap >= 768_MB && critical_gc_memory > unified_cap) {
+            critical_gc_memory = unified_cap;
+            pressure_gc_memory = std::min<u64>(pressure_gc_memory, (unified_cap * 65) / 100);
+            trigger_gc_memory = std::min<u64>(trigger_gc_memory, (unified_cap * 30) / 100);
+        }
+    }
+#endif
 }
 
 TextureCache::~TextureCache() = default;
@@ -1216,6 +1249,17 @@ void TextureCache::GarbageCollectImages() {
         gc_second = second;
         // bbport: the driver's budget for our process, once a second: near it the collector evicts
         // by submissions (as before 0.5) rather than keeping textures for seconds (NoteVramShort).
+#ifdef __APPLE__
+        if (instance.CanReportMemoryUsage()) {
+            const u64 drv_budget = instance.GetDeviceMemoryBudgetNow();
+            const u64 eff_budget = drv_budget != 0 ? std::min<u64>(drv_budget, critical_gc_memory)
+                                                   : critical_gc_memory;
+            if (eff_budget != 0 && total_used_memory >= (eff_budget / 100) * 92 &&
+                vram_short_until.load(std::memory_order_relaxed) < second + 2) {
+                vram_short_until.store(second + 2, std::memory_order_relaxed);
+            }
+        }
+#else
         if (instance.CanReportMemoryUsage() && !instance.IsIntegrated()) {
             const u64 budget = instance.GetDeviceMemoryBudgetNow();
             if (budget != 0 && total_used_memory >= budget / 100 * 92 &&
@@ -1223,6 +1267,7 @@ void TextureCache::GarbageCollectImages() {
                 vram_short_until.store(second + 2, std::memory_order_relaxed);
             }
         }
+#endif
         BbStats::coarse_second.store(u32(second), std::memory_order_relaxed);
         gc_tick_at_second[second % gc_tick_at_second.size()] = gc_tick;
     }
@@ -1233,8 +1278,10 @@ void TextureCache::GarbageCollectImages() {
         return;
     }
     static const u64 idle_seconds = [] {
+        const char* low_env = std::getenv("BB_LOW_MEMORY");
+        const u64 def = (low_env && low_env[0] == '1') ? 8 : 20;
         const char* env = std::getenv("BB_GC_IDLE_SECONDS");
-        return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : 20, 1, 63);
+        return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : def, 1, 63);
     }();
     // Under pressure an image goes once unused for BB_GC_PRESSURE_IDLE_SECONDS (5), over the
     // critical mark for 1 s first, and only then by submissions as before (80/160 ticks, a
@@ -1243,8 +1290,10 @@ void TextureCache::GarbageCollectImages() {
     // when the camera turned back (9000 a minute with a 4.5 GB budget), read over the bus each
     // time: NVIDIA testers saw the frame rate fall the longer they played.
     static const u64 pressure_idle_seconds = [] {
+        const char* low_env = std::getenv("BB_LOW_MEMORY");
+        const u64 def = (low_env && low_env[0] == '1') ? 2 : 5;
         const char* env = std::getenv("BB_GC_PRESSURE_IDLE_SECONDS");
-        return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : 5, 0, 63);
+        return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : def, 0, 63);
     }();
     // The tick at the start of that second (an older one where no submission came then).
     const auto tick_seconds_ago = [&](u64 seconds) {

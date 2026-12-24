@@ -358,7 +358,12 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
 extern "C" void bbgpu_run_window_loop(void) {
     if (!g_window) return;
     while (g_window->PollEvents()) {
+#ifdef __APPLE__
+        // 1 kHz poll keeps DualSense USB/Bluetooth HID report latency sub-millisecond on macOS.
+        SDL_Delay(1);
+#else
         SDL_Delay(2);
+#endif
     }
     LOG_INFO(Frontend, "Window closed by user");
     std::fflush(stdout);

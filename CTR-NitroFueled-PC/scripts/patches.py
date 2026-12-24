@@ -121,6 +121,53 @@ def render_patches(settings):
     return [(f'render/{plan["label"]}',None,meta)]
 
 
+# Season event: default (0), halloween / Spooky ghosts (1), golden / Golden Wumpa (2), christmas (2).
+THEME_VALUES={'default':0,'halloween':1,'golden':2,'christmas':2}
+THEME_SIGNATURE='49 8b 87 30 01 00 00 4c 89 ef 8b 70 18 e8'
+
+
+def season_event(settings, env=None):
+    """(theme, hidden-object mode: 0 none, 1 Spooky ghosts, 2 golden Wumpa) for this launch."""
+    env=os.environ if env is None else env
+    theme=(env.get('BB_THEME') or (settings or {}).get('theme') or 'default').strip().lower()
+    value=THEME_VALUES.get(theme,0)
+    chosen=env.get('BB_HIDDEN_OBJECTS','').strip()
+    if chosen in ('0','1','2'):
+        value=int(chosen)
+    return theme,value
+
+
+def theme_patches(settings):
+    """Built-in patch element for the season event (none for default)."""
+    theme,value=season_event(settings)
+    if not value:
+        return []
+    meta=ET.Element('Metadata',Name=f'Season event {theme}',AppVer=APP_VERSION,AppElf='eboot.bin')
+    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x013b601b',
+                  Value=f'4c89efbe{value:02x}0000000f1f440000',Signature=THEME_SIGNATURE,
+                  SignatureOffset='0x0')
+    return [(f'theme/{theme}',None,meta)]
+
+
+# Online race-end countdown timer (default 20 s; RyuNET /ryunet/theme announces end_race_timeout).
+END_RACE_SIGNATURE='4b 8b bc fe 60 02 00 00 c7 45 cc 00 00 a0 41'
+
+
+def end_race_patches():
+    """Built-in patch element for the online race-end countdown (none for the default 20 s)."""
+    try:
+        seconds=float(os.environ.get('BB_END_RACE_TIMEOUT') or 20)
+    except ValueError:
+        return []
+    if seconds==20 or not 10<=seconds<=120:
+        return []
+    value=struct.pack('<f',seconds).hex()
+    meta=ET.Element('Metadata',Name=f'Online race end {seconds:g} s',AppVer=APP_VERSION,AppElf='eboot.bin')
+    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x01d6b610',
+                  Value='4b8bbcfe60020000c745cc'+value,Signature=END_RACE_SIGNATURE,SignatureOffset='0x0')
+    return [(f'end_race/{seconds:g}',None,meta)]
+
+
 def read_settings(path):
     """bbport.ini as a dict (key=value lines; # comments)."""
     settings={}
@@ -286,8 +333,12 @@ def main():
     segments=eboot_segments(elf)
     found=external_patches(a.patches_dir,a.app_version,a.title_id)
     settings=read_settings(a.settings)
-    writes=compile_external(external_selection(found,a.patches_config,settings)+render_patches(settings),
-                            segments,elf)
+    writes=compile_external(
+        external_selection(found,a.patches_config,settings)
+        +render_patches(settings)
+        +theme_patches(settings)
+        +end_race_patches(),
+        segments,elf)
     write_blob(a.out,writes)
     print(f'Patches: {len(writes)} writes from {len(found)} available patches')
 

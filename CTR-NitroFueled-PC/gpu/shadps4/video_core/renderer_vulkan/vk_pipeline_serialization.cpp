@@ -18,7 +18,11 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
+#ifdef __APPLE__
+static constexpr u32 ShaderBinaryVersion = 10u; // macOS: 256 KiB non-sparse BDA page shift (32 MiB table)
+#else
 static constexpr u32 ShaderBinaryVersion = 9u; // sacredfire: GS ring slot fold, 1D images as 2D; MSAA setting
+#endif
 static constexpr u32 ShaderMetaVersion = 8u; // sacredfire: GS runtime info compared in full
 static constexpr u32 PipelineKeyVersion = 7u; // sacredfire: GS permutations re-indexed; MSAA setting
 } // namespace Serialization

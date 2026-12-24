@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Observation
+import os
 import UniformTypeIdentifiers
 
 @Observable
@@ -57,17 +58,45 @@ final class LauncherStore {
     var onlineTestOK: Bool?
     var onlineTestStatus: String = ""
     var onlineNickAvailability: OnlineNicknameAvailability = .unchecked
+    var onlineAccountRequired: Bool = false
     var isCheckingOnlineNick: Bool = false
     var isDeviceLoginRunning: Bool = false
+    var isPasswordLoginRunning: Bool = false
+    var isUnlinkingDiscord: Bool = false
     var deviceLoginCode: String = ""
     var deviceLoginURL: String = ""
     var deviceLoginStatus: String = ""
     var deviceLoginError: Bool = false
+    var onlineAvatarImage: NSImage?
+    var onlineAnnouncement: OnlineServerAnnouncement?
+    var cloudSaves: [CloudSaveVersion] = []
+    var cloudSavesLoaded: Bool = false
+    var isLoadingCloudSaves: Bool = false
+    var isSyncingCloudSave: Bool = false
+    var cloudSaveStatus: String = ""
+    var cloudSaveError: Bool = false
+
+    // Online Events, Built-in Content Pack & Custom Tracks
+    var onlineContentStatus: OnlineContentStatusSnapshot?
+    var isLoadingOnlineContent: Bool = false
+    var isDownloadingBuiltinPack: Bool = false
+    var builtinPackDownloadPercent: Int = 0
+    var builtinPackDownloadStatus: String = ""
+    var builtinPackDownloadError: Bool = false
+    var isManagingCustomTracks: Bool = false
+    var customTracksActionStatus: String = ""
+    var customTracksActionError: Bool = false
 
     @ObservationIgnored private var activeProcess: Process?
     @ObservationIgnored private var activeProcessGroupID: pid_t = 0
     @ObservationIgnored private var nickCheckTask: Task<Void, Never>?
     @ObservationIgnored private var deviceLoginTask: Task<Void, Never>?
+    @ObservationIgnored private var avatarFetchTask: Task<Void, Never>?
+    @ObservationIgnored private var avatarCacheKey: String = ""
+    @ObservationIgnored private var announcementTask: Task<Void, Never>?
+    @ObservationIgnored private var cloudSavesTask: Task<Void, Never>?
+    @ObservationIgnored private var onlineContentTask: Task<Void, Never>?
+    @ObservationIgnored private var builtinPackDownloadTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var patchesReloadTask: Task<Void, Never>?
     @ObservationIgnored private var savesReloadTask: Task<Void, Never>?
@@ -111,6 +140,49 @@ final class LauncherStore {
         saveGameIni()
     }
 
+    // MARK: - Unified Memory Profile (8 GB Apple Silicon Optimization)
+
+    var memoryProfileChoice: MemoryProfileChoice {
+        let raw = gameIni.string("memory_profile", default: "auto")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return MemoryProfileChoice(rawValue: raw) ?? .auto
+    }
+
+    var isEffectiveLowMemoryMode: Bool {
+        switch memoryProfileChoice {
+        case .lowMemory8GB:
+            return true
+        case .standard:
+            return false
+        case .auto:
+            return envStatus.isLowMemoryMac
+        }
+    }
+
+    func setMemoryProfile(_ choice: MemoryProfileChoice) {
+        if choice == .auto {
+            gameIni.erase("memory_profile")
+        } else {
+            gameIni.set("memory_profile", choice.rawValue)
+        }
+        saveGameIni()
+    }
+
+    func applyM1Air8GBPreset() {
+        gameIni.set("memory_profile", MemoryProfileChoice.lowMemory8GB.rawValue)
+        gameIni.set("render_res", "720")
+        gameIni.set("temporal", "metalfx")
+        gameIni.set("framegen", "off")
+        gameIni.set("fps_limit", "60")
+        gameIni.setBool("unlocked_fps", false)
+        gameIni.setBool("effect_ssr", false)
+        gameIni.setBool("effect_motion_blur", false)
+        gameIni.setBool("async_pipelines", true)
+        saveGameIni()
+        postNotice("Applied M1 MacBook Air (8 GB) preset: Low-Memory Mode, 720p internal + Apple MetalFX Temporal upscaling, 60 FPS cap, and reduced GPU/JIT memory budgets.")
+    }
+
     // MARK: - Path Discovery & Configuration Persistence
 
     nonisolated static func resolveDefaultDataRoot(override: URL? = nil) -> URL {
@@ -128,7 +200,7 @@ final class LauncherStore {
 
     nonisolated static func ensureDataDirectories(at root: URL) {
         let fm = FileManager.default
-        for subdir in ["", "dlc", "mods", "backups", "user", "user/savedata", "out"] {
+        for subdir in ["", "dlc", "mods", "backups", "user", "user/savedata", "out", "content", "content/tracks", "content/packs"] {
             let target = subdir.isEmpty ? root : root.appendingPathComponent(subdir, isDirectory: true)
             try? fm.createDirectory(at: target, withIntermediateDirectories: true)
         }
@@ -231,6 +303,10 @@ final class LauncherStore {
         gameIni.load(from: gameIniURL)
 
         // Apply sensible Apple Silicon defaults on first run
+        let physicalGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / Double(1024 * 1024 * 1024)).rounded())
+        if gameIni.string("render_res").isEmpty && physicalGB > 0 && physicalGB <= 10 {
+            gameIni.set("render_res", "720")
+        }
         if gameIni.string("fps_limit").isEmpty {
             gameIni.set("fps_limit", LauncherDefaults.fpsLimit)
         }
@@ -250,8 +326,11 @@ final class LauncherStore {
         isPreExtractedInstall = launcherIni.bool("pre_extracted_install", default: false)
 
         refreshAllState()
-        if isOnlineEnabled && onlineNicknameValidation.isValid {
-            checkOnlineNicknameAvailability()
+        if isOnlineEnabled || onlineNicknameValidation.isValid {
+            if onlineNicknameValidation.isValid {
+                checkOnlineNicknameAvailability()
+            }
+            refreshOnlineAnnouncement()
         }
     }
 
@@ -353,6 +432,7 @@ final class LauncherStore {
             let osVer = ProcessInfo.processInfo.operatingSystemVersion
             status.macOSMajorVersion = osVer.majorVersion
             status.macOSVersionString = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+            status.physicalMemoryBytes = ProcessInfo.processInfo.physicalMemory
 
             #if arch(arm64)
             status.isAppleSilicon = true
@@ -798,6 +878,15 @@ final class LauncherStore {
         if reloadRelated {
             reloadPatches()
             reloadSaves()
+            if isOnlineEnabled {
+                gameIni.load(from: gameIniURL)
+                if onlineNicknameValidation.isValid {
+                    checkOnlineNicknameAvailability()
+                }
+                if cloudSavesLoaded {
+                    refreshCloudSaves()
+                }
+            }
         }
     }
 
@@ -891,6 +980,34 @@ final class LauncherStore {
 
     // MARK: - Build Native Apple Silicon Runtime (arm64 JIT — No Rosetta 2)
 
+    var contentKeyFilePath: String {
+        launcherIni.string("content_key_file")
+    }
+
+    var hasConfiguredContentKeyFile: Bool {
+        let path = contentKeyFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !path.isEmpty && FileManager.default.fileExists(atPath: path)
+    }
+
+    func chooseContentKeyFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Select OCTR Content Key File (SACREDFIRE_CONTENT_KEY_FILE)"
+        panel.message = "Optional: select an OCTRENC1 key file to embed when building the native arm64 runtime for official encrypted server tracks."
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+        launcherIni.set("content_key_file", picked.path)
+        saveLauncherIni()
+        postNotice("Configured OCTR content key file '\(picked.lastPathComponent)'. Click 'Build Native arm64 Runtime' to rebuild with key support.")
+    }
+
+    func clearContentKeyFile() {
+        launcherIni.erase("content_key_file")
+        saveLauncherIni()
+        postNotice("Cleared configured OCTR content key file.")
+    }
+
     func buildMacRuntime(installDepsFirst: Bool = false) {
         guard !isBuildingEngine, !isGameRunning else { return }
         guard envStatus.isSupportedNativeHost else {
@@ -905,10 +1022,15 @@ final class LauncherStore {
 
         let scriptURL = engineRootURL.appendingPathComponent(scriptName)
         let rootURL = engineRootURL
-        let buildEnv: [String: String] = [
+        var buildEnv: [String: String] = [
             "PATH": LauncherDefaults.childProcessPATH,
             "BB_ARCH": "arm64",
         ]
+        if !installDepsFirst && hasConfiguredContentKeyFile {
+            let keyPath = contentKeyFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            buildEnv["SACREDFIRE_CONTENT_KEY_FILE"] = keyPath
+            appendLog("Using SACREDFIRE_CONTENT_KEY_FILE=\(keyPath)")
+        }
 
         Task {
             let code = await runStreamingProcess(
@@ -919,6 +1041,7 @@ final class LauncherStore {
             )
             isBuildingEngine = false
             await probeEnvironment()
+            refreshOnlineContentStatus()
             if code == 0 {
                 postNotice(installDepsFirst
                     ? "Native Apple Silicon (arm64) dependencies bootstrapped!"
@@ -959,7 +1082,12 @@ final class LauncherStore {
             let check = onlineNicknameValidation
             if !check.isValid {
                 selectedSection = .online
-                postNotice("Online mode requires a valid nickname: \(check.message)", isError: true)
+                postNotice("Online mode requires signing in to an OCTR account or setting a valid nickname: \(check.message)", isError: true)
+                return
+            }
+            if onlineAccountRequired && !isSignedInToOnlineAccount {
+                selectedSection = .online
+                postNotice("\(effectiveOnlineServer) requires signing in with an OCTR account before playing online.", isError: true)
                 return
             }
             if onlineNickAvailability.blocksOnlineLaunch {
@@ -967,7 +1095,7 @@ final class LauncherStore {
                 switch onlineNickAvailability {
                 case .taken(let host, let linked, _, _):
                     let hint = linked
-                        ? "Use 'Sign in / Recover Account' or import your original ryunet_online.key, or pick another nickname."
+                        ? "Use 'Sign in / Create Account' or import your original ryunet_online.key, or pick another nickname."
                         : "Choose a different nickname, or import your original ryunet_online.key if you own this nickname on another PC."
                     postNotice("Nickname '\(effectiveOnlineNickname)' is already taken by another key on \(host). \(hint)", isError: true)
                 case .banned(let host, let reason):
@@ -1002,6 +1130,8 @@ final class LauncherStore {
             "BB_DLC_DIR": dataRootURL.appendingPathComponent("dlc").path,
             "BB_MODS_DIR": dataRootURL.appendingPathComponent("mods").path,
             "BB_MODS_CONFIG": dataRootURL.appendingPathComponent("mods.json").path,
+            "BB_CONTENT_DIR": dataRootURL.appendingPathComponent("content").path,
+            "BB_BUILTIN_CONTENT": isBuiltinContentEnabled ? "1" : "0",
             "BB_NEO": renderRes != "1080" ? "1" : "0",
             "BB_LANGUAGE": effectiveGameLanguageCode(),
             "BB_PRESENT_MODE": effectivePresentMode,
@@ -1010,9 +1140,10 @@ final class LauncherStore {
             "BB_DLC": launcherIni.bool("dlc", default: true) ? "1" : "0",
             "BB_DLC_DISABLED": launcherIni.string("dlc_disabled"),
             "BB_GRAPHICS_DRIVER": driverChoice.rawValue,
-            "BB_PAD_DEADZONE": String(min(126, max(0, Int((launcherIni.double("pad_deadzone", default: 0.12) * 127.0).rounded())))),
+            "BB_PAD_DEADZONE": String(min(126, max(0, Int((launcherIni.double("pad_deadzone", default: 0.06) * 127.0).rounded())))),
             "BB_PAD_DEADZONE_OUTER": String(min(127, max(1, Int((launcherIni.double("pad_deadzone_outer", default: 0.95) * 127.0).rounded())))),
             "BB_PAD_CENTER_CAL": launcherIni.bool("pad_center_cal", default: true) ? "1" : "0",
+            "BB_PAD_RUMBLE": launcherIni.bool("pad_rumble", default: true) ? "1" : "0",
             "BB_PROBE": arm64BinPath,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
@@ -1044,6 +1175,18 @@ final class LauncherStore {
         }
         if isPreExtractedInstall {
             env["BB_SKIP_GAME_CHECK"] = "1"
+        }
+        switch memoryProfileChoice {
+        case .lowMemory8GB:
+            env["BB_LOW_MEMORY"] = "1"
+        case .standard:
+            env["BB_LOW_MEMORY"] = "0"
+        case .auto:
+            break
+        }
+        let disabledTracks = gameIni.string("disabled_tracks").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !disabledTracks.isEmpty {
+            env["BB_DISABLED_TRACKS"] = disabledTracks
         }
 
         // Select native arm64 KosmicKrisp (Metal 4 Vulkan 1.4) or arm64 MoltenVK ICD
@@ -1153,14 +1296,99 @@ final class LauncherStore {
         gameIni.bool("online", default: false)
     }
 
+    var isCloudSyncEnabled: Bool {
+        gameIni.bool("cloud_sync", default: true)
+    }
+
+    func setCloudSyncEnabled(_ enabled: Bool) {
+        gameIni.setBool("cloud_sync", enabled)
+        saveGameIni()
+    }
+
+    var offlineSeasonTheme: SeasonThemeChoice {
+        let raw = gameIni.string("theme", default: "default").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return SeasonThemeChoice(rawValue: raw) ?? .default
+    }
+
+    func setOfflineSeasonTheme(_ choice: SeasonThemeChoice) {
+        if choice == .default {
+            gameIni.erase("theme")
+        } else {
+            gameIni.set("theme", choice.rawValue)
+        }
+        saveGameIni()
+    }
+
+    var titleThemeMode: TitleThemeChoice {
+        let raw = gameIni.string("title_theme").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return TitleThemeChoice(rawValue: raw) ?? .auto
+    }
+
+    func setTitleThemeMode(_ choice: TitleThemeChoice) {
+        if choice == .auto {
+            gameIni.erase("title_theme")
+        } else {
+            gameIni.set("title_theme", choice.rawValue)
+        }
+        saveGameIni()
+    }
+
+    var isBuiltinContentEnabled: Bool {
+        gameIni.bool("builtin_content", default: true)
+    }
+
+    func setBuiltinContentEnabled(_ enabled: Bool) {
+        gameIni.setBool("builtin_content", enabled)
+        saveGameIni()
+        if let current = onlineContentStatus {
+            let oldPack = current.builtinPack
+            let updatedPack = BuiltinContentPackStatus(
+                component: oldPack.component,
+                filename: oldPack.filename,
+                version: oldPack.version,
+                titleID: oldPack.titleID,
+                expectedSize: oldPack.expectedSize,
+                installed: oldPack.installed,
+                enabled: enabled,
+                path: oldPack.path
+            )
+            onlineContentStatus = OnlineContentStatusSnapshot(
+                contentKeyReady: current.contentKeyReady,
+                titleID: current.titleID,
+                contentDir: current.contentDir,
+                tracksDir: current.tracksDir,
+                manifestReachable: current.manifestReachable,
+                liveEvent: current.liveEvent,
+                builtinPack: updatedPack,
+                tracks: current.tracks
+            )
+        }
+    }
+
     var effectiveOnlineNickname: String {
         let name = gameIni.string("online_name").trimmingCharacters(in: .whitespacesAndNewlines)
         if !name.isEmpty { return name }
+        let userName = gameIni.string("user_name").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !userName.isEmpty && OnlineNicknameValidator.validate(userName).isValid {
+            return userName
+        }
         return gameIni.string("online_id").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var onlineNicknameValidation: OnlineNicknameValidator.ValidationResult {
         OnlineNicknameValidator.validate(effectiveOnlineNickname)
+    }
+
+    var isSignedInToOnlineAccount: Bool {
+        onlineNicknameValidation.isValid && onlineNickAvailability.isSignedInAccount
+    }
+
+    var signedInDiscordName: String {
+        onlineNickAvailability.linkedDiscordName
+    }
+
+    var isOnlineAccountBusy: Bool {
+        isDeviceLoginRunning || isPasswordLoginRunning || isUnlinkingDiscord
     }
 
     var effectiveOnlineServer: String {
@@ -1181,11 +1409,42 @@ final class LauncherStore {
         FileManager.default.fileExists(atPath: onlineKeyURL.path)
     }
 
+    func openRyuNetWebPortal(_ page: RyuNetPortalPage) {
+        guard let url = RyuNetPortal.url(
+            for: page,
+            rawHost: effectiveOnlineServer,
+            nickname: effectiveOnlineNickname
+        ) else {
+            postNotice("Could not build web portal URL for '\(effectiveOnlineServer)'.", isError: true)
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     func revealOnlineKeyInFinder() {
         if onlineKeyExists {
             NSWorkspace.shared.activateFileViewerSelecting([onlineKeyURL])
         } else {
             NSWorkspace.shared.open(dataRootURL)
+        }
+    }
+
+    func exportOnlineKey() {
+        guard let key = Self.readKeyFile(at: onlineKeyURL) else {
+            postNotice("No ryunet_online.key exists yet — sign in or launch online first.", isError: true)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export RyuNET Account Key (ryunet_online.key)"
+        panel.message = "Keep this file private. Anyone with this key can sign in as your unlinked nickname."
+        panel.nameFieldStringValue = "ryunet_online.key"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+
+        do {
+            try (key + "\n").write(to: dest, atomically: true, encoding: .utf8)
+            postNotice("Exported ryunet_online.key to '\(dest.lastPathComponent)'.")
+        } catch {
+            postNotice("Could not export ryunet_online.key: \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -1227,6 +1486,8 @@ final class LauncherStore {
         guard validation.isValid else {
             isCheckingOnlineNick = false
             onlineNickAvailability = .unchecked
+            onlineAvatarImage = nil
+            avatarCacheKey = ""
             return
         }
 
@@ -1242,20 +1503,77 @@ final class LauncherStore {
                 try? await Task.sleep(for: .milliseconds(450))
                 if Task.isCancelled { return }
             }
-            let result = await Self.probeRyuNetNickname(
+            let probe = await Self.probeRyuNetNickname(
                 nick: nick,
                 rawHost: rawHost,
                 port: port,
                 dataRoot: dataRoot
             )
             if Task.isCancelled { return }
+            onlineAccountRequired = probe.accountRequired
+
+            // If the account was renamed on https://octr.ryu7w7.xyz/cuenta/, follow the new nickname.
+            if let renamed = probe.renamedNick,
+               renamed != nick,
+               OnlineNicknameValidator.validate(renamed).isValid {
+                gameIni.set("online_name", renamed)
+                gameIni.set("user_name", renamed)
+                gameIni.erase("online_id")
+                saveGameIni()
+                postNotice("Your OCTR account was renamed on the web — updated nickname to '\(renamed)'.")
+                checkOnlineNicknameAvailability()
+                return
+            }
+
             isCheckingOnlineNick = false
-            onlineNickAvailability = result
+            onlineNickAvailability = probe.availability
+            if probe.availability.isHealthy {
+                refreshOnlineAvatar()
+            } else {
+                onlineAvatarImage = nil
+                avatarCacheKey = ""
+            }
         }
     }
 
+    private func applySignedInNickname(_ nick: String, statusMessage: String) {
+        let cleaned = nick.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty {
+            gameIni.set("online_name", cleaned)
+            gameIni.set("user_name", cleaned)
+            gameIni.erase("online_id")
+        }
+        if !isOnlineEnabled {
+            gameIni.setBool("online", true)
+            gameIni.setBool("patch_online_key", true)
+            reloadPatches()
+        }
+        saveGameIni()
+        deviceLoginError = false
+        deviceLoginStatus = statusMessage
+        postNotice(statusMessage)
+        avatarCacheKey = ""
+        checkOnlineNicknameAvailability()
+        refreshOnlineAnnouncement()
+        if cloudSavesLoaded {
+            refreshCloudSaves()
+        }
+    }
+
+    func copyDeviceLoginURL() {
+        guard !deviceLoginURL.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(deviceLoginURL, forType: .string)
+        postNotice("Copied OCTR sign-in link to clipboard.")
+    }
+
+    func reopenDeviceLoginURL() {
+        guard !deviceLoginURL.isEmpty, let url = URL(string: deviceLoginURL) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     func startRyuNetDeviceLogin() {
-        guard !isDeviceLoginRunning else { return }
+        guard !isOnlineAccountBusy else { return }
         deviceLoginTask?.cancel()
         isDeviceLoginRunning = true
         deviceLoginError = false
@@ -1299,21 +1617,31 @@ final class LauncherStore {
                 } else if startResp.json == nil {
                     deviceLoginStatus = "Could not reach \(rawHost): \(startResp.error ?? "no answer")."
                 } else {
-                    deviceLoginStatus = "This server does not support web account sign-in yet — enter a free nickname above."
+                    deviceLoginStatus = "This server does not support web account sign-in yet — enter a free nickname below."
                 }
                 return
             }
 
+            let pollInterval = max(2, min(10, (obj["interval"] as? Int) ?? 3))
+            let expiresIn = max(60, min(900, (obj["expiresIn"] as? Int) ?? 600))
+            let maxAttempts = max(1, expiresIn / pollInterval)
+
             deviceLoginCode = code
             deviceLoginURL = urlStr
-            deviceLoginStatus = "Opened RyuNET sign-in in your browser (code: \(code)). Authorize your account to link or recover your nickname on this Mac..."
-            NSWorkspace.shared.open(url)
+            let opened = NSWorkspace.shared.open(url)
+            if opened {
+                deviceLoginStatus = "Opened \(RyuNetPortal.cleanHost(rawHost)) in your browser (code: \(code)). Sign in with Discord or create your account to authorize this Mac..."
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(urlStr, forType: .string)
+                deviceLoginStatus = "Could not open browser automatically — the sign-in link was copied to your clipboard (code: \(code))."
+            }
 
             let encodedCode = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? code
             let pollPath = "/ryunet/device/poll?code=\(encodedCode)"
 
-            for _ in 0..<200 {
-                try? await Task.sleep(for: .seconds(3))
+            for _ in 0..<maxAttempts {
+                try? await Task.sleep(for: .seconds(pollInterval))
                 if Task.isCancelled { return }
 
                 let pollResp = await Self.ryuNetJSONRequest(
@@ -1331,19 +1659,12 @@ final class LauncherStore {
                 if status == "approved" {
                     let recoveredNick = ((pollResp.json?["nick"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     isDeviceLoginRunning = false
-                    deviceLoginError = false
                     deviceLoginCode = ""
                     deviceLoginURL = ""
-                    if !recoveredNick.isEmpty {
-                        gameIni.set("online_name", recoveredNick)
-                        gameIni.erase("online_id")
-                        saveGameIni()
-                        deviceLoginStatus = "Signed in — this Mac now plays as '\(recoveredNick)'."
-                        postNotice("RyuNET account linked: this Mac now plays as '\(recoveredNick)'.")
-                    } else {
-                        deviceLoginStatus = "Signed in on \(rawHost)."
-                    }
-                    checkOnlineNicknameAvailability()
+                    let msg = recoveredNick.isEmpty
+                        ? "Signed in on \(RyuNetPortal.cleanHost(rawHost))."
+                        : "Signed in — this Mac now plays as '\(recoveredNick)'."
+                    applySignedInNickname(recoveredNick, statusMessage: msg)
                     return
                 }
                 if status == "expired" {
@@ -1356,7 +1677,7 @@ final class LauncherStore {
                 deviceLoginError = true
                 deviceLoginCode = ""
                 deviceLoginURL = ""
-                deviceLoginStatus = "Sign-in code expired — click 'Sign in / Recover Account' to try again."
+                deviceLoginStatus = "Sign-in code expired — click 'Sign in / Create Account' to try again."
             }
         }
     }
@@ -1369,6 +1690,435 @@ final class LauncherStore {
         deviceLoginURL = ""
         deviceLoginError = false
         deviceLoginStatus = "Sign-in cancelled."
+    }
+
+    func startRyuNetPasswordLogin(nickname: String, password: String) {
+        let trimmedNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isOnlineAccountBusy, !trimmedNick.isEmpty, !password.isEmpty else { return }
+
+        let rawHost = effectiveOnlineServer
+        let host = RyuNetPortal.cleanHost(rawHost)
+        if RyuNetPortal.isBareIPAddress(host) {
+            deviceLoginError = true
+            deviceLoginStatus = "Password sign-in only travels over HTTPS and requires a server domain name (not an IP address). Use 'Sign in / Create Account' instead."
+            return
+        }
+
+        let port = effectiveOnlineHTTPPort
+        let dataRoot = dataRootURL
+        isPasswordLoginRunning = true
+        deviceLoginError = false
+        deviceLoginStatus = "Signing in as '\(trimmedNick)' on \(host) over HTTPS..."
+
+        Task {
+            let keyHex = Self.ensureOrReadOnlineKey(in: dataRoot)
+            guard !keyHex.isEmpty else {
+                isPasswordLoginRunning = false
+                deviceLoginError = true
+                deviceLoginStatus = "Could not create or read ryunet_online.key."
+                return
+            }
+
+            let payload: [String: String] = ["nick": trimmedNick, "password": password]
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload) else {
+                isPasswordLoginRunning = false
+                deviceLoginError = true
+                deviceLoginStatus = "Could not encode sign-in request."
+                return
+            }
+
+            let resp = await Self.ryuNetJSONRequest(
+                rawHost: rawHost,
+                port: port,
+                path: "/ryunet/account/login",
+                method: "POST",
+                jsonBody: jsonData,
+                keyHex: keyHex,
+                registerKey: true,
+                httpsOnly: true
+            )
+
+            isPasswordLoginRunning = false
+            let status = (resp.json?["status"] as? String) ?? ""
+            let err = (resp.json?["error"] as? String) ?? ""
+            if status == "ok" {
+                let accountNick = ((resp.json?["nick"] as? String) ?? trimmedNick).trimmingCharacters(in: .whitespacesAndNewlines)
+                applySignedInNickname(accountNick, statusMessage: "Signed in — this Mac now plays as '\(accountNick)'.")
+                return
+            }
+
+            deviceLoginError = true
+            if err == "wrong" {
+                deviceLoginStatus = "Wrong nickname or password."
+            } else if err == "too_many" {
+                deviceLoginStatus = "Too many attempts — wait 15 minutes before trying again."
+            } else if err == "banned" || err.hasPrefix("banned") {
+                deviceLoginStatus = "This Mac cannot sign in on \(host)."
+            } else if resp.json == nil {
+                deviceLoginStatus = "Could not reach \(host) over HTTPS: \(resp.error ?? "no answer")."
+            } else {
+                deviceLoginStatus = "The server did not accept the sign-in (\(err.isEmpty ? "HTTP \(resp.statusCode)" : err))."
+            }
+        }
+    }
+
+    func signOutRyuNetAccount() {
+        deviceLoginTask?.cancel()
+        deviceLoginTask = nil
+        nickCheckTask?.cancel()
+        avatarFetchTask?.cancel()
+        cloudSavesTask?.cancel()
+
+        isDeviceLoginRunning = false
+        isPasswordLoginRunning = false
+        deviceLoginCode = ""
+        deviceLoginURL = ""
+        deviceLoginError = false
+        deviceLoginStatus = ""
+
+        gameIni.erase("online_name")
+        gameIni.erase("online_id")
+        gameIni.erase("user_name")
+        saveGameIni()
+
+        onlineNickAvailability = .unchecked
+        onlineAvatarImage = nil
+        avatarCacheKey = ""
+        cloudSaves = []
+        cloudSavesLoaded = false
+        cloudSaveStatus = ""
+        cloudSaveError = false
+        postNotice("Signed out on this Mac. Your account, Wumpa Coins, trophies, and cloud saves remain safely stored on \(RyuNetPortal.cleanHost(effectiveOnlineServer)).")
+    }
+
+    func unlinkRyuNetDiscord() {
+        let nick = effectiveOnlineNickname
+        guard !isOnlineAccountBusy, OnlineNicknameValidator.validate(nick).isValid else { return }
+
+        let rawHost = effectiveOnlineServer
+        let port = effectiveOnlineHTTPPort
+        let dataRoot = dataRootURL
+        isUnlinkingDiscord = true
+        deviceLoginError = false
+        deviceLoginStatus = "Unlinking Discord from '\(nick)' on \(RyuNetPortal.cleanHost(rawHost))..."
+
+        Task {
+            let keyHex = Self.ensureOrReadOnlineKey(in: dataRoot)
+            let encoded = nick.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? nick
+            let resp = await Self.ryuNetJSONRequest(
+                rawHost: rawHost,
+                port: port,
+                path: "/ryunet/discord/unlink",
+                method: "POST",
+                formBody: "nick=\(encoded)",
+                keyHex: keyHex.isEmpty ? nil : keyHex
+            )
+
+            isUnlinkingDiscord = false
+            if (resp.json?["unlinked"] as? Bool) == true {
+                deviceLoginError = false
+                deviceLoginStatus = "Unlinked Discord from '\(nick)'. You can now change your nickname or link another account."
+                postNotice("Unlinked Discord from '\(nick)'.")
+                avatarCacheKey = ""
+                onlineAvatarImage = nil
+                checkOnlineNicknameAvailability()
+            } else {
+                deviceLoginError = true
+                deviceLoginStatus = "Could not unlink Discord on \(RyuNetPortal.cleanHost(rawHost)): \(resp.error ?? "request refused")."
+            }
+        }
+    }
+
+    func refreshOnlineAvatar(force: Bool = false) {
+        let nick = effectiveOnlineNickname
+        guard OnlineNicknameValidator.validate(nick).isValid else {
+            onlineAvatarImage = nil
+            avatarCacheKey = ""
+            return
+        }
+        let rawHost = effectiveOnlineServer
+        let port = effectiveOnlineHTTPPort
+        let host = RyuNetPortal.cleanHost(rawHost)
+        let cacheKey = "\(host)|\(nick)"
+        if !force && avatarCacheKey == cacheKey && onlineAvatarImage != nil {
+            return
+        }
+
+        avatarFetchTask?.cancel()
+        let dataRoot = dataRootURL
+        avatarFetchTask = Task {
+            let pngData = await Self.fetchRyuNetAvatarPNG(
+                nick: nick,
+                rawHost: rawHost,
+                port: port,
+                dataRoot: dataRoot
+            )
+            if Task.isCancelled { return }
+            avatarCacheKey = cacheKey
+            if let pngData, let image = NSImage(data: pngData) {
+                onlineAvatarImage = image
+            } else {
+                onlineAvatarImage = nil
+            }
+        }
+    }
+
+    func refreshOnlineAnnouncement() {
+        announcementTask?.cancel()
+        let rawHost = effectiveOnlineServer
+        let port = effectiveOnlineHTTPPort
+        announcementTask = Task {
+            let resp = await Self.ryuNetJSONRequest(
+                rawHost: rawHost,
+                port: port,
+                path: "/ryunet/announce",
+                method: "GET"
+            )
+            if Task.isCancelled { return }
+            guard let obj = resp.json,
+                  let text = obj["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                onlineAnnouncement = nil
+                return
+            }
+            let rawID: String
+            if let s = obj["id"] as? String {
+                rawID = s
+            } else if let n = obj["id"] as? Int {
+                rawID = String(n)
+            } else {
+                rawID = "0"
+            }
+            let expiresIn = (obj["expires_in"] as? Int) ?? 0
+            if rawID.isEmpty || rawID == "0" || expiresIn <= 0 {
+                onlineAnnouncement = nil
+                return
+            }
+            let level = (obj["level"] as? String) ?? "info"
+            onlineAnnouncement = OnlineServerAnnouncement(
+                id: rawID,
+                text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                level: level,
+                expiresIn: expiresIn
+            )
+        }
+    }
+
+    func refreshCloudSaves() {
+        let nick = effectiveOnlineNickname
+        guard OnlineNicknameValidator.validate(nick).isValid else {
+            cloudSaves = []
+            cloudSavesLoaded = false
+            cloudSaveError = true
+            cloudSaveStatus = "Sign in to your OCTR account (Online tab) to view cloud saves."
+            return
+        }
+        cloudSavesTask?.cancel()
+        isLoadingCloudSaves = true
+        cloudSaveError = false
+        cloudSaveStatus = "Fetching cloud saves from \(RyuNetPortal.cleanHost(effectiveOnlineServer))..."
+
+        let rawHost = effectiveOnlineServer
+        let port = effectiveOnlineHTTPPort
+        let dataRoot = dataRootURL
+
+        cloudSavesTask = Task {
+            let keyHex = Self.ensureOrReadOnlineKey(in: dataRoot)
+            guard !keyHex.isEmpty else {
+                isLoadingCloudSaves = false
+                cloudSaveError = true
+                cloudSaveStatus = "No ryunet_online.key available."
+                return
+            }
+            let encoded = nick.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? nick
+            let resp = await Self.ryuNetJSONRequest(
+                rawHost: rawHost,
+                port: port,
+                path: "/ryunet/saves/list?name=\(encoded)",
+                method: "GET",
+                keyHex: keyHex
+            )
+            if Task.isCancelled { return }
+            isLoadingCloudSaves = false
+
+            guard let obj = resp.json else {
+                cloudSaveError = true
+                cloudSaveStatus = "Could not query cloud saves: \(resp.error ?? "server unreachable")."
+                return
+            }
+            if let err = obj["error"] as? String, !err.isEmpty {
+                cloudSaveError = true
+                cloudSaveStatus = "Cloud saves unavailable: \(err)."
+                return
+            }
+
+            let rawList = (obj["saves"] as? [[String: Any]]) ?? []
+            var parsed: [CloudSaveVersion] = []
+            for item in rawList {
+                guard let id = item["id"] as? Int else { continue }
+                let title = (item["title"] as? String) ?? CTRConstants.americasTitleID
+                let size = (item["size"] as? Int64) ?? Int64((item["size"] as? Int) ?? 0)
+                let created = (item["created"] as? Int64) ?? Int64((item["created"] as? Int) ?? 0)
+                let source = (item["source"] as? String) ?? ""
+                parsed.append(CloudSaveVersion(id: id, title: title, size: size, created: created, source: source))
+            }
+            cloudSaves = parsed
+            cloudSavesLoaded = true
+            cloudSaveError = false
+            cloudSaveStatus = parsed.isEmpty
+                ? "No cloud saves yet — saves upload automatically after you play online, or click 'Upload Current Save'."
+                : ""
+        }
+    }
+
+    func uploadCloudSaveNow() {
+        guard !isSyncingCloudSave, !isGameRunning else { return }
+        guard OnlineNicknameValidator.validate(effectiveOnlineNickname).isValid else {
+            postNotice("Sign in to your OCTR account in the Online tab before uploading cloud saves.", isError: true)
+            return
+        }
+        guard let pythonPath = envStatus.pythonPath else {
+            postNotice("Python 3 runtime is required for cloud save sync.", isError: true)
+            return
+        }
+
+        let cliScript = engineRootURL.appendingPathComponent("scripts/cloud_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else {
+            postNotice("Missing scripts/cloud_cli.py in engine directory.", isError: true)
+            return
+        }
+
+        isSyncingCloudSave = true
+        cloudSaveError = false
+        cloudSaveStatus = "Uploading \(activeTitleID) save to \(RyuNetPortal.cleanHost(effectiveOnlineServer))..."
+
+        let dataPath = dataRootURL.path
+        let configPath = gameIniURL.path
+        let userPath = dataRootURL.appendingPathComponent("user").path
+        let titleID = activeTitleID
+        let rootURL = engineRootURL
+
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: [
+                        "-B", "-X", "utf8", cliScript,
+                        "upload",
+                        "--data", dataPath,
+                        "--config", configPath,
+                        "--user", userPath,
+                        "--title", titleID,
+                        "--force",
+                    ],
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            isSyncingCloudSave = false
+            let parsed = Self.parseLastJSONObject(from: result.output)
+            if let err = parsed?["error"] as? String, !err.isEmpty {
+                cloudSaveError = true
+                cloudSaveStatus = "Cloud upload failed: \(err)."
+                postNotice("Cloud save upload failed: \(err).", isError: true)
+            } else if let uploaded = parsed?["uploaded"], !(uploaded is NSNull) {
+                cloudSaveError = false
+                cloudSaveStatus = "Uploaded \(titleID) save to your OCTR account."
+                postNotice("Uploaded \(titleID) save to your OCTR cloud account.")
+                refreshCloudSaves()
+            } else if result.exitCode == 0 {
+                cloudSaveError = false
+                cloudSaveStatus = "No local \(titleID) save found to upload."
+            } else {
+                cloudSaveError = true
+                cloudSaveStatus = "Cloud upload failed (exit \(result.exitCode))."
+            }
+        }
+    }
+
+    func restoreCloudSave(_ version: CloudSaveVersion) {
+        guard !isSyncingCloudSave, !isGameRunning else { return }
+        guard let pythonPath = envStatus.pythonPath else {
+            postNotice("Python 3 runtime is required for cloud save restore.", isError: true)
+            return
+        }
+
+        let cliScript = engineRootURL.appendingPathComponent("scripts/cloud_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else {
+            postNotice("Missing scripts/cloud_cli.py in engine directory.", isError: true)
+            return
+        }
+
+        isSyncingCloudSave = true
+        cloudSaveError = false
+        cloudSaveStatus = "Downloading cloud save #\(version.id) (\(version.regionLabel))..."
+
+        let dataPath = dataRootURL.path
+        let configPath = gameIniURL.path
+        let userPath = dataRootURL.appendingPathComponent("user").path
+        let rootURL = engineRootURL
+
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: [
+                        "-B", "-X", "utf8", cliScript,
+                        "restore",
+                        "--data", dataPath,
+                        "--config", configPath,
+                        "--user", userPath,
+                        "--id", String(version.id),
+                    ],
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            isSyncingCloudSave = false
+            let parsed = Self.parseLastJSONObject(from: result.output)
+            if let err = parsed?["error"] as? String, !err.isEmpty {
+                cloudSaveError = true
+                cloudSaveStatus = "Could not restore cloud save: \(err)."
+                postNotice("Could not restore cloud save: \(err).", isError: true)
+            } else if result.exitCode == 0 {
+                let backupPath = (parsed?["backup"] as? String) ?? ""
+                let backupNote = backupPath.isEmpty ? "" : " Previous save backed up to \(URL(fileURLWithPath: backupPath).lastPathComponent)."
+                cloudSaveError = false
+                cloudSaveStatus = "Restored cloud save (\(version.regionLabel)).\(backupNote)"
+                postNotice("Restored cloud save (\(version.regionLabel)).\(backupNote)")
+                reloadSaves()
+            } else {
+                cloudSaveError = true
+                cloudSaveStatus = "Could not restore cloud save (exit \(result.exitCode))."
+            }
+        }
+    }
+
+    private nonisolated static func parseLastJSONObject(from output: String) -> [String: Any]? {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let lineStart = trimmed.range(of: "\n{", options: .backwards) {
+            let slice = String(trimmed[trimmed.index(after: lineStart.lowerBound)...])
+            if let data = slice.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+        }
+        if let brace = trimmed.firstIndex(of: "{") {
+            let slice = String(trimmed[brace...])
+            if let data = slice.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+        }
+        return nil
     }
 
     func testRyuNetConnection() {
@@ -1385,13 +2135,626 @@ final class LauncherStore {
             isTestingOnline = false
             onlineTestOK = ok
             onlineTestStatus = message
-            if ok && onlineNicknameValidation.isValid {
-                checkOnlineNicknameAvailability()
+            if ok {
+                refreshOnlineAnnouncement()
+                refreshOnlineContentStatus()
+                if onlineNicknameValidation.isValid {
+                    checkOnlineNicknameAvailability()
+                }
             }
         }
     }
 
+    // MARK: - Online Events, Built-in Content Pack & Tracks
+
+    func refreshOnlineContentStatus() {
+        guard let pythonPath = envStatus.pythonPath else { return }
+        let cliScript = engineRootURL.appendingPathComponent("scripts/content_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else { return }
+
+        onlineContentTask?.cancel()
+        isLoadingOnlineContent = true
+
+        let settingsPath = gameIniURL.path
+        let dataPath = dataRootURL.path
+        let gamePath = gameDirPath
+        let sacredfirePath = envStatus.arm64SacredfireBinaryPath
+        let titleID = activeTitleID
+        let rootURL = engineRootURL
+
+        onlineContentTask = Task {
+            var args = [
+                "-B", "-X", "utf8", cliScript,
+                "status",
+                "--settings", settingsPath,
+                "--data", dataPath,
+                "--title-id", titleID,
+            ]
+            if !gamePath.isEmpty {
+                args += ["--game", gamePath]
+            }
+            if let sacredfirePath, !sacredfirePath.isEmpty {
+                args += ["--sacredfire", sacredfirePath]
+            }
+
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: args,
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            if Task.isCancelled { return }
+            isLoadingOnlineContent = false
+            if let parsed = Self.parseLastJSONObject(from: result.output),
+               let snapshot = Self.parseOnlineContentStatus(from: parsed) {
+                onlineContentStatus = snapshot
+            }
+        }
+    }
+
+    func downloadBuiltinContentPack() {
+        guard !isDownloadingBuiltinPack, !isGameRunning else { return }
+        guard let pythonPath = envStatus.pythonPath else {
+            postNotice("Python 3 runtime is required to download the OCTR content pack.", isError: true)
+            return
+        }
+        let cliScript = engineRootURL.appendingPathComponent("scripts/content_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else {
+            postNotice("Missing scripts/content_cli.py in engine directory.", isError: true)
+            return
+        }
+
+        let edition = onlineContentStatus?.builtinPack.editionArg ?? (isEuropeanEdition ? "eu" : "usa")
+        let editionLabel = edition == "eu" ? "EU (CUSA14876)" : "USA (CUSA13795)"
+        isDownloadingBuiltinPack = true
+        builtinPackDownloadPercent = 0
+        builtinPackDownloadError = false
+        builtinPackDownloadStatus = "Downloading OCTR Built-in Content Pack (\(editionLabel))..."
+
+        let dataPath = dataRootURL.path
+        let rootURL = engineRootURL
+
+        builtinPackDownloadTask?.cancel()
+        builtinPackDownloadTask = Task {
+            let (exitCode, fullOutput) = await Task.detached(priority: .utility) { [weak self] () -> (Int32, String) in
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: pythonPath)
+                process.arguments = [
+                    "-B", "-X", "utf8", cliScript,
+                    "download-pack", edition,
+                    "--data", dataPath,
+                ]
+                process.currentDirectoryURL = rootURL
+                process.environment = Self.sanitizedChildEnvironment(overrides: [
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONNOUSERSITE": "1",
+                    "PYTHONUNBUFFERED": "1",
+                ])
+
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = pipe
+                process.standardInput = FileHandle.nullDevice
+
+                do {
+                    try process.run()
+                } catch {
+                    return (-1, error.localizedDescription)
+                }
+                try? pipe.fileHandleForWriting.close()
+
+                let readHandle = pipe.fileHandleForReading
+                var collected = Data()
+                var lineBuffer = Data()
+
+                while true {
+                    let chunk = (try? readHandle.read(upToCount: 4096)) ?? Data()
+                    if chunk.isEmpty { break }
+                    collected.append(chunk)
+                    lineBuffer.append(chunk)
+                    while let nl = lineBuffer.firstIndex(of: UInt8(ascii: "\n")) {
+                        let lineData = Data(lineBuffer[lineBuffer.startIndex..<nl])
+                        lineBuffer = Data(lineBuffer[lineBuffer.index(after: nl)...])
+                        let line = String(decoding: lineData, as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if line.hasPrefix("@progress update ") {
+                            let parts = line.split(separator: " ")
+                            if parts.count >= 3, let pct = Int(parts[2]) {
+                                let clamped = max(0, min(100, pct))
+                                let ver = parts.count >= 4 ? String(parts[3]) : ""
+                                await MainActor.run { [weak self] in
+                                    guard let self else { return }
+                                    self.builtinPackDownloadPercent = clamped
+                                    if clamped >= 100 {
+                                        self.builtinPackDownloadStatus = "Verifying SHA-256 checksum..."
+                                    } else {
+                                        let verNote = ver.isEmpty ? "" : " v\(ver)"
+                                        self.builtinPackDownloadStatus = "Downloading OCTR Content Pack\(verNote) (\(editionLabel)) — \(clamped)%"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                try? readHandle.close()
+                process.waitUntilExit()
+                return (process.terminationStatus, String(decoding: collected, as: UTF8.self))
+            }.value
+
+            isDownloadingBuiltinPack = false
+            let parsed = Self.parseLastJSONObject(from: fullOutput)
+            let ok = (parsed?["ok"] as? Bool) ?? (exitCode == 0)
+            if ok {
+                builtinPackDownloadPercent = 100
+                builtinPackDownloadError = false
+                builtinPackDownloadStatus = "OCTR Built-in Content Pack (\(editionLabel)) installed and verified."
+                postNotice("OCTR Built-in Content Pack (\(editionLabel)) installed and ready for launch.")
+            } else {
+                let err = (parsed?["error"] as? String) ?? "Download failed (exit \(exitCode))."
+                builtinPackDownloadError = true
+                builtinPackDownloadStatus = err
+                postNotice("Could not download OCTR Built-in Content Pack: \(err)", isError: true)
+            }
+            refreshOnlineContentStatus()
+        }
+    }
+
+    func openCustomTracksFolder() {
+        let tracksURL = dataRootURL.appendingPathComponent("content/tracks", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tracksURL, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(tracksURL)
+    }
+
+    func installCustomTrack() {
+        guard !isManagingCustomTracks, !isGameRunning else { return }
+        guard let pythonPath = envStatus.pythonPath else {
+            postNotice("Python 3 runtime is required to install custom tracks.", isError: true)
+            return
+        }
+        let cliScript = engineRootURL.appendingPathComponent("scripts/content_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else {
+            postNotice("Missing scripts/content_cli.py in engine directory.", isError: true)
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = "Import Custom Track (.zip or Folder)"
+        panel.message = "Select a custom track .zip archive or folder containing track.json."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        if let zipType = UTType(filenameExtension: "zip") {
+            panel.allowedContentTypes = [zipType, .folder]
+        }
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+
+        isManagingCustomTracks = true
+        customTracksActionError = false
+        customTracksActionStatus = "Validating and importing '\(picked.lastPathComponent)'..."
+
+        let dataPath = dataRootURL.path
+        let sacredfirePath = envStatus.arm64SacredfireBinaryPath
+        let rootURL = engineRootURL
+
+        Task {
+            var args = [
+                "-B", "-X", "utf8", cliScript,
+                "install-track", picked.path,
+                "--data", dataPath,
+            ]
+            if let sacredfirePath, !sacredfirePath.isEmpty {
+                args += ["--sacredfire", sacredfirePath]
+            }
+
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: args,
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            isManagingCustomTracks = false
+            let parsed = Self.parseLastJSONObject(from: result.output)
+            let ok = (parsed?["ok"] as? Bool) ?? (result.exitCode == 0)
+            if ok, let track = parsed?["track"] as? [String: Any] {
+                let name = (track["name"] as? String) ?? (track["id"] as? String) ?? picked.lastPathComponent
+                let readable = (track["readable"] as? Bool) ?? true
+                customTracksActionError = false
+                if readable {
+                    customTracksActionStatus = "Installed custom track '\(name)'. It will appear in Power Charged & Online Voting on next launch."
+                    postNotice("Installed custom track '\(name)'.")
+                } else {
+                    customTracksActionStatus = "Installed '\(name)', but it is OCTRENC1-encrypted and requires a runtime built with SACREDFIRE_CONTENT_KEY_FILE."
+                    postNotice("Installed encrypted track '\(name)' — rebuild with SACREDFIRE_CONTENT_KEY_FILE to load it.", isError: true)
+                }
+            } else {
+                let err = (parsed?["error"] as? String)
+                    ?? (result.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "Import failed (exit \(result.exitCode))."
+                        : result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+                customTracksActionError = true
+                customTracksActionStatus = err
+                postNotice("Could not install custom track: \(err)", isError: true)
+            }
+            refreshOnlineContentStatus()
+        }
+    }
+
+    func setCustomTrackEnabled(_ track: OnlineTrackEntry, enabled: Bool) {
+        guard !isManagingCustomTracks else { return }
+        guard let pythonPath = envStatus.pythonPath else {
+            postNotice("Python 3 runtime is required to update track settings.", isError: true)
+            return
+        }
+        let cliScript = engineRootURL.appendingPathComponent("scripts/content_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else { return }
+
+        isManagingCustomTracks = true
+        customTracksActionError = false
+        let settingsPath = gameIniURL.path
+        let rootURL = engineRootURL
+        let trackID = track.id
+        let trackName = track.name
+
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: [
+                        "-B", "-X", "utf8", cliScript,
+                        "set-track-enabled", trackID, enabled ? "1" : "0",
+                        "--settings", settingsPath,
+                    ],
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            isManagingCustomTracks = false
+            gameIni.load(from: gameIniURL)
+            let parsed = Self.parseLastJSONObject(from: result.output)
+            let ok = (parsed?["ok"] as? Bool) ?? (result.exitCode == 0)
+            if ok {
+                customTracksActionError = false
+                customTracksActionStatus = enabled
+                    ? "Enabled custom track '\(trackName)'."
+                    : "Disabled custom track '\(trackName)' (it will be skipped on next launch)."
+            } else {
+                let err = (parsed?["error"] as? String) ?? "Failed to update track state."
+                customTracksActionError = true
+                customTracksActionStatus = err
+                postNotice(err, isError: true)
+            }
+            refreshOnlineContentStatus()
+        }
+    }
+
+    func removeCustomTrack(_ track: OnlineTrackEntry) {
+        guard !isManagingCustomTracks, !isGameRunning else { return }
+        guard let pythonPath = envStatus.pythonPath else { return }
+        let cliScript = engineRootURL.appendingPathComponent("scripts/content_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else { return }
+
+        isManagingCustomTracks = true
+        customTracksActionError = false
+        customTracksActionStatus = "Removing '\(track.name)'..."
+
+        let dataPath = dataRootURL.path
+        let rootURL = engineRootURL
+        let trackID = track.id
+        let trackName = track.name
+
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: [
+                        "-B", "-X", "utf8", cliScript,
+                        "remove-track", trackID,
+                        "--data", dataPath,
+                    ],
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            isManagingCustomTracks = false
+            let parsed = Self.parseLastJSONObject(from: result.output)
+            let ok = (parsed?["ok"] as? Bool) ?? (result.exitCode == 0)
+            if ok {
+                customTracksActionError = false
+                customTracksActionStatus = "Removed custom track '\(trackName)'."
+                postNotice("Removed custom track '\(trackName)'.")
+            } else {
+                let err = (parsed?["error"] as? String) ?? "Could not remove track '\(trackName)'."
+                customTracksActionError = true
+                customTracksActionStatus = err
+                postNotice(err, isError: true)
+            }
+            refreshOnlineContentStatus()
+        }
+    }
+
+    func verifyServerTracks() {
+        guard !isManagingCustomTracks else { return }
+        guard let pythonPath = envStatus.pythonPath else { return }
+        let cliScript = engineRootURL.appendingPathComponent("scripts/content_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else { return }
+
+        isManagingCustomTracks = true
+        customTracksActionError = false
+        customTracksActionStatus = "Verifying tracks against \(effectiveOnlineServer) manifest..."
+
+        let settingsPath = gameIniURL.path
+        let dataPath = dataRootURL.path
+        let rootURL = engineRootURL
+
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: [
+                        "-B", "-X", "utf8", cliScript,
+                        "scan",
+                        "--settings", settingsPath,
+                        "--data", dataPath,
+                    ],
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            isManagingCustomTracks = false
+            let parsed = Self.parseLastJSONObject(from: result.output)
+            let ok = (parsed?["ok"] as? Bool) ?? (result.exitCode == 0)
+            if ok {
+                let rows = (parsed?["tracks"] as? [[String: Any]]) ?? []
+                let okCount = rows.filter { ($0["state"] as? String) == "ok" }.count
+                let missing = rows.filter { ($0["state"] as? String) == "missing" }.count
+                let outdated = rows.filter { ($0["state"] as? String) == "outdated" }.count
+                let damaged = rows.filter { ($0["state"] as? String) == "damaged" }.count
+                var parts = ["\(okCount) verified"]
+                if missing > 0 { parts.append("\(missing) not downloaded") }
+                if outdated > 0 { parts.append("\(outdated) outdated") }
+                if damaged > 0 { parts.append("\(damaged) damaged") }
+                customTracksActionError = damaged > 0
+                customTracksActionStatus = "Server track check: \(parts.joined(separator: ", "))."
+                postNotice(customTracksActionStatus, isError: damaged > 0)
+            } else {
+                let err = (parsed?["error"] as? String) ?? "Could not verify server tracks."
+                customTracksActionError = true
+                customTracksActionStatus = err
+                postNotice(err, isError: true)
+            }
+            refreshOnlineContentStatus()
+        }
+    }
+
+    func syncAndRepairServerTracks() {
+        guard !isManagingCustomTracks, !isGameRunning else { return }
+        guard let pythonPath = envStatus.pythonPath else { return }
+        let cliScript = engineRootURL.appendingPathComponent("scripts/content_cli.py").path
+        guard FileManager.default.fileExists(atPath: cliScript) else { return }
+
+        isManagingCustomTracks = true
+        customTracksActionError = false
+        customTracksActionStatus = "Syncing & verifying official server tracks from \(effectiveOnlineServer)..."
+
+        let settingsPath = gameIniURL.path
+        let dataPath = dataRootURL.path
+        let sacredfirePath = envStatus.arm64SacredfireBinaryPath
+        let rootURL = engineRootURL
+
+        Task {
+            var args = [
+                "-B", "-X", "utf8", cliScript,
+                "repair",
+                "--settings", settingsPath,
+                "--data", dataPath,
+            ]
+            if let sacredfirePath, !sacredfirePath.isEmpty {
+                args += ["--sacredfire", sacredfirePath]
+            }
+
+            let result = await Task.detached(priority: .utility) {
+                Self.runCommandSync(
+                    executable: pythonPath,
+                    arguments: args,
+                    currentDirectory: rootURL,
+                    environmentOverrides: [
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1",
+                    ]
+                )
+            }.value
+
+            isManagingCustomTracks = false
+            let parsed = Self.parseLastJSONObject(from: result.output)
+            let ok = (parsed?["ok"] as? Bool) ?? (result.exitCode == 0)
+            if ok {
+                let changedIDs = (parsed?["changed"] as? [String]) ?? []
+                customTracksActionError = false
+                customTracksActionStatus = changedIDs.isEmpty
+                    ? "All server tracks are already up to date."
+                    : "Downloaded and verified \(changedIDs.count) server track(s): \(changedIDs.joined(separator: ", "))."
+                postNotice(customTracksActionStatus)
+            } else {
+                let err = (parsed?["error"] as? String) ?? "Could not sync server tracks."
+                customTracksActionError = true
+                customTracksActionStatus = err
+                postNotice(err, isError: true)
+            }
+            refreshOnlineContentStatus()
+        }
+    }
+
+    private nonisolated static func parseOnlineContentStatus(from obj: [String: Any]) -> OnlineContentStatusSnapshot? {
+        func intValue(_ val: Any?) -> Int? {
+            if let i = val as? Int { return i }
+            if let n = val as? NSNumber { return n.intValue }
+            return nil
+        }
+        func int64Value(_ val: Any?) -> Int64 {
+            if let i = val as? Int64 { return i }
+            if let i = val as? Int { return Int64(i) }
+            if let n = val as? NSNumber { return n.int64Value }
+            return 0
+        }
+
+        let keyReady = (obj["content_key_ready"] as? Bool) ?? false
+        let titleID = (obj["title_id"] as? String) ?? CTRConstants.americasTitleID
+        let contentDir = (obj["content_dir"] as? String) ?? ""
+        let tracksDir = (obj["tracks_dir"] as? String) ?? ""
+        let manifestReachable = (obj["manifest_reachable"] as? Bool) ?? false
+
+        let rawEvent = (obj["live_event"] as? [String: Any]) ?? [:]
+        let liveEvent = LiveServerEventStatus(
+            reachable: (rawEvent["reachable"] as? Bool) ?? false,
+            server: (rawEvent["server"] as? String) ?? OnlineNicknameValidator.defaultServer,
+            error: rawEvent["error"] as? String,
+            theme: (rawEvent["theme"] as? String) ?? "default",
+            hiddenObjects: intValue(rawEvent["hidden_objects"]),
+            goldenOdds: intValue(rawEvent["golden_odds"]),
+            endRaceTimeout: intValue(rawEvent["end_race_timeout"]),
+            itemsID: (rawEvent["items_id"] as? String) ?? "",
+            itemsName: (rawEvent["items_name"] as? String) ?? "default",
+            itemlessMatchmaking: (rawEvent["itemless_matchmaking"] as? Bool) ?? false
+        )
+
+        let rawPack = (obj["builtin_pack"] as? [String: Any]) ?? [:]
+        let builtinPack = BuiltinContentPackStatus(
+            component: (rawPack["component"] as? String) ?? (titleID == CTRConstants.europeTitleID ? "content-eu" : "content-usa"),
+            filename: (rawPack["filename"] as? String) ?? "",
+            version: (rawPack["version"] as? String) ?? "",
+            titleID: (rawPack["title_id"] as? String) ?? titleID,
+            expectedSize: int64Value(rawPack["size"]),
+            installed: (rawPack["installed"] as? Bool) ?? false,
+            enabled: (rawPack["enabled"] as? Bool) ?? true,
+            path: (rawPack["path"] as? String) ?? ""
+        )
+
+        let rawTracks = (obj["tracks"] as? [[String: Any]]) ?? []
+        var tracks: [OnlineTrackEntry] = []
+        for item in rawTracks {
+            guard let id = item["id"] as? String, !id.isEmpty else { continue }
+            tracks.append(OnlineTrackEntry(
+                id: id,
+                name: (item["name"] as? String) ?? id,
+                version: (item["version"] as? String) ?? "",
+                level: (item["level"] as? String) ?? "",
+                source: (item["source"] as? String) ?? "local",
+                installed: (item["installed"] as? Bool) ?? false,
+                encrypted: (item["encrypted"] as? Bool) ?? false,
+                readable: (item["readable"] as? Bool) ?? false,
+                enabled: (item["enabled"] as? Bool) ?? true,
+                state: (item["state"] as? String) ?? "ready",
+                size: int64Value(item["size"])
+            ))
+        }
+
+        return OnlineContentStatusSnapshot(
+            contentKeyReady: keyReady,
+            titleID: titleID,
+            contentDir: contentDir,
+            tracksDir: tracksDir,
+            manifestReachable: manifestReachable,
+            liveEvent: liveEvent,
+            builtinPack: builtinPack,
+            tracks: tracks
+        )
+    }
+
     // MARK: - RyuNET Cryptographic Proof & Key Helpers
+
+    private nonisolated static let ryuNetClockState = OSAllocatedUnfairLock<(offset: Int64, usesStamps: Bool)>(
+        initialState: (offset: 0, usesStamps: false)
+    )
+
+    private nonisolated static let cachedRyuNetMachineHeader: String = {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard service != 0 else { return "" }
+        defer { IOObjectRelease(service) }
+        guard let uuidProp = IORegistryEntryCreateCFProperty(
+            service,
+            "IOPlatformUUID" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() as? String else {
+            return ""
+        }
+        let cleaned = uuidProp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawHex = cleaned.replacingOccurrences(of: "-", with: "")
+        guard let rawBytes = hexToBytes(rawHex), rawBytes.count == 16 else { return "" }
+        let placeholder: [UInt8] = [0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 9]
+        if rawBytes.allSatisfy({ $0 == 0 }) || rawBytes.allSatisfy({ $0 == 0xFF })
+            || rawBytes == placeholder || Set(rawBytes).count < 4 {
+            return ""
+        }
+        func machineDigest(_ kind: String, _ value: String) -> String {
+            let digest = SHA256.hash(data: Data("octr-machine-v1/\(kind)/\(value)".utf8))
+            return String(digest.map { String(format: "%02x", $0) }.joined().prefix(32))
+        }
+        return "\(machineDigest("system", cleaned)).\(machineDigest("board", rawHex))"
+    }()
+
+    private nonisolated static func currentClockOffset() -> Int64 {
+        ryuNetClockState.withLock { $0.offset }
+    }
+
+    private nonisolated static func updateClockOffset(from http: HTTPURLResponse, clockToken: String) -> Bool {
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        var serverSec: Int64?
+
+        if let stamp = http.value(forHTTPHeaderField: "X-RyuNET-Time") {
+            let parts = stamp.split(separator: " ")
+            ryuNetClockState.withLock { $0.usesStamps = true }
+            if parts.count == 2, parts[1] == clockToken, let parsed = Int64(parts[0]) {
+                serverSec = parsed
+            }
+        } else {
+            let usesStamps = ryuNetClockState.withLock { $0.usesStamps }
+            if !usesStamps,
+               http.value(forHTTPHeaderField: "Age") == nil,
+               let dateHeader = http.value(forHTTPHeaderField: "Date") {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = TimeZone(secondsFromGMT: 0)
+                formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+                if let parsedDate = formatter.date(from: dateHeader) {
+                    serverSec = Int64(parsedDate.timeIntervalSince1970)
+                }
+            }
+        }
+
+        guard let serverSec else { return false }
+        let rawOffset = serverSec - nowSec
+        let newOffset: Int64 = abs(rawOffset) > 5 ? rawOffset : 0
+        return ryuNetClockState.withLock { state in
+            let delta = abs(newOffset - state.offset)
+            state.offset = newOffset
+            return delta > 240
+        }
+    }
 
     private nonisolated static func isValidHexKey(_ s: String) -> Bool {
         s.count == 64 && s.unicodeScalars.allSatisfy {
@@ -1528,26 +2891,33 @@ final class LauncherStore {
         path: String,
         method: String = "GET",
         formBody: String? = nil,
+        jsonBody: Data? = nil,
         keyHex: String? = nil,
-        registerKey: Bool = false
+        registerKey: Bool = false,
+        httpsOnly: Bool = false
     ) async -> (json: [String: Any]?, statusCode: Int, error: String?) {
         let (host, httpPort) = cleanHostAndPort(rawHost: rawHost, port: port)
-        let isIP = host.allSatisfy { $0.isNumber || $0 == "." || $0 == ":" }
+        let isIP = RyuNetPortal.isBareIPAddress(host)
         var candidates: [String] = []
         if !isIP {
             candidates.append("https://\(host)\(path)")
         }
-        candidates.append("http://\(host):\(httpPort)\(path)")
+        if !httpsOnly {
+            candidates.append("http://\(host):\(httpPort)\(path)")
+        }
+        guard !candidates.isEmpty else {
+            return (nil, 0, "HTTPS requires a domain name")
+        }
 
         let khash = keyHex.flatMap { deriveRyuNetKeyHash(keyHex: $0, host: host) }
+        let machineID = cachedRyuNetMachineHeader
 
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 10
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        var clockOffset: Int64 = 0
         var lastError = "Server unreachable"
 
         for urlString in candidates {
@@ -1559,14 +2929,25 @@ final class LauncherStore {
                 req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                 let clockToken = randomClockToken()
                 req.setValue(clockToken, forHTTPHeaderField: "X-RyuNET-Clock")
+                if !machineID.isEmpty {
+                    req.setValue(machineID, forHTTPHeaderField: "X-RyuNET-Machine")
+                }
                 if let khash {
-                    let proof = ryuNetProofHeader(keyHash: khash, method: method, target: path, clockOffset: clockOffset)
+                    let proof = ryuNetProofHeader(
+                        keyHash: khash,
+                        method: method,
+                        target: path,
+                        clockOffset: currentClockOffset()
+                    )
                     req.setValue(proof, forHTTPHeaderField: "X-RyuNET-Proof")
                     if registerKey {
                         req.setValue(khash, forHTTPHeaderField: "X-RyuNET-Key-Hash")
                     }
                 }
-                if let formBody {
+                if let jsonBody {
+                    req.httpBody = jsonBody
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                } else if let formBody {
                     req.httpBody = Data(formBody.utf8)
                     req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
                 }
@@ -1575,18 +2956,9 @@ final class LauncherStore {
                     let (data, response) = try await session.data(for: req)
                     guard let http = response as? HTTPURLResponse else { continue }
 
-                    // Sync server clock offset if X-RyuNET-Time echoes our token
-                    if let stamp = http.value(forHTTPHeaderField: "X-RyuNET-Time") {
-                        let parts = stamp.split(separator: " ")
-                        if parts.count == 2,
-                           parts[1] == clockToken,
-                           let serverSec = Int64(parts[0]) {
-                            let newOffset = serverSec - Int64(Date().timeIntervalSince1970)
-                            if abs(newOffset - clockOffset) > 240 && attempt == 1 {
-                                clockOffset = newOffset
-                                continue
-                            }
-                        }
+                    let clockShiftedSignificantly = updateClockOffset(from: http, clockToken: clockToken)
+                    if khash != nil && clockShiftedSignificantly && attempt == 1 {
+                        continue
                     }
 
                     let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
@@ -1608,12 +2980,80 @@ final class LauncherStore {
         return (nil, 0, lastError)
     }
 
+    private nonisolated static func fetchRyuNetAvatarPNG(
+        nick: String,
+        rawHost: String,
+        port: String,
+        dataRoot: URL
+    ) async -> Data? {
+        let (host, httpPort) = cleanHostAndPort(rawHost: rawHost, port: port)
+        let encoded = nick.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? nick
+        let path = "/ryunet/avatar?name=\(encoded)&who=\(encoded)"
+        let ownKey = ensureOrReadOnlineKey(in: dataRoot)
+        let khash = ownKey.isEmpty ? nil : deriveRyuNetKeyHash(keyHex: ownKey, host: host)
+
+        var candidates: [String] = []
+        if !RyuNetPortal.isBareIPAddress(host) {
+            candidates.append("https://\(host)\(path)")
+        }
+        candidates.append("http://\(host):\(httpPort)\(path)")
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let machineID = cachedRyuNetMachineHeader
+        for urlString in candidates {
+            guard let url = URL(string: urlString) else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue("SacredFire launcher", forHTTPHeaderField: "User-Agent")
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            let clockToken = randomClockToken()
+            req.setValue(clockToken, forHTTPHeaderField: "X-RyuNET-Clock")
+            if !machineID.isEmpty {
+                req.setValue(machineID, forHTTPHeaderField: "X-RyuNET-Machine")
+            }
+            if let khash {
+                let proof = ryuNetProofHeader(
+                    keyHash: khash,
+                    method: "GET",
+                    target: path,
+                    clockOffset: currentClockOffset()
+                )
+                req.setValue(proof, forHTTPHeaderField: "X-RyuNET-Proof")
+            }
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else { continue }
+                _ = updateClockOffset(from: http, clockToken: clockToken)
+                guard (200...299).contains(http.statusCode),
+                      data.count >= 8,
+                      data[0] == 0x89, data[1] == 0x50, data[2] == 0x4E, data[3] == 0x47 else {
+                    continue
+                }
+                return data
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
+    private nonisolated struct RyuNetNickProbeResult: Sendable {
+        let availability: OnlineNicknameAvailability
+        let accountRequired: Bool
+        let renamedNick: String?
+    }
+
     private nonisolated static func probeRyuNetNickname(
         nick: String,
         rawHost: String,
         port: String,
         dataRoot: URL
-    ) async -> OnlineNicknameAvailability {
+    ) async -> RyuNetNickProbeResult {
         let (host, _) = cleanHostAndPort(rawHost: rawHost, port: port)
         let encoded = nick.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? nick
         let path = "/ryunet/nick?name=\(encoded)"
@@ -1627,12 +3067,30 @@ final class LauncherStore {
             keyHex: ownKey.isEmpty ? nil : ownKey
         )
         guard let obj = resp.json else {
-            return .unreachable(host: host, error: resp.error ?? "No response")
+            return RyuNetNickProbeResult(
+                availability: .unreachable(host: host, error: resp.error ?? "No response"),
+                accountRequired: false,
+                renamedNick: nil
+            )
         }
 
+        let accountRequired = (obj["account_required"] as? Bool) ?? false
+        let renamedNick = (obj["renamed"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let bannedText = obj["banned"] as? String, !bannedText.isEmpty {
+            return RyuNetNickProbeResult(
+                availability: .banned(host: host, reason: bannedText),
+                accountRequired: accountRequired,
+                renamedNick: nil
+            )
+        }
         if let banned = obj["banned"] as? Bool, banned {
             let reason = (obj["ban_reason"] as? String) ?? (obj["reason"] as? String) ?? "Banned on server"
-            return .banned(host: host, reason: reason)
+            return RyuNetNickProbeResult(
+                availability: .banned(host: host, reason: reason),
+                accountRequired: accountRequired,
+                renamedNick: nil
+            )
         }
 
         let status = (obj["status"] as? String) ?? ""
@@ -1641,11 +3099,12 @@ final class LauncherStore {
         let discordAvail = (obj["discord_link"] as? Bool) ?? false
         let steamAvail = (obj["steam_link"] as? Bool) ?? false
 
+        let availability: OnlineNicknameAvailability
         switch status {
         case "free":
-            return .free(host: host)
+            availability = .free(host: host)
         case "yours":
-            return .yours(host: host, linked: linked, discord: discord, keySwitched: false)
+            availability = .yours(host: host, linked: linked, discord: discord, keySwitched: false)
         case "taken":
             // Try any other saved keys on this Mac before reporting taken
             for candidateKey in knownOnlineKeys(in: dataRoot) where candidateKey != ownKey {
@@ -1661,17 +3120,29 @@ final class LauncherStore {
                    writeOnlineKey(candidateKey, in: dataRoot) {
                     let altLinked = (altObj["linked"] as? Bool) ?? false
                     let altDiscord = (altObj["discord"] as? String) ?? ""
-                    return .yours(host: host, linked: altLinked, discord: altDiscord, keySwitched: true)
+                    let altAccountReq = (altObj["account_required"] as? Bool) ?? accountRequired
+                    let altRenamed = (altObj["renamed"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return RyuNetNickProbeResult(
+                        availability: .yours(host: host, linked: altLinked, discord: altDiscord, keySwitched: true),
+                        accountRequired: altAccountReq,
+                        renamedNick: altRenamed
+                    )
                 }
             }
-            return .taken(host: host, linked: linked, discordAvailable: discordAvail, steamAvailable: steamAvail)
+            availability = .taken(host: host, linked: linked, discordAvailable: discordAvail, steamAvailable: steamAvail)
         case "reserved":
-            return .reserved(host: host)
+            availability = .reserved(host: host)
         case "invalid":
-            return .invalid(host: host)
+            availability = .invalid(host: host)
         default:
-            return .unreachable(host: host, error: "Unexpected status '\(status)'")
+            availability = .unreachable(host: host, error: "Unexpected status '\(status)'")
         }
+
+        return RyuNetNickProbeResult(
+            availability: availability,
+            accountRequired: accountRequired,
+            renamedNick: renamedNick
+        )
     }
 
     private nonisolated static func probeRyuNetServer(rawHost: String, port: String) async -> (Bool, String) {
@@ -2267,6 +3738,16 @@ final class LauncherStore {
         currentDirectory: URL,
         environmentOverrides: [String: String]
     ) async -> Int32 {
+        // Prevent macOS App Nap from throttling or suspending the occluded launcher window while
+        // the game runs fullscreen, which would otherwise stop draining the child stdout/stderr pipe.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "Running CTR Nitro-Fueled child process and draining console output"
+        )
+        defer {
+            ProcessInfo.processInfo.endActivity(activity)
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -2278,19 +3759,18 @@ final class LauncherStore {
         process.standardError = pipe
         process.standardInput = FileHandle.nullDevice
 
-        // Funnel raw pipe chunks through an ordered stream into a single background consumer so
-        // UTF-8 decoding, line reassembly, and splitting happen off the main actor, and each batch
-        // hops to MainActor once.
-        let (chunkStream, chunkContinuation) = AsyncStream<Data>.makeStream()
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                chunkContinuation.finish()
-            } else {
-                chunkContinuation.yield(data)
-            }
+        // Bounded stream so the dedicated pipe-reader queue always drains the kernel pipe at full
+        // speed even if MainActor is momentarily busy; the full log is still persisted by run.py.
+        let (chunkStream, chunkContinuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        let (exitStream, exitContinuation) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let processExited = OSAllocatedUnfairLock(initialState: false)
+
+        process.terminationHandler = { terminated in
+            processExited.withLock { $0 = true }
+            exitContinuation.yield(terminated.terminationStatus)
+            exitContinuation.finish()
         }
+
         let logConsumer = Task.detached(priority: .utility) { [weak self] in
             var pending = Data()
             for await chunk in chunkStream {
@@ -2322,19 +3802,67 @@ final class LauncherStore {
             self.activeProcess = process
             self.activeProcessGroupID = pid
         } catch {
-            pipe.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            processExited.withLock { $0 = true }
+            exitContinuation.finish()
             chunkContinuation.finish()
+            try? pipe.fileHandleForWriting.close()
+            try? pipe.fileHandleForReading.close()
             appendLog("Failed to start \(executable): \(error.localizedDescription)")
             return -1
         }
 
-        let exitCode = await Task.detached(priority: .utility) { () -> Int32 in
-            process.waitUntilExit()
-            return process.terminationStatus
-        }.value
+        // Close the parent's copy of the write end so the read end receives clean EOF when the
+        // child exits.
+        try? pipe.fileHandleForWriting.close()
 
-        pipe.fileHandleForReading.readabilityHandler = nil
-        chunkContinuation.finish()
+        // Drain the read end on a dedicated queue with POSIX poll/read instead of
+        // FileHandle.readabilityHandler so pipe draining is immune to GCD timer coalescing and
+        // never occupies the Swift cooperative thread pool.
+        let readHandle = pipe.fileHandleForReading
+        let readerQueue = DispatchQueue(label: "com.ctr.launcher.process-pipe-reader", qos: .userInitiated)
+        readerQueue.async {
+            let fd = readHandle.fileDescriptor
+            var buffer = [UInt8](repeating: 0, count: 16_384)
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP), revents: 0)
+            var idlePollsAfterExit = 0
+            while fd >= 0 {
+                pfd.revents = 0
+                let ready = Darwin.poll(&pfd, 1, 250)
+                if ready > 0 {
+                    let count = Darwin.read(fd, &buffer, buffer.count)
+                    if count > 0 {
+                        idlePollsAfterExit = 0
+                        chunkContinuation.yield(Data(buffer[0..<count]))
+                    } else if count == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                } else if ready == 0 {
+                    if processExited.withLock({ $0 }) {
+                        idlePollsAfterExit += 1
+                        if idlePollsAfterExit >= 4 {
+                            break
+                        }
+                    }
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            try? readHandle.close()
+            chunkContinuation.finish()
+        }
+
+        var exitCode: Int32 = -1
+        for await status in exitStream {
+            exitCode = status
+        }
+
         await logConsumer.value
         self.activeProcess = nil
         self.activeProcessGroupID = 0
@@ -2360,11 +3888,15 @@ final class LauncherStore {
     nonisolated static func runCommandSync(
         executable: String,
         arguments: [String],
+        currentDirectory: URL? = nil,
         environmentOverrides: [String: String] = [:]
     ) -> (exitCode: Int32, output: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        if let currentDirectory {
+            proc.currentDirectoryURL = currentDirectory
+        }
         proc.environment = sanitizedChildEnvironment(overrides: environmentOverrides)
         let pipe = Pipe()
         proc.standardOutput = pipe

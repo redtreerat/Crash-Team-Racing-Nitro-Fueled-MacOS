@@ -25,6 +25,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include <errno.h>
 #include <SDL3/SDL.h>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -79,6 +80,7 @@ typedef struct { char want[64]; SDL_Gamepad *pad; int opened, present; } Port;
 static Port ports[PORTS]; /* ports[0].want overrides BB_GAMEPAD for port 1 */
 static unsigned pad_rescan_attempts; /* misses in a row looking for a bound controller (current_gamepad) */
 static struct timespec config_mtime; static uint64_t config_checked;
+static void close_gamepad_safe(SDL_Gamepad *g, int port_idx);
 static void load_ports(void) {
     const char *path=getenv("BB_CONFIG");
     FILE *f=path ? fopen(path,"r") : NULL;
@@ -97,7 +99,7 @@ static void load_ports(void) {
         if (strcmp(fresh[p],ports[p].want)) {
             pad_rescan_attempts=0; /* a new binding is looked for afresh */
             snprintf(ports[p].want,sizeof ports[p].want,"%.63s",fresh[p]);
-            if (p && ports[p].pad) { SDL_CloseGamepad(ports[p].pad); ports[p].pad=NULL; }
+            if (p && ports[p].pad) { close_gamepad_safe(ports[p].pad,p); ports[p].pad=NULL; }
             if (p) printf("Runtime: controller port %d -> %s\n",p+1,fresh[p][0] ? fresh[p] : "(none)");
         }
     }
@@ -138,8 +140,8 @@ static void cal_reset(PadCal *c);
 /* The gamepad of port p (1..3), opened when its named controller is connected; NULL otherwise. */
 static SDL_Gamepad *port_gamepad(int p) {
     Port *port=&ports[p];
-    if (!port->want[0]) { if (port->pad) { SDL_CloseGamepad(port->pad); port->pad=NULL; } return NULL; }
-    if (port->pad && !SDL_GamepadConnected(port->pad)) { SDL_CloseGamepad(port->pad); port->pad=NULL; }
+    if (!port->want[0]) { if (port->pad) { close_gamepad_safe(port->pad,p); port->pad=NULL; } return NULL; }
+    if (port->pad && !SDL_GamepadConnected(port->pad)) { close_gamepad_safe(port->pad,p); port->pad=NULL; }
     if (port->pad) return port->pad;
     int count=0;
     SDL_JoystickID *ids=SDL_GetGamepads(&count);
@@ -175,6 +177,132 @@ static size_t reads;
 static uint8_t connected_count;
 
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
+
+/* Async, deduplicated, rate-limited rumble worker:
+ * CTR calls scePadSetVibration every frame (even with 0,0). Calling SDL_RumbleGamepad
+ * synchronously on the guest thread floods DualSense Bluetooth HID output reports
+ * (IOHIDDeviceSetReport) and CoreHaptics, stalling both the game and incoming input packets.
+ * Offloading to a worker thread with deduplication + 40 ms non-zero throttle eliminates
+ * DualSense BT input lag and stutters while preserving immediate start/stop response. */
+typedef struct {
+    SDL_JoystickID id;
+    uint16_t sent_low, sent_high;
+    uint16_t want_low, want_high;
+    uint64_t sent_us;
+    int active;
+    int pending;
+} RumbleSlot;
+static RumbleSlot rumble_slots[PORTS];
+static pthread_mutex_t rumble_state_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t rumble_io_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rumble_cv=PTHREAD_COND_INITIALIZER;
+static pthread_t rumble_thread;
+static int rumble_thread_started, rumble_stopping;
+static int rumble_cfg=-1;
+
+static int pad_rumble_enabled(void) {
+    if (rumble_cfg<0) {
+        const char *v=getenv("BB_PAD_RUMBLE");
+        rumble_cfg=!(v && *v=='0');
+    }
+    return rumble_cfg;
+}
+
+static void *rumble_worker_main(void *arg) {
+    (void)arg;
+#ifdef __APPLE__
+    pthread_setname_np("bb:pad_rumble");
+#endif
+    enum { RUMBLE_MIN_INTERVAL_US=40000u }; /* <= 25 Hz intensity changes for BT DualSense */
+    for (;;) {
+        SDL_JoystickID send_id=0;
+        uint16_t send_low=0, send_high=0;
+        int have_work=0;
+        pthread_mutex_lock(&rumble_state_lock);
+        for (;;) {
+            if (rumble_stopping) {
+                pthread_mutex_unlock(&rumble_state_lock);
+                return NULL;
+            }
+            const uint64_t now=now_us();
+            uint64_t next_wait_us=0;
+            for (int i=0;i<PORTS;++i) {
+                RumbleSlot *s=&rumble_slots[i];
+                if (!s->pending) continue;
+                const int want_on=(s->want_low!=0 || s->want_high!=0);
+                const int edge=(want_on!=s->active); /* start or stop immediately */
+                const uint64_t elapsed=now>=s->sent_us ? (now-s->sent_us) : RUMBLE_MIN_INTERVAL_US;
+                if (edge || elapsed>=RUMBLE_MIN_INTERVAL_US) {
+                    send_id=s->id;
+                    send_low=s->want_low;
+                    send_high=s->want_high;
+                    s->sent_low=send_low;
+                    s->sent_high=send_high;
+                    s->sent_us=now;
+                    s->active=want_on;
+                    s->pending=0;
+                    have_work=1;
+                    break;
+                }
+                const uint64_t rem=RUMBLE_MIN_INTERVAL_US-elapsed;
+                if (!next_wait_us || rem<next_wait_us) next_wait_us=rem;
+            }
+            if (have_work) break;
+            if (next_wait_us) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME,&ts);
+                uint64_t ns=(uint64_t)ts.tv_nsec+next_wait_us*1000u;
+                ts.tv_sec+=(time_t)(ns/1000000000u);
+                ts.tv_nsec=(long)(ns%1000000000u);
+                pthread_cond_timedwait(&rumble_cv,&rumble_state_lock,&ts);
+            } else {
+                pthread_cond_wait(&rumble_cv,&rumble_state_lock);
+            }
+        }
+        pthread_mutex_unlock(&rumble_state_lock);
+        if (have_work && send_id) {
+            pthread_mutex_lock(&rumble_io_lock);
+            SDL_Gamepad *g=SDL_GetGamepadFromID(send_id);
+            if (g && SDL_GamepadConnected(g)) {
+                SDL_RumbleGamepad(g,send_low,send_high,1000);
+            }
+            pthread_mutex_unlock(&rumble_io_lock);
+        }
+    }
+}
+
+static void pad_rumble_clear_port(int port_idx) {
+    if (port_idx<0 || port_idx>=PORTS) return;
+    pthread_mutex_lock(&rumble_state_lock);
+    memset(&rumble_slots[port_idx],0,sizeof(rumble_slots[port_idx]));
+    pthread_mutex_unlock(&rumble_state_lock);
+}
+
+static void pad_rumble_shutdown(void) {
+    pthread_mutex_lock(&rumble_state_lock);
+    if (!rumble_thread_started) {
+        memset(rumble_slots,0,sizeof(rumble_slots));
+        pthread_mutex_unlock(&rumble_state_lock);
+        return;
+    }
+    rumble_stopping=1;
+    memset(rumble_slots,0,sizeof(rumble_slots));
+    pthread_cond_broadcast(&rumble_cv);
+    pthread_mutex_unlock(&rumble_state_lock);
+    pthread_join(rumble_thread,NULL);
+    pthread_mutex_lock(&rumble_state_lock);
+    rumble_thread_started=0;
+    rumble_stopping=0;
+    pthread_mutex_unlock(&rumble_state_lock);
+}
+
+static void close_gamepad_safe(SDL_Gamepad *g, int port_idx) {
+    if (!g) return;
+    if (port_idx>=0) pad_rumble_clear_port(port_idx);
+    pthread_mutex_lock(&rumble_io_lock);
+    SDL_CloseGamepad(g);
+    pthread_mutex_unlock(&rumble_io_lock);
+}
 /* Per-port stick calibration (see the file header). */
 #define PAD_CAL_QUIET 512              /* an axis is quiet when it moved no more than this */
 #define PAD_CAL_QUIET_SAMPLES 8
@@ -324,7 +452,7 @@ static SDL_Gamepad *current_gamepad(void) {
     if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
 #endif
     if (sdl_ready<0) return NULL;
-    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
+    if (gamepad && !SDL_GamepadConnected(gamepad)) { close_gamepad_safe(gamepad,0); gamepad=NULL; }
     const uint64_t now=now_us();
     refresh_ports(now);
     const char *want=preferred_gamepad();
@@ -359,7 +487,7 @@ static SDL_Gamepad *current_gamepad(void) {
             if (!ids) ids=SDL_GetGamepads(&count);
 #else
             SDL_free(ids); ids=NULL;
-            if (gamepad) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
+            if (gamepad) { close_gamepad_safe(gamepad,0); gamepad=NULL; }
             SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
             if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) { sdl_ready=-1; return NULL; }
             ids=SDL_GetGamepads(&count);
@@ -379,7 +507,7 @@ static SDL_Gamepad *current_gamepad(void) {
         }
         if (pick<0 && !gamepad && ids) for (int i=0;i<count && pick<0;++i) if (!claimed_by_other_port(ids[i],0)) pick=i;
         if (pick>=0 && (!gamepad || SDL_GetGamepadID(gamepad)!=ids[pick])) {
-            if (gamepad) SDL_CloseGamepad(gamepad);
+            if (gamepad) close_gamepad_safe(gamepad,0);
             gamepad=SDL_OpenGamepad(ids[pick]);
             cal_reset(&cals[0]); /* a new pad has its own neutral */
             on_preferred=want && gamepad && is_preferred(ids[pick],want);
@@ -395,11 +523,14 @@ static SDL_Gamepad *current_gamepad(void) {
      * kept open and polled ten times a second; one that produces input while the active one is idle
      * takes over (and ends the search for the BB_GAMEPAD choice). Pick up any pad and press a button. */
     static uint64_t last_switch_scan;
-    if (now-last_switch_scan>100000) {
+    static SDL_Gamepad *others[8]; static int other_count;
+    static int last_switch_count;
+    const uint64_t switch_interval=(other_count>0 || last_switch_count>1) ? 100000u : 1000000u;
+    if (now-last_switch_scan>switch_interval) {
         last_switch_scan=now;
-        static SDL_Gamepad *others[8]; static int other_count;
         int count=0;
         SDL_JoystickID *ids=SDL_GetGamepads(&count);
+        last_switch_count=count;
         for (int i=0;i<other_count;++i) if (others[i] && !SDL_GamepadConnected(others[i])) { others[i]=NULL; }
         for (int i=0; ids && i<count; ++i) {
             if (gamepad && SDL_GetGamepadID(gamepad)==ids[i]) continue;
@@ -574,6 +705,7 @@ static void sample_host_from(PadData *d, SDL_Gamepad *g, int keyboard, PadCal *c
     if (bbgpu_overlay_captures_input()) return; /* settings menu open: neutral input */
     const bool *k=keyboard && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     if (g) {
+        SDL_LockJoysticks();
         int touch_right=0;
         for (int i=IN_CROSS;i<=IN_RIGHT;++i) {
             const int v=pad_value(g,i);
@@ -602,6 +734,7 @@ static void sample_host_from(PadData *d, SDL_Gamepad *g, int keyboard, PadCal *c
             }
         }
         // Back/Select on pads without a touch surface is a left-side click.
+        SDL_UnlockJoysticks();
         if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
         if (touch_right) touch_click(d,1);
     }
@@ -791,7 +924,14 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
 }
 static ABI int32_t pad_close(int32_t handle) {
     if (!handle_open(handle)) return ERR_INVALID_HANDLE;
+    int any_open=0;
+    pthread_mutex_lock(&lock);
     if (handle==PAD_HANDLE) opened=0; else ports[handle-1].opened=0;
+    pad_rumble_clear_port(handle-1);
+    any_open=opened;
+    for (int p=1;p<PORTS;++p) any_open|=ports[p].opened;
+    pthread_mutex_unlock(&lock);
+    if (!any_open) pad_rumble_shutdown();
     return 0;
 }
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
@@ -826,10 +966,44 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
 static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
+    if (!pad_rumble_enabled()) return 0;
+    const int port_idx=handle-1;
+    SDL_JoystickID id=0;
     pthread_mutex_lock(&lock);
-    SDL_Gamepad *g=handle==PAD_HANDLE ? current_gamepad() : port_gamepad(handle-1);
-    if (g) SDL_RumbleGamepad(g,(uint16_t)(param[0]*257),(uint16_t)(param[1]*257),1000);
+    SDL_Gamepad *g=handle==PAD_HANDLE ? gamepad : ports[port_idx].pad;
+    if (g) id=SDL_GetGamepadID(g);
     pthread_mutex_unlock(&lock);
+    if (!id) return 0;
+    const uint16_t low=(uint16_t)(param[0]*257);
+    const uint16_t high=(uint16_t)(param[1]*257);
+    const uint64_t now=now_us();
+    pthread_mutex_lock(&rumble_state_lock);
+    RumbleSlot *s=&rumble_slots[port_idx];
+    if (s->id!=id) {
+        memset(s,0,sizeof(*s));
+        s->id=id;
+    }
+    if (low==0 && high==0 && !s->active && !s->pending) {
+        pthread_mutex_unlock(&rumble_state_lock);
+        return 0;
+    }
+    if ((low || high) && s->active && !s->pending &&
+        s->sent_low==low && s->sent_high==high &&
+        now>=s->sent_us && (now-s->sent_us)<450000u) {
+        pthread_mutex_unlock(&rumble_state_lock);
+        return 0;
+    }
+    s->want_low=low;
+    s->want_high=high;
+    s->pending=1;
+    if (!rumble_thread_started) {
+        rumble_stopping=0;
+        if (pthread_create(&rumble_thread,NULL,rumble_worker_main,NULL)==0) {
+            rumble_thread_started=1;
+        }
+    }
+    pthread_cond_signal(&rumble_cv);
+    pthread_mutex_unlock(&rumble_state_lock);
     return 0;
 }
 static ABI int32_t pad_ok_handle(int32_t handle) { return handle_open(handle) ? 0 : ERR_INVALID_HANDLE; }

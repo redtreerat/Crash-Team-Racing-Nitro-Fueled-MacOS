@@ -12,8 +12,6 @@
 #include <stdint.h>
 #include <string.h>
 
-int runtime_port_content_ok(void) { return 1; }
-
 int runtime_ai_catchup_discovery(void) { return 0; }
 size_t runtime_ai_catchup_send(const char *peer, uint8_t *out, uint64_t now) {
     (void)peer; (void)out; (void)now;
@@ -53,7 +51,3 @@ void runtime_public_itemless_guest_left(const char *session_id) { (void)session_
 int runtime_party_hosting(void) { return 0; }
 int runtime_online_party_active(void) { return 0; }
 int runtime_public_found_room(void) { return 0; }
-const char *runtime_file_progress_dir(void) {
-    const char *p = getenv("BB_PROGRESS_DIR");
-    return (p && *p) ? p : runtime_file_user_dir();
-}

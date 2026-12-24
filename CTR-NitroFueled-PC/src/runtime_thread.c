@@ -21,6 +21,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <pthread/qos.h>
 #include <sys/mman.h>
 #else
 #include <sys/syscall.h>
@@ -362,6 +363,13 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
     else pthread_attr_setstacksize(&host,stack_bytes);
 #endif
+#ifdef __APPLE__
+    /* PS4 lower numeric priority = higher urgency (FMOD AudioOut=256, mixer/stream=260, file=265 vs workers=700..767).
+     * Pin real-time audio/high-priority threads to P-cores at top QoS so heavy tracks cannot starve audio. */
+    if (t->attr.prio <= 300) {
+        pthread_attr_set_qos_class_np(&host, QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+#endif
     publish(t);
     /* Publish the handle before the thread can run and inspect itself. */
     *out=t;
@@ -410,7 +418,11 @@ static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
 }
 static ABI int32_t thread_set_prio(GuestThread *t,int prio) {
     if (!find_thread(t)) return ERR(3);
-    t->attr.prio=prio; return 0;
+    t->attr.prio=prio;
+#ifdef __APPLE__
+    if (t==current && prio<=300) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    return 0;
 }
 static ABI int32_t thread_set_affinity(GuestThread *t,uint64_t mask) {
     if (!find_thread(t)) return ERR(3);

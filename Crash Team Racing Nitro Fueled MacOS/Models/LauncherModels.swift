@@ -108,6 +108,247 @@ enum OnlineNicknameAvailability: Equatable, Sendable {
             return false
         }
     }
+
+    var isSignedInAccount: Bool {
+        if case .yours(_, let linked, _, _) = self {
+            return linked
+        }
+        return false
+    }
+
+    var linkedDiscordName: String {
+        if case .yours(_, _, let discord, _) = self {
+            return discord
+        }
+        return ""
+    }
+}
+
+enum RyuNetPortalPage: String, CaseIterable, Identifiable, Sendable {
+    case home
+    case account
+    case publicProfile
+    case records
+    case ranked
+    case clans
+    case status
+
+    var id: String { rawValue }
+}
+
+nonisolated enum RyuNetPortal {
+    static func cleanHost(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let schemeRange = host.range(of: "://") {
+            host = String(host[schemeRange.upperBound...])
+        }
+        if let slash = host.firstIndex(of: "/") {
+            host = String(host[..<slash])
+        }
+        if !host.hasPrefix("["), let colon = host.firstIndex(of: ":") {
+            let portPart = String(host[host.index(after: colon)...])
+            if !portPart.isEmpty && portPart.allSatisfy(\.isNumber) {
+                host = String(host[..<colon])
+            }
+        }
+        return host.isEmpty ? OnlineNicknameValidator.defaultServer : host
+    }
+
+    static func isBareIPAddress(_ host: String) -> Bool {
+        !host.isEmpty && host.allSatisfy { $0.isNumber || $0 == "." || $0 == ":" }
+    }
+
+    static func baseWebURLString(for rawHost: String) -> String {
+        let host = cleanHost(rawHost)
+        if isBareIPAddress(host) {
+            return "http://\(host):8094"
+        }
+        return "https://\(host)"
+    }
+
+    static func url(for page: RyuNetPortalPage, rawHost: String, nickname: String = "") -> URL? {
+        let base = baseWebURLString(for: rawHost)
+        let suffix: String
+        switch page {
+        case .home:
+            suffix = "/"
+        case .account:
+            suffix = "/cuenta/"
+        case .publicProfile:
+            let cleaned = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                suffix = "/cuenta/"
+            } else {
+                let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleaned
+                suffix = "/perfil/\(encoded)"
+            }
+        case .records:
+            suffix = "/records/"
+        case .ranked:
+            suffix = "/ranked/"
+        case .clans:
+            suffix = "/clanes/"
+        case .status:
+            suffix = "/estado/"
+        }
+        return URL(string: base + suffix)
+    }
+}
+
+nonisolated struct OnlineServerAnnouncement: Equatable, Sendable {
+    let id: String
+    let text: String
+    let level: String
+    let expiresIn: Int
+}
+
+nonisolated struct CloudSaveVersion: Identifiable, Equatable, Sendable {
+    let id: Int
+    let title: String
+    let size: Int64
+    let created: Int64
+    let source: String
+
+    var formattedSize: String {
+        size.formatted(.byteCount(style: .file))
+    }
+
+    var regionLabel: String {
+        switch title {
+        case CTRConstants.europeTitleID: return "EU (\(title))"
+        case CTRConstants.americasTitleID: return "USA (\(title))"
+        default: return title
+        }
+    }
+
+    var formattedDate: String {
+        guard created > 0 else { return "Unknown date" }
+        let date = Date(timeIntervalSince1970: TimeInterval(created))
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+// MARK: - OCTR Online Events, Built-in Content Pack & Custom Tracks
+
+enum SeasonThemeChoice: String, CaseIterable, Identifiable, Sendable {
+    case `default` = "default"
+    case halloween = "halloween"
+    case golden = "golden"
+    case christmas = "christmas"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .default: return "Default (Standard)"
+        case .halloween: return "Halloween (Spooky Ghosts)"
+        case .golden: return "Golden Wumpa"
+        case .christmas: return "Christmas (Winter Event + Golden Wumpa)"
+        }
+    }
+
+    static func displayName(for raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "halloween": return "Halloween (Spooky Ghosts)"
+        case "golden": return "Golden Wumpa"
+        case "christmas": return "Christmas (Winter Event)"
+        case "default", "": return "Default (Standard)"
+        default: return raw.capitalized
+        }
+    }
+}
+
+enum TitleThemeChoice: String, CaseIterable, Identifiable, Sendable {
+    case auto = ""
+    case christmas = "christmas"
+    case off = "off"
+
+    var id: String { rawValue.isEmpty ? "auto" : rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Automatic (Follow Server Event)"
+        case .christmas: return "Christmas (Reindeer Crash + Snow)"
+        case .off: return "Off (Classic Title Screen)"
+        }
+    }
+}
+
+nonisolated struct LiveServerEventStatus: Equatable, Sendable {
+    let reachable: Bool
+    let server: String
+    let error: String?
+    let theme: String
+    let hiddenObjects: Int?
+    let goldenOdds: Int?
+    let endRaceTimeout: Int?
+    let itemsID: String
+    let itemsName: String
+    let itemlessMatchmaking: Bool
+
+    var formattedTheme: String {
+        switch theme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "halloween": return "Halloween (Spooky Ghosts)"
+        case "golden": return "Golden Wumpa"
+        case "christmas": return "Christmas (Winter Event)"
+        case "default", "": return "Default"
+        default: return theme.capitalized
+        }
+    }
+}
+
+nonisolated struct BuiltinContentPackStatus: Equatable, Sendable {
+    let component: String
+    let filename: String
+    let version: String
+    let titleID: String
+    let expectedSize: Int64
+    let installed: Bool
+    let enabled: Bool
+    let path: String
+
+    var formattedExpectedSize: String {
+        guard expectedSize > 0 else { return "" }
+        return expectedSize.formatted(.byteCount(style: .file))
+    }
+
+    var editionArg: String {
+        component == "content-eu" || titleID == CTRConstants.europeTitleID ? "eu" : "usa"
+    }
+
+    var regionBadge: String {
+        component == "content-eu" || titleID == CTRConstants.europeTitleID ? "EU (CUSA14876)" : "USA (CUSA13795)"
+    }
+}
+
+nonisolated struct OnlineTrackEntry: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let version: String
+    let level: String
+    let source: String       // "server" or "local"
+    let installed: Bool
+    let encrypted: Bool
+    let readable: Bool
+    let enabled: Bool
+    let state: String        // "ready", "disabled", "available", "requires_key"
+    let size: Int64
+
+    var formattedSize: String {
+        guard size > 0 else { return "" }
+        return size.formatted(.byteCount(style: .file))
+    }
+}
+
+nonisolated struct OnlineContentStatusSnapshot: Equatable, Sendable {
+    let contentKeyReady: Bool
+    let titleID: String
+    let contentDir: String
+    let tracksDir: String
+    let manifestReachable: Bool
+    let liveEvent: LiveServerEventStatus
+    let builtinPack: BuiltinContentPackStatus
+    let tracks: [OnlineTrackEntry]
 }
 
 // MARK: - Supported CTR Title IDs & Choices
@@ -150,6 +391,22 @@ enum GraphicsDriverChoice: String, CaseIterable, Identifiable, Sendable {
         case .automatic: return "Automatic (KosmicKrisp on macOS 26+)"
         case .kosmicKrisp: return "Mesa KosmicKrisp (Vulkan 1.4 on Metal 4)"
         case .moltenVK: return "MoltenVK (Compatibility Fallback)"
+        }
+    }
+}
+
+enum MemoryProfileChoice: String, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
+    case lowMemory8GB = "low"
+    case standard = "standard"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Automatic (Low-Memory on ≤ 8 GB Macs)"
+        case .lowMemory8GB: return "Low Memory (8 GB M1 / M2 / M3 Air)"
+        case .standard: return "Standard (16 GB+ Unified Memory)"
         }
     }
 }
@@ -403,6 +660,7 @@ nonisolated struct MacEnvironmentStatus: Sendable {
     var isRunningUnderRosetta: Bool = false
     var macOSVersionString: String = ""
     var macOSMajorVersion: Int = 27
+    var physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     var isBundledRuntime: Bool = false
     var isBundledPython: Bool = false
     var isBundledKosmicKrisp: Bool = false
@@ -416,6 +674,15 @@ nonisolated struct MacEnvironmentStatus: Sendable {
     var pythonVersionString: String = ""
     var cmakePath: String?
     var ninjaPath: String?
+
+    var physicalMemoryGB: Int {
+        guard physicalMemoryBytes > 0 else { return 0 }
+        return Int((Double(physicalMemoryBytes) / Double(1024 * 1024 * 1024)).rounded())
+    }
+
+    var isLowMemoryMac: Bool {
+        physicalMemoryGB > 0 && physicalMemoryGB <= 10
+    }
 
     var hasNativeArm64Runtime: Bool {
         arm64SacredfireBinaryPath != nil

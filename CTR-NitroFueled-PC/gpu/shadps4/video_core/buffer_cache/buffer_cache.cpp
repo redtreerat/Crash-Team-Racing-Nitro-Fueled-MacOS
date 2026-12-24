@@ -448,7 +448,18 @@ bool Detail::ComputeGuestInPlace() {
 }
 
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
-static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
+static size_t StreamBufferSize() {
+    const char* low_env = std::getenv("BB_LOW_MEMORY");
+    const bool low_mem = (low_env && low_env[0] == '1');
+    u64 mb = low_mem ? 48 : 128;
+    if (const char* env = std::getenv("BB_STREAM_BUFFER_MB")) {
+        const u64 parsed = std::strtoull(env, nullptr, 10);
+        if (parsed >= 32 && parsed <= 256) {
+            mb = parsed;
+        }
+    }
+    return static_cast<size_t>(mb * 1_MB);
+}
 
 static constexpr auto ARENA_USAGE =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
@@ -477,7 +488,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
       staging_pool{runtime_.GetStagingPool()}, liverpool{liverpool_},
       memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
       memory_tracker{std::make_unique<MemoryTracker>(tracker)},
-      stream_buffer{instance, scheduler, MemoryType::Stream, STREAM_BUFFER_SIZE},
+      stream_buffer{instance, scheduler, MemoryType::Stream, StreamBufferSize()},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
       memory_semaphore{instance} {
     integrated_gpu = instance.IsIntegrated();
@@ -501,9 +512,25 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     use_sparse_arenas = bool(pd_features.sparseBinding) && bool(pd_features.sparseResidencyBuffer);
     if (!use_sparse_arenas) {
         // Non-sparse fallback (e.g. macOS KosmicKrisp / Metal): back each arena page with a real
-        // VMA DeviceLocal buffer. 128 MiB pages keep VRAM footprint lean while accommodating large
-        // buffers without sparse binding.
-        arena_page_bits = 27;
+        // VMA DeviceLocal buffer. Default to 64 MiB (32 MiB in BB_LOW_MEMORY=1 for 8 GB Macs) to
+        // prevent gigabytes of unused Metal buffer slack across scattered guest ranges.
+        const char* low_env = std::getenv("BB_LOW_MEMORY");
+        const bool low_mem = (low_env && low_env[0] == '1');
+#ifdef __APPLE__
+        arena_page_bits = low_mem ? 25 : 26;
+#else
+        arena_page_bits = low_mem ? 25 : 27;
+#endif
+        if (const char* env = std::getenv("BB_ARENA_PAGE_MB")) {
+            const u64 mb = std::strtoull(env, nullptr, 10);
+            if (mb <= 32) {
+                arena_page_bits = 25;
+            } else if (mb <= 64) {
+                arena_page_bits = 26;
+            } else {
+                arena_page_bits = 27;
+            }
+        }
     }
 #if defined(_WIN32) || defined(__APPLE__)
     // Windows and macOS drivers can limit buffers below two 4 GiB arena pages. Linux keeps
@@ -539,7 +566,13 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     };
     const auto device = instance.GetDevice();
     const auto reqs = device.getBufferMemoryRequirements(req_info).memoryRequirements;
+#ifdef __APPLE__
+    // On macOS non-sparse arenas, 256 KiB BDA blocks shrink bda_pagetable_buffer from 128 MiB
+    // to 32 MiB (and FaultManager bitsets 4x) with zero runtime overhead.
+    const u64 min_blk = use_sparse_arenas ? MIN_BLOCK_SIZE : 256_KB;
+#else
     const u64 min_blk = use_sparse_arenas ? MIN_BLOCK_SIZE : 64_KB;
+#endif
     block_size = Common::AlignUp(std::max<u64>(reqs.alignment, min_blk), reqs.alignment);
     ASSERT_MSG(std::popcount(block_size) == 1, "Sparse block size {} is not a power of 2",
                block_size);
@@ -1183,8 +1216,10 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
             const u64 base_block = Common::AlignDownPow2<u64>(first_block, blocks_per_arena_page);
             const u64 num_pages = last_page - first_page + 1;
             const auto* new_arena =
-                &arenas.emplace_back(instance, base_block << block_shift,
-                                     num_pages << arena_page_bits, arena_mem_type);
+                arenas.emplace_back(std::make_unique<Buffer>(
+                                        instance, base_block << block_shift,
+                                        num_pages << arena_page_bits, arena_mem_type))
+                    .get();
             address_space[first_page] = new_arena;
             address_space[last_page] = new_arena;
         }
@@ -1200,7 +1235,10 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     const u64 base_block = first_addr >> block_shift;
     const u64 total_size = first_size + last_size;
     const u64 end_block = (first_addr + total_size) >> block_shift;
-    auto* new_arena = &arenas.emplace_back(instance, first_addr, total_size, arena_mem_type);
+    auto* new_arena = arenas.emplace_back(
+                                std::make_unique<Buffer>(instance, first_addr, total_size,
+                                                         arena_mem_type))
+                          .get();
     if (use_sparse_arenas) {
         auto* bind = BindsForArena(new_arena);
         resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
@@ -1256,6 +1294,31 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     base_page = last_page;
     for (u32 page = 0; page < (last_size >> arena_page_bits); ++page) {
         address_space[base_page + page] = new_arena;
+    }
+    if (!use_sparse_arenas) {
+        // Non-sparse migration copied all data + updated BDA page table into new_arena;
+        // release superseded Metal/VMA buffers once in-flight GPU work finishes.
+        auto reclaim_old = [&](const Buffer* old_ptr) {
+            if (!old_ptr || old_ptr == new_arena) {
+                return;
+            }
+            if (std::any_of(address_space.begin(), address_space.end(),
+                            [old_ptr](const Buffer* p) { return p == old_ptr; })) {
+                return;
+            }
+            for (auto it = arenas.begin(); it != arenas.end(); ++it) {
+                if (it->get() == old_ptr) {
+                    auto owned = std::move(*it);
+                    arenas.erase(it);
+                    scheduler.DeferOperation([dead = std::move(owned)]() mutable { dead.reset(); });
+                    return;
+                }
+            }
+        };
+        reclaim_old(first_arena);
+        if (last_arena != first_arena) {
+            reclaim_old(last_arena);
+        }
     }
     return new_arena;
 }
@@ -1505,7 +1568,8 @@ void BufferCache::EvictVramBlock(u64 block) {
     const vk::DeviceMemory memory = old->memory;
     const u64 offset = (old->offset + (block - old->start)) << block_shift;
     const VAddr address = block << block_shift;
-    for (const auto& arena : arenas) {
+    for (const auto& arena_ptr : arenas) {
+        const auto& arena = *arena_ptr;
         if (arena.cpu_addr <= address && address - arena.cpu_addr < arena.size_bytes) {
             BindsForArena(&arena)->binds.emplace_back(vk::SparseMemoryBind{
                 .resourceOffset = address - arena.cpu_addr,
@@ -1783,7 +1847,8 @@ void BufferCache::ProcessDemotions() {
         in_place_blocks.Add({block, block + 1});
         // Every arena over it: one replaced by a wider one (GetArena) still serves the shaders
         // whose device addresses (the BDA page table) were taken from it.
-        for (const auto& arena : arenas) {
+        for (const auto& arena_ptr : arenas) {
+            const auto& arena = *arena_ptr;
             if (arena.cpu_addr <= address && address - arena.cpu_addr < arena.size_bytes) {
                 BindsForArena(&arena)->binds.emplace_back(vk::SparseMemoryBind{
                     .resourceOffset = address - arena.cpu_addr,
@@ -2206,7 +2271,8 @@ void BufferCache::QueueCopyBacks(u64 submitted) {
         resident_ranges.Subtract(block, block + 1);
         resident_ranges.Add(backing);
         in_place_blocks.Add({block, block + 1});
-        for (const auto& covering : arenas) {
+        for (const auto& covering_ptr : arenas) {
+            const auto& covering = *covering_ptr;
             if (covering.cpu_addr <= address && address - covering.cpu_addr < covering.size_bytes) {
                 BindsForArena(&covering)->binds.emplace_back(vk::SparseMemoryBind{
                     .resourceOffset = address - covering.cpu_addr,
@@ -2259,7 +2325,8 @@ void BufferCache::QueuePromotions(u64 submitted) {
         in_place_blocks.Subtract(block, block + 1);
         // Every arena over it (as ProcessDemotions). The commands recorded so far read it in place;
         // the bind waits for them, and the next submission fills the VRAM copy before reading it.
-        for (const auto& arena : arenas) {
+        for (const auto& arena_ptr : arenas) {
+            const auto& arena = *arena_ptr;
             if (arena.cpu_addr <= address && address - arena.cpu_addr < arena.size_bytes) {
                 BindsForArena(&arena)->binds.emplace_back(vk::SparseMemoryBind{
                     .resourceOffset = address - arena.cpu_addr,
@@ -2326,7 +2393,8 @@ void BufferCache::ProcessPendingUnmaps() {
         });
         for (const auto& range : unbind) {
             const VAddr from = range.start << block_shift, to = range.end << block_shift;
-            for (const auto& arena : arenas) {
+            for (const auto& arena_ptr : arenas) {
+                const auto& arena = *arena_ptr;
                 const VAddr a = std::max<VAddr>(from, arena.cpu_addr);
                 const VAddr b = std::min<VAddr>(to, arena.cpu_addr + arena.size_bytes);
                 if (a < b) {
