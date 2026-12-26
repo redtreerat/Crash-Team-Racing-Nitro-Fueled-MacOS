@@ -1430,6 +1430,19 @@ bool Presenter::PresentGenerated(Frame* frame, bool async_metalfx) {
     if (!async_metalfx) {
         info.AddWait(frame->ready_semaphore, frame->ready_tick);
     }
+#ifdef __APPLE__
+    if (async_metalfx) {
+        // GPU sync: the upload copy waits for MetalFX on the GPU (a transfer, so all stages),
+        // then tells MetalFX it may overwrite the output.
+        vk::Semaphore fg_sema{};
+        u64 fg_wait = 0;
+        u64 fg_signal = 0;
+        if (framegen.TakeAsyncUploadSync(fg_sema, fg_wait, fg_signal)) {
+            info.AddWait(fg_sema, fg_wait, vk::PipelineStageFlagBits::eAllCommands);
+            info.AddSignal(fg_sema, fg_signal);
+        }
+    }
+#endif
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     scheduler.Flush(info);
     {

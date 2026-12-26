@@ -97,6 +97,10 @@ public:
     bool RecordAsyncUpload(Scheduler& present_scheduler, vk::CommandBuffer cmdbuf,
                            vk::Image dst_image, u32 width, u32 height);
 
+    /// PresentThread, after RecordAsyncUpload(): GPU-sync semaphore and values the generated
+    /// present's submission must wait on and signal, or false when none are needed.
+    bool TakeAsyncUploadSync(vk::Semaphore& semaphore, u64& wait_value, u64& signal_value);
+
     /// PresentThread: drops a skipped async slot (e.g. minimized window) and resets history.
     void DiscardAsync(u32 slot);
 #endif
