@@ -16,7 +16,13 @@
  * travel, refined by the largest push seen per direction. The stick is then converted as shadPS4
  * does, with an inner/outer dead zone (BB_PAD_DEADZONE, default 5; BB_PAD_DEADZONE_OUTER, default
  * 127). BB_PAD_CENTER=lx,ly,rx,ry overrides the neutral, BB_PAD_CENTER_CAL=0 disables the
- * measurement. SacredFire keeps one calibration per controller port (split screen). */
+ * measurement. SacredFire keeps one calibration per controller port (split screen).
+ *
+ * Analog trigger drift sensitivity (GameCube & analog triggers):
+ *   BB_PAD_TRIGGER_THRESHOLD (0.05..0.95 or 10..245; default auto: 35% GameCube, 15% standard)
+ *   BB_PAD_TRIGGER_DEADZONE  (0.00..0.30 or 0..76; default 5%)
+ *   BB_PAD_GC_DRIFT_TRIGGERS (1/0; default 1: GameCube analog L/R triggers + bottom clicks drive
+ *                             CTR Hop/Drift L1/R1 with Schmitt-trigger hysteresis, Z drives L2). */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "gpu/bbgpu.h"
@@ -127,12 +133,13 @@ static int claimed_by_other_port(SDL_JoystickID id, int except) {
     for (int p=1;p<PORTS;++p) if (p!=except && ports[p].want[0] && is_preferred(id,ports[p].want)) return 1;
     return 0;
 }
-/* Per-port stick calibration (the functions follow the axis helpers below). */
+/* Per-port stick calibration & analog trigger Schmitt-trigger state. */
 typedef struct PadCal {
     int have_center, started, quiet_count;
     int center[4], prev[4];
     int base[4];                       /* 0: normal pad; else |neutral| of a biased axis */
     int max[4][2];                     /* largest push seen per direction on a biased axis */
+    int trig_held[2];                  /* Schmitt-trigger hysteresis latch for L/R analog triggers */
     uint64_t since;
 } PadCal;
 static PadCal cals[PORTS];             /* cals[0]: port 1 (`gamepad`), cals[p]: ports[p].pad */
@@ -303,13 +310,26 @@ static void close_gamepad_safe(SDL_Gamepad *g, int port_idx) {
     SDL_CloseGamepad(g);
     pthread_mutex_unlock(&rumble_io_lock);
 }
-/* Per-port stick calibration (see the file header). */
+/* Per-port stick & trigger calibration (see the file header). */
 #define PAD_CAL_QUIET 512              /* an axis is quiet when it moved no more than this */
 #define PAD_CAL_QUIET_SAMPLES 8
 #define PAD_CAL_TIMEOUT_US 3000000u    /* after this, an all-zero reading is accepted as the neutral */
 #define PAD_CAL_BIAS 8192              /* |neutral| past this: a biased neutral and a reduced travel */
 #define PAD_CAL_REFINE 90              /* % of the base travel a push must reach to count as the full scale */
 static int cal_enabled=-1, pad_deadzone=-1, pad_deadzone_outer=-1, cal_manual, cal_manual_center[4];
+static int pad_trigger_threshold=-1;   /* -1 = auto (89 GameCube / 38 standard), else 10..245 */
+static int pad_trigger_deadzone=12;    /* 0..76 (default ~5% of 255) */
+static int pad_gc_drift_triggers=1;    /* 1 = GameCube analog L/R triggers drive L1/R1 Hop/Drift */
+
+static int parse_0_255_setting(const char *v, int min_v, int max_v) {
+    if (!v || !*v) return -1;
+    double f=strtod(v,NULL);
+    int out=(f>=0.0 && f<=1.0) ? (int)(f*255.0+0.5) : (int)(f+0.5);
+    if (out<min_v) out=min_v;
+    if (out>max_v) out=max_v;
+    return out;
+}
+
 static void cal_load(void) {
     static int loaded;
     if (loaded) return;
@@ -321,6 +341,12 @@ static void cal_load(void) {
     if (pad_deadzone<0) pad_deadzone=0; else if (pad_deadzone>126) pad_deadzone=126;
     v=getenv("BB_PAD_DEADZONE_OUTER"); pad_deadzone_outer=v && *v ? atoi(v) : 127;
     if (pad_deadzone_outer<=pad_deadzone) pad_deadzone_outer=pad_deadzone<127 ? pad_deadzone+1 : 127;
+    v=getenv("BB_PAD_TRIGGER_THRESHOLD");
+    if (v && *v) pad_trigger_threshold=parse_0_255_setting(v,10,245);
+    v=getenv("BB_PAD_TRIGGER_DEADZONE");
+    if (v && *v) pad_trigger_deadzone=parse_0_255_setting(v,0,76);
+    v=getenv("BB_PAD_GC_DRIFT_TRIGGERS");
+    if (v && *v) pad_gc_drift_triggers=(*v!='0');
     v=getenv("BB_PAD_CENTER");
     if (v && *v && sscanf(v,"%d,%d,%d,%d",&cal_manual_center[0],&cal_manual_center[1],
                           &cal_manual_center[2],&cal_manual_center[3])==4) {
@@ -407,6 +433,47 @@ static uint8_t stick_axis(const PadCal *c,int axis,int16_t raw) {
     return (uint8_t)(x<0 ? 0 : x>255 ? 255 : x);
 }
 static uint8_t trigger(int16_t v) { int x=v>>7; return (uint8_t)(x<0 ? 0 : x>255 ? 255 : x); }
+/* Smooth deadzone-compensated analog trigger scaling (0..255) for GameCube & standard analog triggers. */
+static uint8_t trigger_analog_scale(int16_t raw, int deadzone) {
+    int v=(int)trigger(raw);
+    if (deadzone<=0) return (uint8_t)v;
+    if (deadzone>=250) deadzone=250;
+    if (v<=deadzone) return 0;
+    int scaled=(v-deadzone)*255/(255-deadzone);
+    return (uint8_t)(scaled<0 ? 0 : scaled>255 ? 255 : scaled);
+}
+/* Schmitt-trigger hysteresis for analog trigger drifting: engages cleanly at press_thresh
+ * (or physical GameCube bottom click) and holds steadily until released below release_thresh,
+ * preventing mid-drift bounce/dropouts on spring-loaded analog triggers. */
+static int trigger_schmitt_update(int *held, int analog_255, int click_down, int press_thresh) {
+    if (press_thresh<10) press_thresh=10;
+    if (press_thresh>245) press_thresh=245;
+    const int hyst=16; /* ~6.3% hysteresis band */
+    const int release_thresh=press_thresh>(hyst+4) ? (press_thresh-hyst) : 4;
+    if (click_down) {
+        *held=1;
+        return 1;
+    }
+    if (!*held) {
+        if (analog_255>=press_thresh) *held=1;
+    } else {
+        if (analog_255<release_thresh) *held=0;
+    }
+    return *held;
+}
+static int pad_is_gamecube_gamepad(SDL_Gamepad *g) {
+    if (!g) return 0;
+    const Uint16 vid=SDL_GetGamepadVendor(g);
+    const Uint16 pid=SDL_GetGamepadProduct(g);
+    if (vid==0x057E && (pid==0x0337 || pid==0x2073)) return 1;
+    if (vid==0x0079 && (pid==0x1843 || pid==0x1844 || pid==0x1846)) return 1;
+    const char *name=SDL_GetGamepadName(g);
+    if (name && (strcasestr(name,"GameCube") || strcasestr(name,"Game Cube") ||
+                 strcasestr(name,"WUP-028") || strcasestr(name,"GC/N64"))) {
+        return 1;
+    }
+    return 0;
+}
 static uint16_t touch_axis(float v, int max) {
     return (uint16_t)(v<=0.0f ? 0 : v>=1.0f ? max : (int)(v*max+0.5f));
 }
@@ -456,18 +523,8 @@ static SDL_Gamepad *current_gamepad(void) {
     const uint64_t now=now_us();
     refresh_ports(now);
     const char *want=preferred_gamepad();
-    /* SacredFire: in a container SDL gets no hot-plug notification (no udev), and the Steam Deck
-     * sometimes shows a controller connected after launch only to a fresh enumeration. While the
-     * chosen gamepad is missing, port 1 has no pad at all or a named port 2..4 is unfulfilled, the
-     * gamepad subsystem is restarted every 5 s, which enumerates devices afresh (open handles are
-     * dropped and reopened by the scans below); the in-game menu's "Rescan controllers" button does
-     * it at once. */
     static uint64_t last_reinit; static unsigned reinits;
 #define attempts pad_rescan_attempts
-    /* Only ports with a controller bound to them are looked for (ports 2..4 without one are not
-     * in use); port 1 always is, so it is looked for while it has no pad at all. After
-     * PAD_RESCAN_ATTEMPTS misses in a row the bound controller counts as disconnected and the
-     * rescans stop until the button, a binding change or a connected pad starts them again. */
     enum { PAD_RESCAN_ATTEMPTS=6 };
     int port_missing=0;
     for (int p=1;p<PORTS;++p) if (ports[p].want[0] && !ports[p].pad) port_missing=1;
@@ -479,11 +536,9 @@ static SDL_Gamepad *current_gamepad(void) {
         int count=0, pick=-1;
         SDL_JoystickID *ids=SDL_GetGamepads(&count);
         for (int i=0; want && ids && i<count && pick<0; ++i) if (is_preferred(ids[i],want) && !claimed_by_other_port(ids[i],0)) pick=i;
-        if (requested || (((want ? pick<0 : count==0) || port_missing) && rescan_due)) { /* the plain scan found nothing usable */
+        if (requested || (((want ? pick<0 : count==0) || port_missing) && rescan_due)) {
             last_reinit=now;
 #ifdef __APPLE__
-            /* macOS delivers HID/GCController hotplug events natively on Thread 0;
-             * never tear down SDL_INIT_GAMEPAD from a background guest thread. */
             if (!ids) ids=SDL_GetGamepads(&count);
 #else
             SDL_free(ids); ids=NULL;
@@ -495,7 +550,6 @@ static SDL_Gamepad *current_gamepad(void) {
             if (requested) printf("Runtime: controllers re-enumerated on request: %d found\n",count);
             else if (reinits++<3) printf("Runtime: %s; devices re-enumerated: %d found\n",want && pick<0 ? "chosen gamepad not seen" : "no gamepad or a port's controller missing",count);
             for (int i=0; want && ids && i<count && pick<0; ++i) if (is_preferred(ids[i],want)) pick=i;
-            /* Found what was missing: attempts start over; else one more miss, the last one reported. */
             int still_missing=(want ? pick<0 : count==0);
             for (int p=1;p<PORTS && !still_missing;++p) if (ports[p].want[0] && !ports[p].pad) {
                 still_missing=1;
@@ -519,9 +573,6 @@ static SDL_Gamepad *current_gamepad(void) {
         }
         SDL_free(ids);
     }
-    /* SacredFire: the controller touched last is the active one. Every other connected gamepad is
-     * kept open and polled ten times a second; one that produces input while the active one is idle
-     * takes over (and ends the search for the BB_GAMEPAD choice). Pick up any pad and press a button. */
     static uint64_t last_switch_scan;
     static SDL_Gamepad *others[8]; static int other_count;
     static int last_switch_count;
@@ -550,6 +601,7 @@ static SDL_Gamepad *current_gamepad(void) {
                 if (!others[j] || !gamepad_active(others[j])) continue;
                 SDL_Gamepad *previous=gamepad;
                 gamepad=others[j]; others[j]=previous; on_preferred=1;
+                cal_reset(&cals[0]);
                 printf("Runtime: gamepad switched to %s (it was used)\n",SDL_GetGamepadName(gamepad));
                 break;
             }
@@ -560,14 +612,7 @@ static SDL_Gamepad *current_gamepad(void) {
     return gamepad;
 }
 #undef attempts
-/* Controls: what each PS4 input is bound to. Defaults below; bbport.ini (BB_CONFIG) lines
- * key.<input>=<SDL key names> and pad.<input>=<SDL gamepad button names>, comma-separated,
- * replace an input's binding (empty: unbound). Inputs: the buttons (cross ... right, touchpad =
- * a left-side click, touchpad_right), and on the keyboard the sticks: move_* (left), look_*
- * (right). Gamepad names as SDL's: a b x y back start leftstick rightstick leftshoulder
- * rightshoulder dpup dpdown dpleft dpright touchpad misc1 paddle1-4, plus lefttrigger and
- * righttrigger. The keyboard works next to a gamepad (the Steam Deck always has one): its buttons
- * add to the gamepad's, a held move/look key moves the stick all the way. */
+/* Controls: what each PS4 input is bound to. */
 enum {
     IN_CROSS, IN_CIRCLE, IN_SQUARE, IN_TRIANGLE, IN_L1, IN_R1, IN_L2, IN_R2, IN_L3, IN_R3,
     IN_OPTIONS, IN_TOUCHPAD, IN_TOUCHPAD_RIGHT, IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT,
@@ -587,6 +632,7 @@ static const uint32_t input_buttons[IN_COUNT]={
 enum { PAD_LEFT_TRIGGER=SDL_GAMEPAD_BUTTON_COUNT, PAD_RIGHT_TRIGGER }; /* triggers as buttons */
 typedef struct { int key_count, pad_count; SDL_Scancode keys[MAX_BIND]; int pad[MAX_BIND]; } Binding;
 static Binding bindings[IN_COUNT];
+static int pad_custom_bound[IN_COUNT];
 static int bindings_ready;
 
 static void bind_defaults(void) {
@@ -613,6 +659,7 @@ static void bind_defaults(void) {
         {IN_LEFT,SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {IN_RIGHT,SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
     };
     memset(bindings,0,sizeof bindings);
+    memset(pad_custom_bound,0,sizeof pad_custom_bound);
     for (size_t i=0;i<sizeof(keys)/sizeof(*keys);++i) {
         Binding *b=&bindings[keys[i].input]; b->keys[b->key_count++]=keys[i].key;
     }
@@ -643,7 +690,8 @@ static void load_bindings(void) {
         for (int i=0;i<IN_COUNT;++i) if (!strcmp(line+4,input_names[i])) input=i;
         if (input<0 || (pad && input>=IN_MOVE_UP)) { printf("Runtime: controls: unknown input %s\n",line); continue; }
         Binding *b=&bindings[input];
-        if (keyboard) b->key_count=0; else b->pad_count=0;
+        if (keyboard) b->key_count=0;
+        else { b->pad_count=0; pad_custom_bound[input]=1; }
         for (char *name=strtok(eq+1,",\r\n"); name; name=strtok(NULL,",\r\n")) {
             while (*name==' ') ++name;
             for (char *end=name+strlen(name); end>name && end[-1]==' ';) *--end=0;
@@ -665,17 +713,30 @@ static int key_down(const bool *k, int input) {
     for (int i=0;i<bindings[input].key_count;++i) if (k[bindings[input].keys[i]]) return 1;
     return 0;
 }
-/* The bound gamepad buttons' state; triggers as their analog value. */
-static int pad_value(SDL_Gamepad *g, int input) {
-    int value=0;
+/* Evaluate bound gamepad buttons with scaled analog trigger values and Schmitt-trigger latches. */
+static void pad_eval_input(SDL_Gamepad *g, int input,
+                           uint8_t lt_analog, uint8_t rt_analog,
+                           int lt_active, int rt_active,
+                           int *out_analog, int *out_digital) {
+    int analog=0, digital=0;
     for (int i=0;i<bindings[input].pad_count;++i) {
         const int b=bindings[input].pad[i];
-        const int v=b==PAD_LEFT_TRIGGER ? trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER))
-                  : b==PAD_RIGHT_TRIGGER ? trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
-                  : SDL_GetGamepadButton(g,(SDL_GamepadButton)b) ? 255 : 0;
-        if (v>value) value=v;
+        int a=0, d=0;
+        if (b==PAD_LEFT_TRIGGER) {
+            a=(int)lt_analog;
+            d=lt_active;
+        } else if (b==PAD_RIGHT_TRIGGER) {
+            a=(int)rt_analog;
+            d=rt_active;
+        } else if (SDL_GetGamepadButton(g,(SDL_GamepadButton)b)) {
+            a=255;
+            d=1;
+        }
+        if (a>analog) analog=a;
+        if (d) digital=1;
     }
-    return value;
+    *out_analog=analog;
+    *out_digital=digital;
 }
 
 /* key held for the negative / positive direction: the stick all the way, else the gamepad's. */
@@ -705,20 +766,52 @@ static void sample_host_from(PadData *d, SDL_Gamepad *g, int keyboard, PadCal *c
     if (bbgpu_overlay_captures_input()) return; /* settings menu open: neutral input */
     const bool *k=keyboard && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     if (g) {
+        cal_load();
         SDL_LockJoysticks();
+        const int is_gc=pad_is_gamecube_gamepad(g);
+        const int gc_drift=is_gc && pad_gc_drift_triggers;
+        const int press_thresh=pad_trigger_threshold>=0 ? pad_trigger_threshold : (is_gc ? 89 : 38);
+        const uint8_t lt_analog=trigger_analog_scale((int16_t)SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER),pad_trigger_deadzone);
+        const uint8_t rt_analog=trigger_analog_scale((int16_t)SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),pad_trigger_deadzone);
+        const int l_click=is_gc && SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_MISC3);
+        const int r_click=is_gc && SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_MISC4);
+        const int lt_active=trigger_schmitt_update(&cal->trig_held[0],lt_analog,l_click,press_thresh);
+        const int rt_active=trigger_schmitt_update(&cal->trig_held[1],rt_analog,r_click,press_thresh);
+
         int touch_right=0;
         for (int i=IN_CROSS;i<=IN_RIGHT;++i) {
-            const int v=pad_value(g,i);
-            if (i==IN_L2) d->l2=(uint8_t)v;
-            if (i==IN_R2) d->r2=(uint8_t)v;
-            if (i==IN_TOUCHPAD_RIGHT) touch_right=v>30;
-            else if (v>30) d->buttons|=input_buttons[i];
+            int analog=0, digital=0;
+            if (gc_drift && !pad_custom_bound[i] &&
+                (i==IN_L1 || i==IN_R1 || i==IN_L2 || i==IN_R2)) {
+                /* GameCube CTR Drift mapping: analog L/R triggers + bottom clicks drive L1/R1
+                 * Hop/Drift/Boost with Schmitt-trigger sensitivity; Z / NSO ZL drives L2 Rear View. */
+                if (i==IN_L1) {
+                    analog=lt_active ? 255 : 0;
+                    digital=lt_active;
+                } else if (i==IN_R1) {
+                    analog=rt_active ? 255 : 0;
+                    digital=rt_active;
+                } else if (i==IN_L2) {
+                    const int z_down=SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ||
+                                     SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+                    analog=z_down ? 255 : 0;
+                    digital=z_down;
+                } else {
+                    analog=0;
+                    digital=0;
+                }
+            } else {
+                pad_eval_input(g,i,lt_analog,rt_analog,lt_active,rt_active,&analog,&digital);
+            }
+            if (i==IN_L2) d->l2=(uint8_t)analog;
+            if (i==IN_R2) d->r2=(uint8_t)analog;
+            if (i==IN_TOUCHPAD_RIGHT) touch_right=digital;
+            else if (digital) d->buttons|=input_buttons[i];
         }
         static const SDL_GamepadAxis stick_axes[4]={SDL_GAMEPAD_AXIS_LEFTX,SDL_GAMEPAD_AXIS_LEFTY,
                                                     SDL_GAMEPAD_AXIS_RIGHTX,SDL_GAMEPAD_AXIS_RIGHTY};
         int16_t raw[4];
         for (int i=0;i<4;++i) raw[i]=(int16_t)SDL_GetGamepadAxis(g,stick_axes[i]);
-        cal_load();
         cal_sample(cal,raw);
         uint8_t *axis_out[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
         for (int i=0;i<4;++i) *axis_out[i]=stick_axis(cal,i,raw[i]); /* center 0 until the neutral is known */
@@ -733,7 +826,6 @@ static void sample_host_from(PadData *d, SDL_Gamepad *g, int keyboard, PadCal *c
                 }
             }
         }
-        // Back/Select on pads without a touch surface is a left-side click.
         SDL_UnlockJoysticks();
         if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
         if (touch_right) touch_click(d,1);
@@ -750,14 +842,10 @@ static void sample_port(PadData *d, int p) {
     sample_host_from(d,port_gamepad(p),0,&cals[p]);
 }
 
-/* BB_PAD_FILE=<file>: scripted input for automated runs. The file holds whitespace-separated
- * tokens, re-read when it changes: button names (cross circle square triangle l1 r1 l2 r2 l3 r3
- * options touchpad touchpad_left touchpad_right up down left right) are held while listed;
- * touchpad defaults to a left-side click; lx= ly= rx= ry= (0..255) override
- * the sticks. An empty file releases everything. */
+/* BB_PAD_FILE=<file>: scripted input for automated runs. */
 static struct { uint32_t buttons; int stick[4]; int touch_side; } injected={0,{-1,-1,-1,-1},-1};
-static int replay_armed;      /* 1 while a BB_PAD_REPLAY recording plays, 2 once it ended */
-static uint64_t replay_start; /* 0: (re)start at the next sample */
+static int replay_armed;
+static uint64_t replay_start;
 static void read_inject(void) {
     static const char *path; static int checked; static uint64_t last_check; static struct timespec mtime;
     if (!checked) { path=getenv("BB_PAD_FILE"); checked=1; }
@@ -768,7 +856,6 @@ static void read_inject(void) {
     struct stat st;
     if (stat(path,&st)!=0) return;
 #ifdef _WIN32
-    /* Whole-second mtimes: the size tells two edits within a second apart. */
     if (st.st_mtime==mtime.tv_sec && st.st_size==mtime.tv_nsec) return;
     mtime=(struct timespec){st.st_mtime,(long)st.st_size};
 #else
@@ -789,7 +876,7 @@ static void read_inject(void) {
     for (int i=0;i<4;++i) injected.stick[i]=-1;
     char token[64];
     while (fscanf(f,"%63s",token)==1) {
-        if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; } /* BB_PAD_REPLAY */
+        if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; }
         if (!strcmp(token,"touchpad_left") || !strcmp(token,"touchpad_right")) {
             injected.buttons|=BTN_TOUCHPAD;
             injected.touch_side=!strcmp(token,"touchpad_right");
@@ -801,10 +888,6 @@ static void read_inject(void) {
     printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d\n",injected.buttons,
            injected.stick[0],injected.stick[1],injected.stick[2],injected.stick[3]);
 }
-/* BB_PAD_RECORD=<file>: F9 starts and stops recording the pad state (gamepad or keyboard) with
- * the time since F9; BB_PAD_REPLAY=<file> plays such a recording back, started by the token
- * "replay" in BB_PAD_FILE (scripted tests repeat a route the player ran once). Lines: ms buttons
- * lx ly rx ry l2 r2, written when the state changes. */
 typedef struct { uint32_t ms, buttons; uint8_t axes[4], l2, r2; } PadSample;
 static FILE *record_file;
 static uint64_t record_start;
@@ -869,9 +952,6 @@ static void replay_sample(PadData *d) {
     d->left_x=s->axes[0]; d->left_y=s->axes[1]; d->right_x=s->axes[2]; d->right_y=s->axes[3];
     d->l2=s->l2; d->r2=s->r2;
 }
-/* Touches as the DualShock 4 reports them: every finger that goes down gets a new id (1..127, kept
- * while it stays down) and the time since the first one went down. With id 0 and no hold time
- * the game ignored touchpad presses: no gesture menu from the touchpad, Back or Tab. */
 static void touch_ids(PadData *d) {
     static uint8_t next_id=1, ids[2]; static int down[2]; static uint64_t since;
     for (int i=0;i<2;++i) {
@@ -901,7 +981,6 @@ static void sample(PadData *d) {
 }
 
 static ABI int32_t pad_init(void) { pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock); return 0; }
-/* Handles are the user ids: 1 is the player's port, 2..4 the split-screen ports while assigned. */
 static int handle_open(int32_t handle) {
     if (handle==PAD_HANDLE) return opened;
     return handle>=2 && handle<=PORTS && ports[handle-1].opened;
@@ -910,7 +989,7 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
     (void)param;
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (user<1 || user>PORTS) return ERR_INVALID_ARG;
-    if (type!=0 && type!=2) return ERR_INVALID_ARG; /* standard / special port */
+    if (type!=0 && type!=2) return ERR_INVALID_ARG;
     if (index) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
     int already, assigned=1;
@@ -943,7 +1022,6 @@ static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
-/* Buffered read: the port samples once per call, so one entry is returned. */
 static ABI int32_t pad_read(int32_t handle, PadData *data, int32_t count) {
     if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     if (!data || count<1 || count>64) return ERR_INVALID_ARG;
@@ -1008,7 +1086,6 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
 }
 static ABI int32_t pad_ok_handle(int32_t handle) { return handle_open(handle) ? 0 : ERR_INVALID_HANDLE; }
 static ABI int32_t pad_ok_handle_flag(int32_t handle, uint8_t flag) { (void)flag; return pad_ok_handle(handle); }
-/* SacredFire: the DualShock light bar: no host equivalent; a valid handle accepts any colour. */
 static ABI int32_t pad_set_light_bar(int32_t handle, const void *color) { if (!color) return ERR_INVALID_ARG; return pad_ok_handle(handle); }
 
 static const RuntimeExport exports[]={

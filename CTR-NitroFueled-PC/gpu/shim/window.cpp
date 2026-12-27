@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #ifdef __APPLE__
 #include <SDL3/SDL_metal.h>
+#include "../../src/pad_usb_mac.h"
 #endif
 #include <fstream>
 #include <vector>
@@ -65,18 +66,14 @@ SDL_DisplayID ChooseDisplay() {
 WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}, height{height_} {
     // Gamepads are sampled by runtime_pad.c; their events are pumped here with the window's.
 #ifdef __APPLE__
-    // Prefer SDL3's direct HIDAPI PS5 driver (low-latency USB/BT reports + full touchpad) and keep
-    // gamepad input responsive across macOS fullscreen space and focus transitions.
-    if (!std::getenv("SDL_JOYSTICK_HIDAPI_PS5")) {
-        SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
-    }
-    if (!std::getenv("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS")) {
-        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    }
+    pad_usb_mac_configure_sdl_hints();
 #endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         UNREACHABLE_MSG("Failed to initialize SDL video: {}", SDL_GetError());
     }
+#ifdef __APPLE__
+    pad_usb_mac_init();
+#endif
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
     const SDL_DisplayID display = ChooseDisplay();
@@ -260,6 +257,9 @@ void WindowSDL::SetIcon(const char* png_path) {
 }
 
 WindowSDL::~WindowSDL() {
+#ifdef __APPLE__
+    pad_usb_mac_shutdown();
+#endif
     SDL_DestroyWindow(window);
 }
 
@@ -305,6 +305,9 @@ void WindowSDL::Reveal() {
 }
 
 bool WindowSDL::PollEvents() {
+#ifdef __APPLE__
+    pad_usb_mac_pump();
+#endif
     // SacredFire: the menu's fullscreen switch applies here, on the window thread.
     if (shown.load(std::memory_order_acquire)) {
         // A failure is logged once per requested state, not on every poll.

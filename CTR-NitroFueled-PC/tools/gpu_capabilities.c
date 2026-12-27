@@ -10,6 +10,7 @@
 #include <string.h>
 #ifdef __APPLE__
 #include <unistd.h>
+#include "pad_usb_mac.h"
 #endif
 #include <vulkan/vulkan.h>
 #include <SDL3/SDL.h>
@@ -74,12 +75,21 @@ static int live_resolution_suits(VkPhysicalDevice device) {
 }
 
 static int list_gamepads(void) {
+#ifdef __APPLE__
+    pad_usb_mac_configure_sdl_hints();
+#endif
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "gamepads: %s\n", SDL_GetError());
         return 1;
     }
-    // Some devices (HIDAPI) show up only after events are pumped.
+#ifdef __APPLE__
+    pad_usb_mac_init();
+#endif
+    // Some devices (HIDAPI / IOKit Switch 2 & GameCube WUP-028 bridge) show up after events are pumped.
     for (int i = 0; i < 5; ++i) {
+#ifdef __APPLE__
+        pad_usb_mac_pump();
+#endif
         SDL_PumpEvents();
         SDL_Delay(40);
     }
@@ -92,6 +102,9 @@ static int list_gamepads(void) {
         printf("%s\t%s\n", guid, name ? name : "?");
     }
     SDL_free(ids);
+#ifdef __APPLE__
+    pad_usb_mac_shutdown();
+#endif
     SDL_Quit();
     return 0;
 }
@@ -121,10 +134,17 @@ static int list_displays(void) {
  * names bbport.ini's key.* and pad.* lines take. Escape, closing it or 15 s: nothing. */
 static int read_input(const char *kind) {
     const int want_key = strcmp(kind, "pad") != 0, want_pad = strcmp(kind, "key") != 0;
+#ifdef __APPLE__
+    pad_usb_mac_configure_sdl_hints();
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "read-input: %s\n", SDL_GetError());
         return 1;
     }
+#ifdef __APPLE__
+    pad_usb_mac_init();
+    pad_usb_mac_pump();
+#endif
     SDL_Window *window = NULL;
     SDL_Renderer *renderer = NULL;
     const char *prompt = want_key && want_pad ? "Press a key, a mouse button or a gamepad button"
@@ -132,6 +152,9 @@ static int read_input(const char *kind) {
                                               : "Press a gamepad button";
     if (!SDL_CreateWindowAndRenderer("bbport", 520, 90, 0, &window, &renderer)) {
         fprintf(stderr, "read-input: %s\n", SDL_GetError());
+#ifdef __APPLE__
+        pad_usb_mac_shutdown();
+#endif
         SDL_Quit();
         return 1;
     }
@@ -142,6 +165,9 @@ static int read_input(const char *kind) {
     const Uint64 end = SDL_GetTicks() + 15000;
     int done = 0;
     while (!done && SDL_GetTicks() < end) {
+#ifdef __APPLE__
+        pad_usb_mac_pump();
+#endif
         SDL_SetRenderDrawColor(renderer, 24, 24, 28, 255);
         SDL_RenderClear(renderer);
         SDL_SetRenderDrawColor(renderer, 230, 230, 230, 255);
@@ -149,7 +175,7 @@ static int read_input(const char *kind) {
         SDL_RenderDebugText(renderer, 16, 50, "Escape: cancel");
         SDL_RenderPresent(renderer);
         SDL_Event e;
-        while (!done && SDL_WaitEventTimeout(&e, 50)) {
+        while (!done && SDL_WaitEventTimeout(&e, 16)) {
             switch (e.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -202,6 +228,9 @@ static int read_input(const char *kind) {
     fflush(stdout);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
+#ifdef __APPLE__
+    pad_usb_mac_shutdown();
+#endif
     SDL_Quit();
     return 0;
 }

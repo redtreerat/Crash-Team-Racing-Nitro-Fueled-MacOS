@@ -1017,4 +1017,143 @@ nonisolated enum DisplayResolutionCatalog {
     }
 }
 
+// MARK: - Supported Controllers & Hardware Identification
+
+nonisolated enum SupportedControllerKind: String, CaseIterable, Identifiable, Sendable, Equatable {
+    case dualSense
+    case dualShock4
+    case switchPro
+    case switch2Pro
+    case joyCon
+    case joyCon2
+    case gameCube
+    case nsoGameCube
+    case xbox
+    case generic
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dualSense: return "DualSense (PS5)"
+        case .dualShock4: return "DualShock 4 (PS4)"
+        case .switchPro: return "Switch Pro Controller"
+        case .switch2Pro: return "Switch 2 Pro Controller"
+        case .joyCon: return "Joy-Con (L / R)"
+        case .joyCon2: return "Joy-Con 2 (L / R)"
+        case .gameCube: return "GameCube Controller"
+        case .nsoGameCube: return "Switch 2 GameCube"
+        case .xbox: return "Xbox Controller"
+        case .generic: return "MFi / 8BitDo / USB"
+        }
+    }
+
+    var connectionSummary: String {
+        switch self {
+        case .dualSense: return "USB / Bluetooth"
+        case .dualShock4: return "USB / Bluetooth"
+        case .switchPro: return "USB / Bluetooth"
+        case .switch2Pro: return "USB Native / BT"
+        case .joyCon: return "Bluetooth (Single / Pair)"
+        case .joyCon2: return "USB Auto-Pair / BT"
+        case .gameCube: return "WUP-028 / Mayflash USB"
+        case .nsoGameCube: return "Switch 2 USB / BT"
+        case .xbox: return "USB / Bluetooth"
+        case .generic: return "USB / Bluetooth"
+        }
+    }
+
+    var usesGameCubeDriftLayout: Bool {
+        self == .gameCube || self == .nsoGameCube
+    }
+
+    var hasAnalogTriggers: Bool {
+        switch self {
+        case .dualSense, .dualShock4, .gameCube, .nsoGameCube, .xbox, .generic:
+            return true
+        case .switchPro, .switch2Pro, .joyCon, .joyCon2:
+            return false
+        }
+    }
+
+    /// Extracts little-endian 16-bit USB/BT Vendor ID and Product ID from an SDL3 32-char hex GUID.
+    static func extractVidPid(fromGUID guid: String) -> (vid: UInt16, pid: UInt16)? {
+        let hex = guid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hex.count >= 20 else { return nil }
+        func readLE16(byteOffset: Int) -> UInt16? {
+            let start = hex.index(hex.startIndex, offsetBy: byteOffset * 2)
+            let mid = hex.index(start, offsetBy: 2)
+            let end = hex.index(mid, offsetBy: 2)
+            guard let lo = UInt8(hex[start..<mid], radix: 16),
+                  let hi = UInt8(hex[mid..<end], radix: 16) else { return nil }
+            return UInt16(lo) | (UInt16(hi) << 8)
+        }
+        guard let vid = readLE16(byteOffset: 4),
+              let pid = readLE16(byteOffset: 8),
+              vid != 0 else { return nil }
+        return (vid, pid)
+    }
+
+    static func detect(name: String, guid: String) -> SupportedControllerKind {
+        let lower = name.lowercased()
+
+        if let (vid, pid) = extractVidPid(fromGUID: guid) {
+            if vid == 0x057E {
+                switch pid {
+                case 0x2073: return .nsoGameCube
+                case 0x0337: return .gameCube
+                case 0x2069: return .switch2Pro
+                case 0x2066, 0x2067, 0x2068: return .joyCon2
+                case 0x2009: return .switchPro
+                case 0x2006, 0x2007, 0x200E: return .joyCon
+                default: break
+                }
+            }
+            if vid == 0x0079 {
+                switch pid {
+                case 0x1843, 0x1844, 0x1846: return .gameCube
+                default: break
+                }
+            }
+            if vid == 0x054C {
+                if pid == 0x0CE6 || pid == 0x0DF2 { return .dualSense }
+                if pid == 0x05C4 || pid == 0x09CC || pid == 0x0BA0 { return .dualShock4 }
+            }
+            if vid == 0x045E {
+                return .xbox
+            }
+        }
+
+        if lower.contains("switch 2") && (lower.contains("gamecube") || lower.contains("game cube")) {
+            return .nsoGameCube
+        }
+        if lower.contains("gamecube") || lower.contains("game cube") || lower.contains("wup-028") || lower.contains("gc/n64") {
+            return .gameCube
+        }
+        if lower.contains("switch 2") && lower.contains("pro") {
+            return .switch2Pro
+        }
+        if lower.contains("joy-con 2") || lower.contains("joycon 2") {
+            return .joyCon2
+        }
+        if lower.contains("switch pro") || lower.contains("pro controller") {
+            return .switchPro
+        }
+        if lower.contains("joy-con") || lower.contains("joycon") {
+            return .joyCon
+        }
+        if lower.contains("dualsense") || lower.contains("ps5") {
+            return .dualSense
+        }
+        if lower.contains("dualshock") || lower.contains("ps4") || lower.contains("wireless controller") {
+            return .dualShock4
+        }
+        if lower.contains("xbox") || lower.contains("xinput") {
+            return .xbox
+        }
+        return .generic
+    }
+}
+
+
 

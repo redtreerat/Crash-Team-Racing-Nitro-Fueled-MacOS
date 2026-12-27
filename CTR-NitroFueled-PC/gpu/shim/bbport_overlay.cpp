@@ -885,11 +885,27 @@ void Menu() {
         int count = 0;
         SDL_JoystickID* ids = SDL_GetGamepads(&count);
         std::vector<std::pair<std::string, std::string>> pads; // guid, label
+        auto padBadge = [](Uint16 vid, Uint16 pid, const char* nm) -> const char* {
+            const char* n = nm ? nm : "";
+            if (vid == 0x057E && pid == 0x2073) return "[NSO-GC] ";
+            if ((vid == 0x057E && pid == 0x0337) || (vid == 0x0079 && (pid == 0x1843 || pid == 0x1844 || pid == 0x1846)) ||
+                SDL_strcasestr(n, "GameCube") || SDL_strcasestr(n, "Game Cube")) return "[GC] ";
+            if (vid == 0x057E && pid == 0x2069) return "[SW2-PRO] ";
+            if ((vid == 0x057E && (pid == 0x2066 || pid == 0x2067 || pid == 0x2068)) || SDL_strcasestr(n, "Joy-Con 2")) return "[JC2] ";
+            if ((vid == 0x057E && pid == 0x2009) || SDL_strcasestr(n, "Switch Pro")) return "[SW-PRO] ";
+            if ((vid == 0x057E && (pid == 0x2006 || pid == 0x2007 || pid == 0x200E)) || SDL_strcasestr(n, "Joy-Con")) return "[JC] ";
+            if (vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2)) return "[PS5] ";
+            if (vid == 0x054C || SDL_strcasestr(n, "DualShock") || SDL_strcasestr(n, "PS4")) return "[PS4] ";
+            if (vid == 0x045E || SDL_strcasestr(n, "Xbox")) return "[XBOX] ";
+            return "[PAD] ";
+        };
         for (int i = 0; ids && i < count; ++i) {
             char guid[33];
             SDL_GUIDToString(SDL_GetGamepadGUIDForID(ids[i]), guid, sizeof guid);
             const char* name = SDL_GetGamepadNameForID(ids[i]);
-            pads.emplace_back(guid, std::string(name ? name : "gamepad") + "  [" + std::string(guid).substr(0, 8) + "]");
+            const Uint16 vid = SDL_GetGamepadVendorForID(ids[i]);
+            const Uint16 pid = SDL_GetGamepadProductForID(ids[i]);
+            pads.emplace_back(guid, std::string(padBadge(vid, pid, name)) + (name ? name : "gamepad") + "  [" + std::string(guid).substr(0, 8) + "]");
         }
         SDL_free(ids);
         bool changed = false;

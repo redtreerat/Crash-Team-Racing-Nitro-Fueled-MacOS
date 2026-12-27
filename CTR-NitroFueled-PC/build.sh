@@ -111,6 +111,7 @@ if [[ $(uname -s) == Darwin ]]; then
     cflags=(-arch arm64 -D_XOPEN_SOURCE=700 -D_DARWIN_C_SOURCE=1 -Wno-unknown-warning-option -Wno-unused-but-set-global -Wno-format -Wno-unused-function)
     gpu=(-Lout/arm64/gpu -lbbgpu -Wl,-headerpad_max_install_names -Wl,-rpath,@executable_path/gpu -Wl,-rpath,"$PWD/out/arm64/gpu" -Wl,-rpath,/opt/homebrew/lib -Wl,-export_dynamic)
     jit_libs=(-L/opt/homebrew/lib -lZydis -lZycore)
+    usb_frameworks=(-framework IOKit -framework CoreFoundation)
     runtime=(src/runtime*.c src/compat_mac.c out/arm64/jit_arm64.o)
     "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror -arch arm64 -D_DARWIN_C_SOURCE=1 -I/opt/homebrew/include -Isrc -c src/jit_arm64.c -o out/arm64/jit_arm64.o
     atrac9=(third_party/LibAtrac9/C/src/*.c)
@@ -146,12 +147,12 @@ PYKEY
     version="$version-macos-arm64"
     printf '%s\n' "$version" > out/arm64/VERSION
     echo "Version: $version (out/arm64/VERSION)"
-    "$CC" -std=c11 "${arm64_opt[@]}" -Wall -Wextra -Werror "${cflags[@]}" -Wl,-headerpad_max_install_names "${includes[@]}" tools/gpu_capabilities.c "${libraries[@]}" -o out/arm64/bb-gpu-capabilities
+    "$CC" -std=c11 "${arm64_opt[@]}" -Wall -Wextra -Werror "${cflags[@]}" -pthread -Isrc -Wl,-headerpad_max_install_names "${includes[@]}" tools/gpu_capabilities.c src/pad_usb_mac.c "${libraries[@]}" "${usb_frameworks[@]}" -o out/arm64/bb-gpu-capabilities
     if [[ ${1:-} == --test ]]; then
         "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror -arch arm64 -D_DARWIN_C_SOURCE=1 -pthread -I/opt/homebrew/include -Isrc \
             tests/test_jit_arm64.c out/arm64/jit_arm64.o "${jit_libs[@]}" -Wl,-rpath,/opt/homebrew/lib -lm -o out/arm64/test-jit-arm64
         out/arm64/test-jit-arm64
-        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c "${libraries[@]}" -o out/arm64/pad-test
+        "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c src/pad_usb_mac.c "${libraries[@]}" "${usb_frameworks[@]}" -o out/arm64/pad-test
         out/arm64/pad-test
         "$CC" -std=c11 "${arm64_opt[@]}" -g -Wall -Wextra -Werror "${cflags[@]}" -pthread -I/opt/homebrew/include -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/arm64/libatrac9.a -lm "${gpu[@]}" "${jit_libs[@]}" "${libraries[@]}" -o out/arm64/runtime-test
         out/arm64/runtime-test
@@ -313,7 +314,7 @@ echo "Version: $version (out/VERSION)"
 # GPU check for run.sh (live_resolution=auto) and the launcher's gamepad list (--gamepads).
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${cflags[@]+"${cflags[@]}"} "${includes[@]}" tools/gpu_capabilities.c "${libraries[@]}" -o out/bb-gpu-capabilities
 if [[ ${1:-} == --test ]]; then
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror ${cflags[@]+"${cflags[@]}"} -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c "${libraries[@]}" -o out/pad-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror ${cflags[@]+"${cflags[@]}"} -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c src/pad_usb_mac.c "${libraries[@]}" -o out/pad-test
     out/pad-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror ${cflags[@]+"${cflags[@]}"} -pthread -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/runtime-test
     out/runtime-test

@@ -206,6 +206,7 @@ target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-f
 if (APPLE)
     enable_language(OBJCXX)
     target_sources(bbgpu PRIVATE
+        ../src/pad_usb_mac.c
         shadps4/video_core/renderer_vulkan/vk_metalfx.mm
         shadps4/video_core/renderer_vulkan/vk_metalfx_framegen.mm)
     set_source_files_properties(
@@ -239,7 +240,7 @@ if (WIN32)
     target_include_directories(bbgpu PRIVATE third_party/xbyak)
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
 elseif (APPLE)
-    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan "-framework Metal" "-framework MetalFX" "-framework Foundation")
+    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan "-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework IOKit" "-framework CoreFoundation")
 else()
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
 endif()
