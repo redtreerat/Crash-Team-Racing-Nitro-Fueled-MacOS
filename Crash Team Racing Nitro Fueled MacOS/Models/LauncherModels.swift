@@ -440,6 +440,15 @@ nonisolated struct MacHardwareProfile: Sendable {
         return name.contains(" pro") || name.contains(" max") || name.contains(" ultra")
     }
 
+    /// Max and Ultra chips (30+ GPU cores): enough GPU for the PS4 Pro path's 1440p render.
+    var isMaxClassChip: Bool {
+        if gpuCores > 0 {
+            return gpuCores >= 30
+        }
+        let name = chipName.lowercased()
+        return name.contains(" max") || name.contains(" ultra")
+    }
+
     /// Best Looking needs a Pro-class GPU and 16 GB of unified memory; everything else gets
     /// Performance (base M-series chips, 8 GB Macs).
     var recommendedMode: GraphicsMode {
@@ -509,7 +518,7 @@ nonisolated enum GraphicsMode: String, CaseIterable, Identifiable, Sendable {
         case .performance:
             return "1080p internal (720p with MetalFX upscaling on 8 GB Macs), 4 MB GPU buffer arenas and frame generation at the game's resolution: lower memory use and steadier frame rates."
         case .quality:
-            return "1440p internal resolution with Apple MetalFX Temporal anti-aliasing, standard memory budgets and frame generation at full window resolution: the sharpest image, at a lower frame rate."
+            return "Apple MetalFX Temporal anti-aliasing at 1080p (1440p rendered and upscaled to 4K on Max and Ultra chips), frame generation at full window resolution and standard memory budgets: a cleaner, sharper image at a lower frame rate."
         case .custom:
             return "Your own resolution, upscaler and memory settings are used as they are."
         }
@@ -537,7 +546,10 @@ nonisolated enum GraphicsMode: String, CaseIterable, Identifiable, Sendable {
                 values = [("render_res", "1080"), ("temporal", "off"), ("memory_profile", "auto")]
             }
         case .quality:
-            values = [("render_res", "1440"), ("temporal", "metalfx"),
+            // The game outputs 1080p, or 2160p on its PS4 Pro path (render_res above 1080). On
+            // an M5 Pro the Pro path at 1440p ran 29-45 FPS; 1080p with MetalFX Temporal as
+            // anti-aliasing ran 37-49. Only Max and Ultra GPUs take the Pro path.
+            values = [("render_res", hardware.isMaxClassChip ? "1440" : "1080"), ("temporal", "metalfx"),
                       ("memory_profile", hardware.memoryGB >= 16 ? "standard" : "auto")]
         case .auto, .custom:
             return false
@@ -556,7 +568,8 @@ nonisolated enum GraphicsMode: String, CaseIterable, Identifiable, Sendable {
         case .performance:
             return ["BB_ARENA_PAGE_MB": "4", "BB_FRAMEGEN_SIZE": "game"]
         case .quality:
-            return ["BB_FRAMEGEN_SIZE": "window"]
+            // 4 MiB arenas change memory use only, not the picture or the frame rate.
+            return ["BB_ARENA_PAGE_MB": "4", "BB_FRAMEGEN_SIZE": "window"]
         default:
             return [:]
         }
