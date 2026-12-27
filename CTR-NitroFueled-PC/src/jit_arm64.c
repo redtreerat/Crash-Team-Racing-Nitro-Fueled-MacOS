@@ -149,6 +149,61 @@ typedef struct TlsFastCache {
 static _Thread_local GuestCpuState *tls_cpu;
 static _Thread_local TlsFastCache  *tls_fast;
 
+/* ---- BB_JIT_STATS=1: how often translated code leaves its fast path, per guest instruction.
+ * Every call into the interpreter fallback (jit_exec_slow_op), every call into a C helper and
+ * every exit to the C dispatcher gets a counter that the emitted code bumps inline (4 ARM64
+ * instructions, X16/X17, racy by design: these are statistics). A thread prints the busiest
+ * sites every 10 s. Off (the default), nothing is emitted and nothing runs. ---- */
+enum { JIT_STAT_SLOW = 0, JIT_STAT_HELPER = 1, JIT_STAT_EXIT = 2, JIT_STAT_KINDS = 3 };
+
+typedef struct JitStatSite {
+    uint64_t    count;     /* bumped by translated code */
+    uint64_t    prev;      /* count at the last report */
+    uint64_t    rip;       /* guest instruction */
+    const char *helper;    /* helper name for JIT_STAT_HELPER */
+    uint16_t    mnemonic;  /* ZydisMnemonic */
+    uint8_t     kind;
+    uint8_t     width;     /* operand width in bits */
+} JitStatSite;
+
+static struct {
+    int          enabled;
+    JitStatSite *sites;
+    size_t       cap;
+    size_t       used;     /* published with release stores; written under compile_lock */
+    uint64_t     cur_rip;
+    uint16_t     cur_mnemonic;
+    uint8_t      cur_width;
+} g_jstats;
+
+static inline void jit_stats_context(uint64_t rip, const ZydisDecodedInstruction *in) {
+    g_jstats.cur_rip = rip;
+    g_jstats.cur_mnemonic = (uint16_t)in->mnemonic;
+    g_jstats.cur_width = (uint8_t)in->operand_width;
+}
+
+/* Emits `++site->count` for the current instruction. Clobbers X16 and X17: call only where
+ * neither holds a live value (right before a helper call, or once an exit has stored its
+ * registers). */
+static void emit_stat_count(Arm64Emitter *e, int kind, const char *helper) {
+    if (!g_jstats.enabled) return;
+    const size_t idx = g_jstats.used;
+    if (idx >= g_jstats.cap) return;
+    JitStatSite *site = &g_jstats.sites[idx];
+    site->count = 0;
+    site->prev = 0;
+    site->rip = g_jstats.cur_rip;
+    site->helper = helper;
+    site->mnemonic = g_jstats.cur_mnemonic;
+    site->kind = (uint8_t)kind;
+    site->width = g_jstats.cur_width;
+    __atomic_store_n(&g_jstats.used, idx + 1, __ATOMIC_RELEASE);
+    a64_mov_imm64(e, A64_X17, (uint64_t)(uintptr_t)&site->count);
+    a64_ldr_uimm(e, 8, A64_X16, A64_X17, 0);
+    a64_add_imm(e, 1, A64_X16, A64_X16, 1);
+    a64_str_uimm(e, 8, A64_X16, A64_X17, 0);
+}
+
 /* ---- Persistent Native Execution Trampoline ----
  * Enters compiled ARM64 blocks ONCE, loading pinned guest GPRs into X20..X26:
  *   X19 = GuestCpuState *cpu
@@ -288,6 +343,108 @@ void guest_cpu_set_tcb(void *tcb) {
 }
 
 /* ---- Initialization & Thunk Registration ---- */
+/* ---- BB_JIT_STATS report thread ---- */
+typedef struct { uint64_t delta; size_t idx; } JitStatRow;
+
+static int jit_stat_row_cmp(const void *a, const void *b) {
+    const uint64_t da = ((const JitStatRow *)a)->delta, db = ((const JitStatRow *)b)->delta;
+    return da < db ? 1 : da > db ? -1 : 0;
+}
+
+static const char *jit_stat_kind_name(int kind) {
+    return kind == JIT_STAT_SLOW ? "interp" : kind == JIT_STAT_HELPER ? "helper" : "exit";
+}
+
+static void jit_stats_report(double seconds) {
+    const size_t used = __atomic_load_n(&g_jstats.used, __ATOMIC_ACQUIRE);
+    JitStatRow *rows = (JitStatRow *)malloc((used ? used : 1) * sizeof(JitStatRow));
+    if (!rows) return;
+    /* per kind and per (kind, mnemonic) totals */
+    enum { MNEMONICS = ZYDIS_MNEMONIC_MAX_VALUE + 1 };
+    static uint64_t by_mnem[JIT_STAT_KINDS][MNEMONICS];
+    memset(by_mnem, 0, sizeof(by_mnem));
+    uint64_t by_kind[JIT_STAT_KINDS] = {0};
+    size_t n = 0;
+    for (size_t i = 0; i < used; ++i) {
+        JitStatSite *site = &g_jstats.sites[i];
+        const uint64_t now = __atomic_load_n(&site->count, __ATOMIC_RELAXED);
+        const uint64_t delta = now - site->prev;
+        site->prev = now;
+        if (!delta) continue;
+        by_kind[site->kind] += delta;
+        if (site->mnemonic < MNEMONICS) by_mnem[site->kind][site->mnemonic] += delta;
+        rows[n].delta = delta;
+        rows[n].idx = i;
+        ++n;
+    }
+    printf("JIT stats (%.0f s): interpreter %.0f/s, helpers %.0f/s, exits to dispatcher %.0f/s; "
+           "%zu counted sites\n",
+           seconds, by_kind[JIT_STAT_SLOW] / seconds, by_kind[JIT_STAT_HELPER] / seconds,
+           by_kind[JIT_STAT_EXIT] / seconds, used);
+    /* top instructions per kind */
+    for (int kind = 0; kind < JIT_STAT_KINDS; ++kind) {
+        JitStatRow top[12];
+        size_t ntop = 0;
+        for (size_t m = 0; m < MNEMONICS; ++m) {
+            const uint64_t d = by_mnem[kind][m];
+            if (!d) continue;
+            size_t pos = ntop < 12 ? ntop++ : 12;
+            if (pos == 12) {
+                if (d <= top[11].delta) continue;
+                pos = 11;
+            }
+            while (pos > 0 && top[pos - 1].delta < d) { top[pos] = top[pos - 1]; --pos; }
+            top[pos].delta = d;
+            top[pos].idx = m;
+        }
+        if (!ntop) continue;
+        printf("  %s by instruction:", jit_stat_kind_name(kind));
+        for (size_t t = 0; t < ntop; ++t) {
+            printf(" %s %.0f/s%s", ZydisMnemonicGetString((ZydisMnemonic)top[t].idx),
+                   top[t].delta / seconds, t + 1 < ntop ? "," : "");
+        }
+        printf("\n");
+    }
+    /* busiest sites */
+    qsort(rows, n, sizeof(JitStatRow), jit_stat_row_cmp);
+    const size_t show = n < 25 ? n : 25;
+    for (size_t t = 0; t < show; ++t) {
+        const JitStatSite *site = &g_jstats.sites[rows[t].idx];
+        const uint64_t off = (g_jit.image_size && site->rip >= g_jit.image_base &&
+                              site->rip < g_jit.image_base + g_jit.image_size)
+                                 ? site->rip - g_jit.image_base : site->rip;
+        printf("  site %-6s %8.0f/s  %s+%#llx  %s/%u%s%s\n", jit_stat_kind_name(site->kind),
+               rows[t].delta / seconds, off == site->rip ? "abs" : "image",
+               (unsigned long long)off, ZydisMnemonicGetString((ZydisMnemonic)site->mnemonic),
+               (unsigned)site->width, site->helper ? " -> " : "", site->helper ? site->helper : "");
+    }
+    fflush(stdout);
+    free(rows);
+}
+
+static void *jit_stats_thread(void *arg) {
+    (void)arg;
+    pthread_setname_np("bb:JitStats");
+    for (;;) {
+        sleep(10);
+        jit_stats_report(10.0);
+    }
+    return NULL;
+}
+
+static void jit_stats_start(void) {
+    const char *env = getenv("BB_JIT_STATS");
+    if (!env || env[0] != '1') return;
+    g_jstats.cap = (size_t)1 << 19;
+    g_jstats.sites = (JitStatSite *)calloc(g_jstats.cap, sizeof(JitStatSite));
+    if (!g_jstats.sites) return;
+    g_jstats.enabled = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, jit_stats_thread, NULL) == 0) pthread_detach(th);
+    printf("ARM64 JIT: BB_JIT_STATS on (slow-path counters, report every 10 s)\n");
+    fflush(stdout);
+}
+
 int guest_cpu_init(uintptr_t image_base, size_t image_size) {
     pthread_mutex_lock(&g_jit.compile_lock);
     if (g_jit.initialized) {
@@ -339,6 +496,7 @@ int guest_cpu_init(uintptr_t image_base, size_t image_size) {
     }
 
     ZydisDecoderInit(&g_jit.decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    jit_stats_start();
     g_jit.image_base  = image_base;
     g_jit.image_size  = image_size;
     g_jit.initialized = 1;
@@ -863,6 +1021,7 @@ static void emit_exit_to_c(Arm64Emitter *e, int rip_reg, int link_ptr_reg, uint6
     } else {
         a64_str_uimm(e, 8, A64_XZR, A64_X19, (uint32_t)offsetof(GuestCpuState, exit_arg));
     }
+    emit_stat_count(e, JIT_STAT_EXIT, NULL);
     a64_movz(e, 1, A64_X0, (uint16_t)exit_reason, 0);
     a64_str_uimm(e, 8, A64_X0, A64_X19, (uint32_t)offsetof(GuestCpuState, exit_reason));
     a64_br(e, A64_X27);
@@ -955,6 +1114,8 @@ static int emit_slow_op_call(Arm64Emitter *e, const ZydisDecodedInstruction *in,
     g_jit.slow_op_count++;
 
     emit_sync_pinned_out(e);
+    jit_stats_context(rip, in);
+    emit_stat_count(e, JIT_STAT_SLOW, NULL);
     a64_mov_reg(e, 1, A64_X0, A64_X19);
     a64_mov_imm64(e, A64_X1, (uint64_t)(uintptr_t)slot);
     a64_call_abs(e, (uintptr_t)jit_exec_slow_op);
@@ -2434,6 +2595,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
         const uint64_t cur_rip = blk[bi].rip;
         const uint64_t next_rip = blk[bi].next_rip;
         const int flags_live = blk[bi].flags_live_after;
+        if (g_jstats.enabled) jit_stats_context(cur_rip, insn);
         const int has_lock = (insn->attributes & ZYDIS_ATTRIB_HAS_LOCK) != 0;
 
         if (has_lock) {
@@ -2832,6 +2994,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
                 a64_mov_reg(&em, 1, A64_X1, A64_X12);
                 a64_mov_reg(&em, 1, A64_X2, A64_X13);
                 a64_movz(&em, 1, A64_X3, ops[0].size, 0);
+                emit_stat_count(&em, JIT_STAT_HELPER, "flags_add_or_sub");
                 a64_call_abs(&em, (uintptr_t)(is_add ? jit_helper_flags_add : jit_helper_flags_sub));
             }
             break;
@@ -2844,6 +3007,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
             a64_mov_reg(&em, 1, A64_X0, A64_X19);
             uint16_t arg3 = (uint16_t)(ops[0].size | ((insn->mnemonic == ZYDIS_MNEMONIC_SBB ? 1u : 0u) << 8));
             a64_movz(&em, 1, A64_X3, arg3, 0);
+            emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_adc_sbb");
             a64_call_abs(&em, (uintptr_t)jit_helper_adc_sbb);
             emit_store_op(&em, &ops[0], A64_X0, A64_X10, A64_X11, next_rip);
             break;
@@ -2871,6 +3035,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
             a64_mov_reg(&em, 1, A64_X1, A64_X12);
             a64_movz(&em, 1, A64_X2, is_dec ? 1 : 0, 0);
             a64_movz(&em, 1, A64_X3, ops[0].size, 0);
+            emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_flags_inc_dec");
             a64_call_abs(&em, (uintptr_t)jit_helper_flags_inc_dec);
             break;
         }
@@ -2887,6 +3052,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
                     a64_movz(&em, 1, A64_X1, 0, 0);
                     a64_mov_reg(&em, 1, A64_X2, A64_X12);
                     a64_movz(&em, 1, A64_X3, ops[0].size, 0);
+                    emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_flags_sub");
                     a64_call_abs(&em, (uintptr_t)jit_helper_flags_sub);
                 }
             }
@@ -2953,6 +3119,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
                 a64_mov_reg(&em, 1, A64_X0, A64_X19);
                 a64_mov_reg(&em, 1, A64_X1, A64_X9);
                 a64_movz(&em, 1, A64_X2, ops[0].size, 0);
+                emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_flags_logic");
                 a64_call_abs(&em, (uintptr_t)jit_helper_flags_logic);
             }
             break;
@@ -2995,6 +3162,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
             emit_load_op(&em, A64_X2, A64_X10, A64_X11, &ops[1], next_rip);
             a64_mov_reg(&em, 1, A64_X0, A64_X19);
             a64_movz(&em, 1, A64_X3, (uint16_t)(ops[0].size | (kind << 8)), 0);
+            emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_shift");
             a64_call_abs(&em, (uintptr_t)jit_helper_shift);
             emit_store_op(&em, &ops[0], A64_X0, A64_X10, A64_X11, next_rip);
             break;
@@ -3017,6 +3185,7 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
         case ZYDIS_MNEMONIC_CPUID:
             emit_sync_pinned_out(&em);
             a64_mov_reg(&em, 1, A64_X0, A64_X19);
+            emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_cpuid");
             a64_call_abs(&em, (uintptr_t)jit_helper_cpuid);
             emit_sync_pinned_in(&em);
             break;
@@ -3025,12 +3194,14 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
             emit_sync_pinned_out(&em);
             a64_mov_reg(&em, 1, A64_X0, A64_X19);
             a64_movz(&em, 1, A64_X1, insn->mnemonic == ZYDIS_MNEMONIC_RDTSCP ? 1 : 0, 0);
+            emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_rdtsc");
             a64_call_abs(&em, (uintptr_t)jit_helper_rdtsc);
             emit_sync_pinned_in(&em);
             break;
         case ZYDIS_MNEMONIC_XGETBV:
             emit_sync_pinned_out(&em);
             a64_mov_reg(&em, 1, A64_X0, A64_X19);
+            emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_xgetbv");
             a64_call_abs(&em, (uintptr_t)jit_helper_xgetbv);
             emit_sync_pinned_in(&em);
             break;
