@@ -1253,6 +1253,38 @@ static int test_narrow_inline_flags(void) {
         }
         CHECK_EQ("narrow_flags_immediate_forms", bad, 0);
     }
+    {
+        /* Memory and high-byte operands: cmp byte [rdi], sil ; test byte [rdi], 0x81 ;
+         * cmp ah, dl (AH = a). Each returns the operand byte in AL and the flags in bits 32+. */
+#define NF_TAIL2 0x9c, 0x5a, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3
+        static const uint8_t cmp8_mem[]  = {0x0f, 0xb6, 0x07, 0x40, 0x38, 0x37, NF_TAIL2};
+        static const uint8_t test8_mem[] = {0x0f, 0xb6, 0x07, 0xf6, 0x07, 0x81, NF_TAIL2};
+        /* mov eax, edi ; shl eax, 8 ; cmp ah, dl ; pushfq ; pop rdx ; shr eax, 8 ;
+         * shl rdx, 32 ; or rax, rdx ; ret  (the flags are saved before SHR changes them) */
+        static const uint8_t cmp8_ah[]   = {0x89, 0xf8, 0xc1, 0xe0, 0x08, 0x38, 0xd4,
+                                            0x9c, 0x5a, 0xc1, 0xe8, 0x08,
+                                            0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3};
+#undef NF_TAIL2
+        int bad = 0;
+        static volatile uint8_t cell;
+        for (uint64_t a = 0; a < 256; ++a) {
+            for (uint64_t b = 0; b < 256; ++b) {
+                uint64_t want_res;
+                uint64_t want_f = narrow_flags_model(NF_CMP, 8, a, b, &want_res);
+                cell = (uint8_t)a;
+                uint64_t got = guest_cpu_call((uintptr_t)cmp8_mem, (uint64_t)(uintptr_t)&cell, b, 0, 0, 0);
+                if ((got & 0xFF) != want_res || ((got >> 32) & 0x8D5u) != want_f) ++bad;
+                got = guest_cpu_call((uintptr_t)cmp8_ah, a, 0, b, 0, 0);
+                if ((got & 0xFF) != want_res || ((got >> 32) & 0x8D5u) != want_f) ++bad;
+            }
+            uint64_t want_res;
+            uint64_t want_f = narrow_flags_model(NF_TEST, 8, a, 0x81, &want_res);
+            cell = (uint8_t)a;
+            uint64_t got = guest_cpu_call((uintptr_t)test8_mem, (uint64_t)(uintptr_t)&cell, 0, 0, 0, 0);
+            if ((got & 0xFF) != want_res || ((got >> 32) & 0x8D5u) != want_f) ++bad;
+        }
+        CHECK_EQ("narrow_flags_memory_and_high_byte_forms", bad, 0);
+    }
     return 0;
 }
 
