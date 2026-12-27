@@ -522,8 +522,16 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         arena_page_bits = low_mem ? 25 : 27;
 #endif
         if (const char* env = std::getenv("BB_ARENA_PAGE_MB")) {
+            // 4/8/16 MiB pages leave less of each arena unused when the game scatters small
+            // buffers over its address space (GetArenaNonSparse merges pages a buffer spans).
             const u64 mb = std::strtoull(env, nullptr, 10);
-            if (mb <= 32) {
+            if (mb <= 4) {
+                arena_page_bits = 22;
+            } else if (mb <= 8) {
+                arena_page_bits = 23;
+            } else if (mb <= 16) {
+                arena_page_bits = 24;
+            } else if (mb <= 32) {
                 arena_page_bits = 25;
             } else if (mb <= 64) {
                 arena_page_bits = 26;
@@ -1188,6 +1196,120 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     return false;
 }
 
+const Buffer* BufferCache::GetArenaNonSparse(u64 first_block, u64 last_block) {
+    const u64 first_page = first_block >> blocks_per_arena_page_shift;
+    const u64 last_page = last_block >> blocks_per_arena_page_shift;
+
+    // Already covered by one arena: the common case.
+    const Buffer* const first_arena = address_space[first_page];
+    bool one_arena = first_arena != nullptr;
+    bool none = first_arena == nullptr;
+    for (u64 page = first_page + 1; page <= last_page; ++page) {
+        one_arena &= address_space[page] == first_arena;
+        none &= address_space[page] == nullptr;
+    }
+    if (one_arena) {
+        return first_arena;
+    }
+
+    const auto create = [&](u64 lo_page, u64 hi_page) {
+        auto* arena = arenas.emplace_back(std::make_unique<Buffer>(
+                                              instance, lo_page << arena_page_bits,
+                                              (hi_page - lo_page + 1) << arena_page_bits,
+                                              MemoryType::DeviceLocal))
+                          .get();
+        BbStats::arena_bytes.fetch_add(s64(arena->size_bytes), std::memory_order_relaxed);
+        BbStats::arena_count.fetch_add(1, std::memory_order_relaxed);
+        return arena;
+    };
+    if (none) {
+        auto* arena = create(first_page, last_page);
+        for (u64 page = first_page; page <= last_page; ++page) {
+            address_space[page] = arena;
+        }
+        return arena;
+    }
+
+    // Pages of the request belong to different arenas (or some to none): one new arena covers
+    // the request and every arena it touches, whole, since an arena may extend past it.
+    u64 lo = first_page, hi = last_page;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (u64 page = lo; page <= hi; ++page) {
+            const Buffer* arena = address_space[page];
+            if (!arena) {
+                continue;
+            }
+            const u64 a_lo = arena->cpu_addr >> arena_page_bits;
+            const u64 a_hi = ((arena->cpu_addr + arena->size_bytes) >> arena_page_bits) - 1;
+            if (a_lo < lo) { lo = a_lo; grew = true; }
+            if (a_hi > hi) { hi = a_hi; grew = true; }
+        }
+    }
+    boost::container::small_vector<const Buffer*, 8> old_arenas;
+    for (u64 page = lo; page <= hi; ++page) {
+        const Buffer* arena = address_space[page];
+        if (arena && std::find(old_arenas.begin(), old_arenas.end(), arena) == old_arenas.end()) {
+            old_arenas.push_back(arena);
+        }
+    }
+    LOG_WARNING(Render, "Migrating {} arena(s) into one of {} MiB", old_arenas.size(),
+                ((hi - lo + 1) << arena_page_bits) >> 20);
+
+    auto* new_arena = create(lo, hi);
+    for (const Buffer* old : old_arenas) {
+        const vk::BufferCopy c{0, old->cpu_addr - new_arena->cpu_addr, old->size_bytes};
+        runtime.CopyBuffer(old, new_arena, std::span{&c, 1});
+    }
+
+    // The BDA page table points resident blocks at the arena holding them.
+    const u64 base_block = new_arena->cpu_addr >> block_shift;
+    const u64 end_block = (new_arena->cpu_addr + new_arena->size_bytes) >> block_shift;
+    u64 migrated_blocks = 0;
+    resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
+        migrated_blocks += std::min(end_block, backing.end) - std::max(base_block, backing.start);
+    });
+    if (migrated_blocks > 0) {
+        boost::container::small_vector<vk::BufferCopy, 8> copies;
+        const auto staging = staging_pool.Request(migrated_blocks * sizeof(vk::DeviceAddress),
+                                                  MemoryType::HostUncached);
+        auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
+        u64 offset = staging.offset;
+        resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
+            const u64 start = std::max(base_block, backing.start);
+            const u64 end = std::min(end_block, backing.end);
+            for (u64 blk = start; blk < end; ++blk) {
+                *(bda_addrs++) =
+                    new_arena->BufferDeviceAddress() + ((blk - base_block) << block_shift);
+            }
+            const u64 copy_size = (end - start) * sizeof(vk::DeviceAddress);
+            copies.emplace_back(offset, start * sizeof(vk::DeviceAddress), copy_size);
+            offset += copy_size;
+        });
+        staging.Flush();
+        runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    }
+
+    for (u64 page = lo; page <= hi; ++page) {
+        address_space[page] = new_arena;
+    }
+    // Every page of the old arenas now points at new_arena: release them once in-flight GPU
+    // work that used them is done.
+    for (const Buffer* old : old_arenas) {
+        for (auto it = arenas.begin(); it != arenas.end(); ++it) {
+            if (it->get() == old) {
+                auto owned = std::move(*it);
+                BbStats::arena_bytes.fetch_sub(s64(owned->size_bytes), std::memory_order_relaxed);
+                BbStats::arena_count.fetch_sub(1, std::memory_order_relaxed);
+                arenas.erase(it);
+                scheduler.DeferOperation([dead = std::move(owned)]() mutable { dead.reset(); });
+                break;
+            }
+        }
+    }
+    return new_arena;
+}
+
 void BufferCache::ProcessFaultBuffer() {
     fault_manager->ProcessFaultBuffer();
 }
@@ -1218,6 +1340,9 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
                 BbStats::arena_touched_bytes.fetch_add(s64(block_size), std::memory_order_relaxed);
             }
         }
+    }
+    if (!use_sparse_arenas) {
+        return GetArenaNonSparse(first_block, last_block);
     }
     const u64 first_page = first_block >> blocks_per_arena_page_shift;
     const u64 last_page = last_block >> blocks_per_arena_page_shift;

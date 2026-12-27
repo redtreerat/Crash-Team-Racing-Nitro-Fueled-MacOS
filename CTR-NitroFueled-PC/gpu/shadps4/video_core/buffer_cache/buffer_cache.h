@@ -68,7 +68,7 @@ class BufferCache {
     // bbport: arena pages are 4 GiB unless the driver's buffer size limit is lower (AMD's
     // Windows driver: 2 GiB); an arena spans up to two pages, so they shrink to half the limit.
     static constexpr u64 MAX_ARENA_PAGE_BITS = 32;
-    static constexpr u64 MIN_ARENA_PAGE_BITS = 25;
+    static constexpr u64 MIN_ARENA_PAGE_BITS = 22; ///< 4 MiB: non-sparse arenas (BB_ARENA_PAGE_MB)
     static constexpr u64 MAX_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - MIN_ARENA_PAGE_BITS);
     static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
 
@@ -355,6 +355,9 @@ private:
     u64 num_arena_pages{u64{1} << (ADDRESS_SPACE_BITS - MAX_ARENA_PAGE_BITS)};
     std::vector<std::unique_ptr<Buffer>> arenas;
     std::vector<bool> touched_blocks; ///< bbport BB_MEM_STATS: blocks guest buffers asked for
+    /// bbport: GetArena for non-sparse arenas: a request may cover any number of pages (small
+    /// BB_ARENA_PAGE_MB pages); the arenas it touches are merged into one.
+    const Buffer* GetArenaNonSparse(u64 first_block, u64 last_block);
     std::vector<ArenaBinds> pending_binds;
     std::mutex preupload_mutex;               ///< the map hooks come from guest threads
     std::map<VAddr, VAddr> preupload_ranges; ///< start -> end of pre-uploaded guest memory
