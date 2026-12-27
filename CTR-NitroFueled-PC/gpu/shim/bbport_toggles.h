@@ -183,6 +183,12 @@ inline std::atomic<std::uint32_t> frame_number{0};
 inline std::atomic<std::uint64_t> preupload_bytes{0};
 /// Device memory allocated (VMA blocks, arena residency) and freed, bytes.
 inline std::atomic<std::uint64_t> device_alloc_bytes{0}, device_free_bytes{0};
+/// BB_MEM_STATS=1 breakdown: live VMA buffer bytes per VideoCore::MemoryType (DeviceLocal,
+/// HostUncached, HostCached, Stream, Sparse), live buffer-cache arenas (count, bytes) and the
+/// arena bytes guest buffers have touched (256 KiB granules on macOS).
+inline std::atomic<std::int64_t> buffer_bytes_by_type[5]{};
+inline std::atomic<std::int64_t> buffer_count_by_type[5]{};
+inline std::atomic<std::int64_t> arena_bytes{0}, arena_count{0}, arena_touched_bytes{0};
 /// Memory statistics: registered images (their guest size) and how many; the buffer cache's VRAM
 /// for guest blocks (allocated, never returned to the driver), and the part of it unused (its
 /// free list and the rest of the current 64 MiB block).

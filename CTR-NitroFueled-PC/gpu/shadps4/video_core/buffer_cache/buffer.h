@@ -82,7 +82,8 @@ struct UniqueBuffer {
         : device{other.device}, buffer{std::exchange(other.buffer, VK_NULL_HANDLE)},
           bda_addr{std::exchange(other.bda_addr, 0)},
           allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
-          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)} {}
+          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
+          stat_bytes{std::exchange(other.stat_bytes, 0)}, stat_type{other.stat_type} {}
 
     UniqueBuffer& operator=(UniqueBuffer&& other) noexcept {
         if (this != &other) {
@@ -92,6 +93,8 @@ struct UniqueBuffer {
             bda_addr = std::exchange(other.bda_addr, 0);
             allocator = std::exchange(other.allocator, VK_NULL_HANDLE);
             allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+            stat_bytes = std::exchange(other.stat_bytes, 0);
+            stat_type = other.stat_type;
         }
         return *this;
     }
@@ -106,6 +109,8 @@ struct UniqueBuffer {
     vk::DeviceAddress bda_addr{};
     VmaAllocator allocator;
     VmaAllocation allocation{};
+    u64 stat_bytes{}; ///< bbport: counted in BbStats::buffer_bytes_by_type while allocated
+    u8 stat_type{};
 };
 
 struct Buffer {

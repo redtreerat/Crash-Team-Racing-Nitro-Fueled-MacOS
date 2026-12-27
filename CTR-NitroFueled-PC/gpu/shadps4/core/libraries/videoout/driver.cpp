@@ -602,6 +602,29 @@ void VideoOutDriver::Flip(const Request& req) {
             }
             Vulkan::Breadcrumbs::PrintProgress();
             PrintMemory();
+            // bbport BB_MEM_STATS=1: where the Vulkan buffer memory goes.
+            static const bool mem_stats = [] {
+                const char* env = std::getenv("BB_MEM_STATS");
+                return env && env[0] == '1';
+            }();
+            if (mem_stats) {
+                static const char* const type_names[5] = {"device-local", "upload", "readback",
+                                                         "stream", "sparse"};
+                std::printf("Memory detail: buffers");
+                for (int t = 0; t < 5; ++t) {
+                    const s64 bytes = BbStats::buffer_bytes_by_type[t].load();
+                    const s64 count = BbStats::buffer_count_by_type[t].load();
+                    if (count) {
+                        std::printf(" %s %lld MiB in %lld,", type_names[t],
+                                    static_cast<long long>(bytes >> 20), static_cast<long long>(count));
+                    }
+                }
+                std::printf(" of which buffer-cache arenas %lld MiB in %lld (guest buffers touched "
+                            "%lld MiB of them)\n",
+                            static_cast<long long>(BbStats::arena_bytes.load() >> 20),
+                            static_cast<long long>(BbStats::arena_count.load()),
+                            static_cast<long long>(BbStats::arena_touched_bytes.load() >> 20));
+            }
             if (const u64 in_place = BbStats::bound_in_place_bytes.exchange(0)) {
                 std::printf("Buffer bindings: %.1f MB/frame in place (%.1f GPU-written), %.1f MB/frame "
                             "VRAM copies\n",

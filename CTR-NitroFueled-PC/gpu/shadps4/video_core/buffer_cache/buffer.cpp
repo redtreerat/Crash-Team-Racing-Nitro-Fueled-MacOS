@@ -12,6 +12,8 @@
 
 #include <vk_mem_alloc.h>
 
+#include "bbport_toggles.h"
+
 namespace VideoCore {
 
 std::string_view BufferTypeName(MemoryType type) {
@@ -71,6 +73,11 @@ UniqueBuffer::~UniqueBuffer() {
 }
 
 void UniqueBuffer::Destroy() {
+    if (stat_bytes) {
+        BbStats::buffer_bytes_by_type[stat_type].fetch_sub(s64(stat_bytes), std::memory_order_relaxed);
+        BbStats::buffer_count_by_type[stat_type].fetch_sub(1, std::memory_order_relaxed);
+        stat_bytes = 0;
+    }
     if (allocation) {
         vmaDestroyBuffer(allocator, buffer, allocation);
     } else if (buffer) {
@@ -104,6 +111,10 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         ASSERT_MSG(result == VK_SUCCESS, "Failed allocating buffer with error {}",
                    vk::to_string(vk::Result{result}));
         buffer = vk::Buffer{unsafe_buffer};
+        stat_type = static_cast<u8>(mem_type);
+        stat_bytes = buffer_ci.size;
+        BbStats::buffer_bytes_by_type[stat_type].fetch_add(s64(stat_bytes), std::memory_order_relaxed);
+        BbStats::buffer_count_by_type[stat_type].fetch_add(1, std::memory_order_relaxed);
     } else {
         buffer_ci.flags |=
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;

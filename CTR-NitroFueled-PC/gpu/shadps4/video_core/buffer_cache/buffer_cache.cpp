@@ -1202,6 +1202,23 @@ void BufferCache::SynchronizeDmaBuffers() {
 }
 
 const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+    // bbport BB_MEM_STATS=1: which blocks guest buffers have asked an arena for (one bit per
+    // block over the 40-bit address space: 512 KiB with macOS's 256 KiB blocks).
+    static const bool mem_stats = [] {
+        const char* env = std::getenv("BB_MEM_STATS");
+        return env && env[0] == '1';
+    }();
+    if (mem_stats) {
+        if (touched_blocks.empty()) {
+            touched_blocks.assign(size_t(u64{1} << (ADDRESS_SPACE_BITS - block_shift)), false);
+        }
+        for (u64 b = first_block; b <= last_block && b < touched_blocks.size(); ++b) {
+            if (!touched_blocks[b]) {
+                touched_blocks[b] = true;
+                BbStats::arena_touched_bytes.fetch_add(s64(block_size), std::memory_order_relaxed);
+            }
+        }
+    }
     const u64 first_page = first_block >> blocks_per_arena_page_shift;
     const u64 last_page = last_block >> blocks_per_arena_page_shift;
     ASSERT_MSG(last_page - first_page <= 1,
@@ -1220,6 +1237,8 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
                                         instance, base_block << block_shift,
                                         num_pages << arena_page_bits, arena_mem_type))
                     .get();
+            BbStats::arena_bytes.fetch_add(s64(new_arena->size_bytes), std::memory_order_relaxed);
+            BbStats::arena_count.fetch_add(1, std::memory_order_relaxed);
             address_space[first_page] = new_arena;
             address_space[last_page] = new_arena;
         }
@@ -1239,6 +1258,8 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
                                 std::make_unique<Buffer>(instance, first_addr, total_size,
                                                          arena_mem_type))
                           .get();
+    BbStats::arena_bytes.fetch_add(s64(new_arena->size_bytes), std::memory_order_relaxed);
+    BbStats::arena_count.fetch_add(1, std::memory_order_relaxed);
     if (use_sparse_arenas) {
         auto* bind = BindsForArena(new_arena);
         resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
@@ -1309,6 +1330,8 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
             for (auto it = arenas.begin(); it != arenas.end(); ++it) {
                 if (it->get() == old_ptr) {
                     auto owned = std::move(*it);
+                    BbStats::arena_bytes.fetch_sub(s64(owned->size_bytes), std::memory_order_relaxed);
+                    BbStats::arena_count.fetch_sub(1, std::memory_order_relaxed);
                     arenas.erase(it);
                     scheduler.DeferOperation([dead = std::move(owned)]() mutable { dead.reset(); });
                     return;
