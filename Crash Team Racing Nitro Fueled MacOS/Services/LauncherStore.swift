@@ -40,6 +40,9 @@ final class LauncherStore {
     var isGameRunning: Bool = false
     var isMerging: Bool = false
     var isBuildingEngine: Bool = false
+    var isPrecompilingShaders: Bool = false
+    var shaderCachePipelineCount: Int = 0
+    var shaderCacheSizeBytes: Int64 = 0
     var mergeCompletedFiles: Int = 0
     var mergeTotalFiles: Int = 0
     private(set) var consoleLines: [ConsoleLogLine] = []
@@ -440,11 +443,12 @@ final class LauncherStore {
             }
             guard !Task.isCancelled else { return }
 
-            // Load patches, saves, and DLC concurrently off the main thread (single pass, no duplicates).
+            // Load patches, saves, DLC, and shader cache stats concurrently off the main thread.
             async let patchesWork: Void = reloadPatchesAsync()
             async let savesWork: Void = reloadSavesAsync()
             async let dlcWork: Void = reloadDLCAsync()
-            _ = await (patchesWork, savesWork, dlcWork)
+            async let shaderWork: Void = refreshShaderCacheStatsAsync()
+            _ = await (patchesWork, savesWork, dlcWork, shaderWork)
         }
     }
 
@@ -1093,12 +1097,26 @@ final class LauncherStore {
     // MARK: - Launch & Stop CTR Nitro-Fueled
 
     var canLaunchGame: Bool {
-        return !isGameRunning && !isMerging && !isBuildingEngine
+        return !isGameRunning && !isMerging && !isBuildingEngine && !isPrecompilingShaders
             && envStatus.isSupportedNativeHost
             && envStatus.arm64SacredfireBinaryPath != nil
             && gameInfo.kind == .complete
             && !gameInfo.isSplitPkgLayout
             && envStatus.pythonPath != nil
+    }
+
+    var canPrecompileShaders: Bool {
+        return !isGameRunning && !isMerging && !isBuildingEngine && !isPrecompilingShaders
+            && envStatus.isSupportedNativeHost
+            && envStatus.arm64SacredfireBinaryPath != nil
+    }
+
+    var shaderCacheSummaryText: String {
+        if shaderCachePipelineCount == 0 && shaderCacheSizeBytes == 0 {
+            return "Empty (shaders cache automatically as you play)"
+        }
+        let sizeStr = ByteCountFormatter.string(fromByteCount: shaderCacheSizeBytes, countStyle: .file)
+        return "\(shaderCachePipelineCount) cached pipelines (\(sizeStr))"
     }
 
     func launchGame(clearShaderCache: Bool = false) {
@@ -1287,6 +1305,7 @@ final class LauncherStore {
                 postNotice("CTR Nitro-Fueled exited with code \(exitCode). Inspect Console Log for details.", isError: true)
             }
             reloadSaves()
+            Task { await self.refreshShaderCacheStatsAsync() }
         }
     }
 
@@ -1298,15 +1317,128 @@ final class LauncherStore {
         appendLog("--- Stop requested by user ---")
     }
 
-    func clearShaderCacheNow() {
-        let cacheDir = dataRootURL
-            .appendingPathComponent("user/cache")
-            .appendingPathComponent(activeTitleID)
-        do {
-            if FileManager.default.fileExists(atPath: cacheDir.path) {
-                try FileManager.default.removeItem(at: cacheDir)
+    func refreshShaderCacheStatsAsync() async {
+        let cacheRoot = dataRootURL.appendingPathComponent("user/cache")
+        let titleCacheDir = cacheRoot.appendingPathComponent(activeTitleID)
+        let driverCacheFile = cacheRoot.appendingPathComponent("vk_pipeline_cache.bin")
+        let result = await Task.detached(priority: .utility) { () -> (Int, Int64) in
+            let fm = FileManager.default
+            var pipelineCount = 0
+            var totalBytes: Int64 = 0
+            if let entries = try? fm.contentsOfDirectory(
+                at: titleCacheDir,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for url in entries {
+                    if url.pathExtension == "key" {
+                        pipelineCount += 1
+                    }
+                    if let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        totalBytes += Int64(sz)
+                    }
+                }
             }
-            postNotice("Cleared compiled shader cache for \(activeTitleID).")
+            if let sz = try? driverCacheFile.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                totalBytes += Int64(sz)
+            }
+            return (pipelineCount, totalBytes)
+        }.value
+        shaderCachePipelineCount = result.0
+        shaderCacheSizeBytes = result.1
+    }
+
+    func precompileShadersNow() {
+        guard canPrecompileShaders, let arm64BinPath = envStatus.arm64SacredfireBinaryPath else {
+            if envStatus.arm64SacredfireBinaryPath == nil {
+                postNotice("Native arm64 sacredfire binary is not built yet — open 'Mac Port & Build' and click 'Build Native arm64 Runtime'.", isError: true)
+            }
+            return
+        }
+
+        saveGameIni()
+        saveLauncherIni()
+        clearNotice()
+        isPrecompilingShaders = true
+        lastStatusLine = "Precompiling cached Metal/Vulkan shaders for \(activeTitleID)..."
+
+        let userDir = dataRootURL.appendingPathComponent("user").path
+        let driverChoice = GraphicsDriverChoice(rawValue: launcherIni.string("graphics_driver", default: "auto")) ?? .automatic
+        var env: [String: String] = [
+            "PATH": LauncherDefaults.childProcessPATH,
+            "BB_GPU_USER_DIR": userDir,
+            "BB_USER_DIR": userDir,
+            "BB_CONFIG": gameIniURL.path,
+            "BB_GRAPHICS_DRIVER": driverChoice.rawValue,
+        ]
+        switch memoryProfileChoice {
+        case .lowMemory8GB:
+            env["BB_LOW_MEMORY"] = "1"
+        case .standard:
+            env["BB_LOW_MEMORY"] = "0"
+        case .auto:
+            break
+        }
+
+        let selectedKKICD = envStatus.arm64KosmicKrispICDPath
+        let selectedMVKICD = envStatus.moltenVKICDPath
+        switch driverChoice {
+        case .automatic, .kosmicKrisp:
+            if envStatus.supportsMetal4KosmicKrisp, let kkICD = selectedKKICD {
+                env["VK_DRIVER_FILES"] = kkICD
+                env["VK_ICD_FILENAMES"] = kkICD
+            } else if let mvkICD = selectedMVKICD {
+                env["VK_DRIVER_FILES"] = mvkICD
+                env["VK_ICD_FILENAMES"] = mvkICD
+                env["MVK_FORCE_RETAIN"] = "1"
+            }
+        case .moltenVK:
+            if let mvkICD = selectedMVKICD {
+                env["VK_DRIVER_FILES"] = mvkICD
+                env["VK_ICD_FILENAMES"] = mvkICD
+                env["MVK_FORCE_RETAIN"] = "1"
+            }
+        }
+
+        var args = ["--precompile-shaders", "--serial", activeTitleID, "--user", userDir]
+        if !gameDirPath.isEmpty {
+            args.append(contentsOf: ["--app0", gameDirPath])
+        }
+
+        let rootURL = engineRootURL
+        Task {
+            let exitCode = await runStreamingProcess(
+                executable: arm64BinPath,
+                arguments: args,
+                currentDirectory: rootURL,
+                environmentOverrides: env
+            )
+            isPrecompilingShaders = false
+            await refreshShaderCacheStatsAsync()
+            if exitCode == 0 {
+                let summary = consoleLines.last(where: { $0.text.contains("GPU: shader cache ready") })?.text
+                lastStatusLine = summary ?? "Shader precompilation complete."
+                postNotice(summary ?? "Precompiled \(shaderCachePipelineCount) cached shaders for \(activeTitleID).")
+            } else {
+                lastStatusLine = "Shader precompilation exited with status \(exitCode)."
+                postNotice("Shader precompilation exited with code \(exitCode). Inspect Console Log for details.", isError: true)
+            }
+        }
+    }
+
+    func clearShaderCacheNow() {
+        let cacheRoot = dataRootURL.appendingPathComponent("user/cache")
+        let cacheDir = cacheRoot.appendingPathComponent(activeTitleID)
+        let driverCache = cacheRoot.appendingPathComponent("vk_pipeline_cache.bin")
+        let driverCacheTmp = cacheRoot.appendingPathComponent("vk_pipeline_cache.bin.tmp")
+        do {
+            for target in [cacheDir, driverCache, driverCacheTmp] {
+                if FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.removeItem(at: target)
+                }
+            }
+            Task { await self.refreshShaderCacheStatsAsync() }
+            postNotice("Cleared compiled shader cache and Vulkan driver pipeline cache for \(activeTitleID).")
         } catch {
             postNotice("Could not clear shader cache: \(error.localizedDescription)", isError: true)
         }

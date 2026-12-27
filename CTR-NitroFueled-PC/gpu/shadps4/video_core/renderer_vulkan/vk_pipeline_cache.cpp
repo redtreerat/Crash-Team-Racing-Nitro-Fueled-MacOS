@@ -416,7 +416,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             std::ifstream in(driver_cache_path, std::ios::binary | std::ios::ate);
             if (in) {
                 const auto sz = in.tellg();
-                if (sz > 0 && sz <= 256 * 1024 * 1024) {
+                if (sz > 0 && sz <= 1024LL * 1024 * 1024) {
                     initial_cache_data.resize(static_cast<size_t>(sz));
                     in.seekg(0, std::ios::beg);
                     if (!in.read(reinterpret_cast<char*>(initial_cache_data.data()), sz)) {
@@ -512,6 +512,7 @@ struct PipelineCache::PendingPipeline {
 };
 
 void PipelineCache::SaveDriverPipelineCache() {
+    std::scoped_lock lk{driver_cache_save_mutex};
     if (!pipeline_cache || driver_cache_path.empty()) {
         return;
     }
@@ -536,13 +537,21 @@ void PipelineCache::SaveDriverPipelineCache() {
         std::filesystem::rename(tmp, driver_cache_path, ec);
         if (!ec) {
             driver_cache_saved_size = data.size();
+            std::printf("GPU: saved Vulkan driver pipeline cache (%.1f MB)\n",
+                        double(data.size()) / (1024.0 * 1024.0));
+            std::fflush(stdout);
         }
     }
 }
 
+void PipelineCache::FlushToDisk() {
+    SaveDriverPipelineCache();
+    Storage::DataBase::Instance().Flush();
+}
+
 PipelineCache::~PipelineCache() {
     compiler.reset(); // join background pipeline workers before saving/destroying pipeline_cache
-    SaveDriverPipelineCache();
+    FlushToDisk();
 }
 
 // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
@@ -690,7 +699,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         if (!compiler) {
             const char* env = std::getenv("BB_ASYNC_PIPELINE_THREADS");
 #ifdef __APPLE__
-            const u32 default_threads = std::clamp(std::thread::hardware_concurrency() / 4, 2u, 4u);
+            const u32 default_threads = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u);
 #else
             const u32 default_threads = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
 #endif
@@ -857,7 +866,10 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
             async_started = async_skipped = async_waited = 0;
         }
     }
-    if (last_frame_draws < 300) {
+    // CTR menus, lobbies, podiums, and lighter tracks issue ~150-250 draws/frame, whereas loading
+    // screens stay under ~50 draws/frame. Lowering from Bloodborne's 300 lets light CTR scenes
+    // compile asynchronously instead of stalling for 200+ ms.
+    if (last_frame_draws < 80) {
         return false;
     }
     // A full-screen pass (one triangle or quad: lighting, fog, post-processing) waits for its
@@ -867,11 +879,10 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     if (indirect || selection.regs->num_indices <= FullScreenIndices) {
         return false;
     }
-    // A pass drawn every frame: its render target drawn to in each of the last 8 frames (the
-    // scene, the output, shadow maps, half-size and depth-only passes alike). A one-time render
-    // (a face baked for a character, a texture made once) goes to a target new or used now and
-    // then: compiled at once, as before.
-    constexpr u32 PerFrameStreak = 8;
+    // A pass drawn every frame: its render target drawn to in consecutive frames (the scene,
+    // shadow maps, half-size and depth-only passes alike). A 2-frame streak still compiles true
+    // one-time texture bakes synchronously while preventing 7-frame stall bursts on track entry.
+    constexpr u32 PerFrameStreak = 2;
     const u64 target = DrawTarget(*selection.regs);
     const auto streak = target_streaks.find(target);
     return target != 0 && streak != target_streaks.end() && streak->second.frames >= PerFrameStreak;

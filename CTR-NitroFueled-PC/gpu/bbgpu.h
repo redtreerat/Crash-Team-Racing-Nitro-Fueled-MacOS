@@ -21,6 +21,11 @@ void bbgpu_register_kernel(void);
 int bbgpu_init(const BbGpuConfig *config);
 /* macOS: runs the SDL/Cocoa window event loop on the main thread (Thread 0). */
 void bbgpu_run_window_loop(void);
+/* Flushes pending shader cache blobs and saves the Vulkan driver pipeline cache before exit. */
+void bbgpu_flush_shader_cache(void);
+/* Headless pre-startup warmup: initializes Vulkan, precompiles cached pipelines into the driver
+ * cache (vk_pipeline_cache.bin), flushes disk writes, and exits cleanly without showing a window. */
+int bbgpu_precompile_shaders(const BbGpuConfig *config);
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */
 uintptr_t bbgpu_resolve(const char *scoped_nid);
 /* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */

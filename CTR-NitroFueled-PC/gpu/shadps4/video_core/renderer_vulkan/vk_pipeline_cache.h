@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <shared_mutex>
 #include <variant>
@@ -126,6 +127,9 @@ public:
 
     void WarmUp();
     void Sync();
+    /// Persists the Vulkan driver pipeline cache (vk_pipeline_cache.bin) and drains pending
+    /// Storage::DataBase shader cache writes to disk. Safe to call prior to fast process exit.
+    void FlushToDisk();
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
@@ -220,6 +224,7 @@ private:
     /// instead of the game standing still for the driver (18 ms a pipeline on a GTX 1060, 1-4 s
     /// hitches on a first session). Other passes (one-time renders) compile at once, as before.
     void SaveDriverPipelineCache();
+    std::mutex driver_cache_save_mutex;
     std::filesystem::path driver_cache_path;
     size_t driver_cache_saved_size = 0;
 

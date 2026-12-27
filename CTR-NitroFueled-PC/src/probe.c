@@ -637,6 +637,7 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
  * released before the new process opens its own. */
 volatile int runtime_restarting;
 void runtime_restart(void) {
+    if (gpu_enabled) bbgpu_flush_shader_cache();
     fflush(NULL);
     /* The GPU threads still run until exec: their Vulkan calls fail once the device fd is
      * closed below, and an assertion there must not end the process (exit 23) before exec. */
@@ -765,6 +766,30 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--content-key-ready")) {
         puts(runtime_content_crypt_key_ready() ? "1" : "0");
         return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--precompile-shaders")) {
+        const char *pre_serial = NULL, *pre_app0 = NULL, *pre_user = NULL;
+        for (int i = 2; i < argc; ++i) {
+            if (!strcmp(argv[i], "--serial") && i + 1 < argc) pre_serial = argv[++i];
+            else if (!strcmp(argv[i], "--app0") && i + 1 < argc) pre_app0 = argv[++i];
+            else if (!strcmp(argv[i], "--user") && i + 1 < argc) pre_user = argv[++i];
+            else { fprintf(stderr, "Unknown option for --precompile-shaders: %s\n", argv[i]); return 1; }
+        }
+        char title[128] = "Crash Team Racing Nitro-Fueled";
+        char serial[16] = "CUSA13795";
+        uint32_t attributes = 0;
+        if (pre_app0) {
+            char sfo[4096];
+            snprintf(sfo, sizeof(sfo), "%s/sce_sys/param.sfo", pre_app0);
+            sfo_value(sfo, "TITLE", title, sizeof(title), NULL);
+            sfo_value(sfo, "TITLE_ID", serial, sizeof(serial), NULL);
+            sfo_value(sfo, "ATTRIBUTE", NULL, 0, &attributes);
+        }
+        if (pre_serial && *pre_serial) {
+            snprintf(serial, sizeof(serial), "%s", pre_serial);
+        }
+        BbGpuConfig gpu = {title, serial, pre_user ? pre_user : "user", 0, attributes, 1920, 1080, NULL};
+        return bbgpu_precompile_shaders(&gpu);
     }
 #ifdef _WIN32
     /* The PS4 user range must stay free of host allocations (GPU driver, heaps), and the guest

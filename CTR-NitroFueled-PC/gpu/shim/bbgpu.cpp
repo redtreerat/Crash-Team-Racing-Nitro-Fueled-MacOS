@@ -5,6 +5,7 @@
 #include "bbport_settings.h"
 #include "bbport_copy.h"
 #ifndef _WIN32
+#include <csignal>
 #include <sys/resource.h>
 #endif
 #include "bbport_free_check.h"
@@ -25,6 +26,7 @@
 #include <SDL3/SDL.h>
 #include "../bbgpu.h"
 #include "common/elf_info.h"
+#include "common/path_util.h"
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
 #include "core/libraries/kernel/orbis_error.h"
@@ -239,7 +241,49 @@ std::thread g_window_thread;
 std::mutex g_window_mutex;
 std::condition_variable g_window_cv;
 bool g_window_ready;
+std::atomic<bool> g_quit_requested{false};
+#ifndef _WIN32
+void HandleQuitSignal(int) {
+    g_quit_requested.store(true, std::memory_order_relaxed);
+}
+#endif
 } // namespace
+
+static void ApplyGpuUserDir(const char* user_dir, bool force_override) {
+    if (!user_dir || !*user_dir) {
+        return;
+    }
+#ifdef _WIN32
+    if (force_override || !std::getenv("BB_GPU_USER_DIR")) {
+        _putenv_s("BB_GPU_USER_DIR", user_dir);
+    }
+#else
+    setenv("BB_GPU_USER_DIR", user_dir, force_override ? 1 : 0);
+#endif
+    const char* effective = std::getenv("BB_GPU_USER_DIR");
+    const std::filesystem::path base = effective && *effective ? effective : user_dir;
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+    std::filesystem::create_directories(base / "cache", ec);
+    std::filesystem::create_directories(base / "log", ec);
+    std::filesystem::create_directories(base / "shader", ec);
+    Common::FS::SetUserPath(Common::FS::PathType::UserDir, base);
+    Common::FS::SetUserPath(Common::FS::PathType::CacheDir, base / "cache");
+    Common::FS::SetUserPath(Common::FS::PathType::LogDir, base / "log");
+    Common::FS::SetUserPath(Common::FS::PathType::ShaderDir, base / "shader");
+}
+
+extern "C" void bbgpu_flush_shader_cache(void) {
+    static std::atomic<bool> flushed{false};
+    if (flushed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (auto* memory = Core::Memory::Instance()) {
+        if (auto* rasterizer = memory->GetRasterizer()) {
+            rasterizer->GetPipelineCache().FlushToDisk();
+        }
+    }
+}
 
 #ifdef BB_PGO_GENERATE
 extern "C" void __gcov_dump(void);
@@ -261,16 +305,12 @@ static void StartProfileWriter() {
 #endif
 
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
+    ApplyGpuUserDir(config->user_dir, false);
     BbSettings::Load();
 #ifdef BB_PGO_GENERATE
     StartProfileWriter();
 #endif
     g_sdk_version = config->sdk_version;
-#ifdef _WIN32
-    if (config->user_dir && !std::getenv("BB_GPU_USER_DIR")) _putenv_s("BB_GPU_USER_DIR", config->user_dir);
-#else
-    if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
-#endif
     Core::Emulator::FillElfInfo(*config);
     const std::string title = config->title ? config->title : "SacredFire";
     const s32 width = config->width, height = config->height;
@@ -339,6 +379,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
             SDL_Delay(2);
         }
         LOG_INFO(Frontend, "Window closed by user");
+        bbgpu_flush_shader_cache();
         std::fflush(stdout);
         std::_Exit(0);
     });
@@ -357,7 +398,11 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
 
 extern "C" void bbgpu_run_window_loop(void) {
     if (!g_window) return;
-    while (g_window->PollEvents()) {
+#ifndef _WIN32
+    std::signal(SIGTERM, HandleQuitSignal);
+    std::signal(SIGINT, HandleQuitSignal);
+#endif
+    while (!g_quit_requested.load(std::memory_order_relaxed) && g_window->PollEvents()) {
 #ifdef __APPLE__
         // 1 kHz poll keeps DualSense USB/Bluetooth HID report latency sub-millisecond on macOS.
         SDL_Delay(1);
@@ -366,6 +411,48 @@ extern "C" void bbgpu_run_window_loop(void) {
 #endif
     }
     LOG_INFO(Frontend, "Window closed by user");
+    bbgpu_flush_shader_cache();
+    std::fflush(stdout);
+    std::_Exit(0);
+}
+
+extern "C" int bbgpu_precompile_shaders(const BbGpuConfig* config) {
+    ApplyGpuUserDir(config->user_dir, true);
+    BbSettings::Load();
+    g_sdk_version = config->sdk_version;
+    Core::Emulator::FillElfInfo(*config);
+    const std::string title = config->title ? config->title : "SacredFire Shader Precompile";
+    const s32 width = config->width > 0 ? config->width : 1920;
+    const s32 height = config->height > 0 ? config->height : 1080;
+#ifdef __APPLE__
+    // Keep the Cocoa/SDL window hidden (never call Reveal) while Vulkan + PipelineCache::WarmUp
+    // compiles all cached SPIR-V shaders into vk_pipeline_cache.bin on worker threads.
+    auto* window = new Frontend::WindowSDL(width, height, title.c_str());
+    g_window = window;
+    g_window_ready = true;
+    std::atomic<bool> gpu_init_done{false};
+    std::thread gpu_init_thread([&gpu_init_done] {
+        Common::SetCurrentThreadName("bb:gpu-precompile");
+        Core::Loader::SymbolsResolver resolver;
+        Libraries::GnmDriver::RegisterLib(&resolver);
+        gpu_init_done.store(true, std::memory_order_release);
+    });
+    while (!gpu_init_done.load(std::memory_order_acquire)) {
+        if (!window->PollEvents()) {
+            std::fflush(stdout);
+            std::_Exit(0);
+        }
+        SDL_Delay(2);
+    }
+    gpu_init_thread.join();
+#else
+    auto* window = new Frontend::WindowSDL(width, height, title.c_str());
+    g_window = window;
+    g_window_ready = true;
+    Core::Loader::SymbolsResolver resolver;
+    Libraries::GnmDriver::RegisterLib(&resolver);
+#endif
+    bbgpu_flush_shader_cache();
     std::fflush(stdout);
     std::_Exit(0);
 }

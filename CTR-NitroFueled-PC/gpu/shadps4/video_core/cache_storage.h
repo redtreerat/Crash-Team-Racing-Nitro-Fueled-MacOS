@@ -28,6 +28,8 @@ public:
 
     void Open();
     void Close();
+    /// Waits for all previously queued async writes to reach disk without closing the worker.
+    void Flush();
     [[nodiscard]] bool IsOpened() const {
         return opened;
     }

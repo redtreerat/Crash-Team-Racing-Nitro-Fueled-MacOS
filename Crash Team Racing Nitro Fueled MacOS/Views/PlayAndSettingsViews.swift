@@ -441,10 +441,24 @@ struct PlaySectionView: View {
 
                     Spacer()
 
+                    Button {
+                        store.precompileShadersNow()
+                    } label: {
+                        if store.isPrecompilingShaders {
+                            Label("Precompiling...", systemImage: "hourglass")
+                        } else {
+                            Label("Precompile Shaders", systemImage: "flame")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(!store.canPrecompileShaders)
+                    .help("Precompiles all cached SPIR-V shaders into Metal/Vulkan binaries (vk_pipeline_cache.bin) before launching.")
+
                     Button("Clear Shader Cache") {
                         store.clearShaderCacheNow()
                     }
                     .controlSize(.small)
+                    .disabled(store.isGameRunning || store.isPrecompilingShaders)
                 }
 
                 Divider()
@@ -848,7 +862,33 @@ struct GraphicsSectionView: View {
                         store.saveGameIni()
                     }
                 ))
-                Text("Compiles new Metal/Vulkan pipelines on background worker threads to prevent gameplay freezes on new tracks and effects.")
+                Text("Compiles newly encountered Metal/Vulkan pipelines on background worker threads so unseen tracks and effects don't freeze gameplay.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Shader Cache")
+                        Text(store.shaderCacheSummaryText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if store.isPrecompilingShaders {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Button(store.isPrecompilingShaders ? "Precompiling..." : "Precompile Shaders Now") {
+                        store.precompileShadersNow()
+                    }
+                    .disabled(!store.canPrecompileShaders)
+
+                    Button("Clear Cache") {
+                        store.clearShaderCacheNow()
+                    }
+                    .disabled(store.isGameRunning || store.isPrecompilingShaders)
+                }
+                Text("Cached shaders are also automatically precompiled across parallel CPU cores before the game window opens, and newly discovered pipelines are saved to vk_pipeline_cache.bin on exit.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
