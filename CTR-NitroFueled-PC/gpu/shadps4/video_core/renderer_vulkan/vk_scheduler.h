@@ -70,6 +70,9 @@ static_assert(std::has_unique_object_representations_v<RenderState>);
 struct SubmitInfo {
     std::array<vk::Semaphore, 4> wait_semas;
     std::array<u64, 4> wait_ticks;
+    /// Stage each wait blocks. AddWait without a stage keeps the old per-index defaults (the
+    /// second wait blocks only colour output); pass one when the work that must wait is a copy.
+    std::array<vk::PipelineStageFlags, 4> wait_stages;
     std::array<vk::Semaphore, 4> signal_semas;
     std::array<u64, 4> signal_ticks;
     vk::Fence fence;
@@ -80,7 +83,15 @@ struct SubmitInfo {
     std::vector<std::function<void()>> before_submit;
 
     void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+        const vk::PipelineStageFlags stage = num_wait_semas == 1
+                                                 ? vk::PipelineStageFlagBits::eColorAttachmentOutput
+                                                 : vk::PipelineStageFlagBits::eAllCommands;
+        AddWait(semaphore, tick, stage);
+    }
+
+    void AddWait(vk::Semaphore semaphore, u64 tick, vk::PipelineStageFlags stage) {
         wait_semas[num_wait_semas] = semaphore;
+        wait_stages[num_wait_semas] = stage;
         wait_ticks[num_wait_semas++] = tick;
     }
 

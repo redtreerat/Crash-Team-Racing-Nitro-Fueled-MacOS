@@ -426,6 +426,11 @@ bool CtrFrameGen::RecordAsyncUpload(Scheduler& present_scheduler, vk::CommandBuf
     return metalfx->RecordUploadOutput(present_scheduler, cmdbuf, dst_image, w, h);
 }
 
+bool CtrFrameGen::TakeAsyncUploadSync(vk::Semaphore& semaphore, u64& wait_value,
+                                      u64& signal_value) {
+    return metalfx && metalfx->TakeUploadSync(semaphore, wait_value, signal_value);
+}
+
 void CtrFrameGen::DiscardAsync(u32 slot) {
     if (metalfx) {
         metalfx->DiscardSlot(slot);

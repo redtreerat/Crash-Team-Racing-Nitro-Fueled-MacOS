@@ -73,6 +73,11 @@ public:
     bool RecordUploadOutput(Scheduler& present_scheduler, vk::CommandBuffer cmdbuf,
                             vk::Image dst_image, u32 width, u32 height);
 
+    /// PresentThread, right after RecordUploadOutput(): with GPU sync, the semaphore the
+    /// submission holding that copy must wait on at `wait_value` (any stage) and signal at
+    /// `signal_value`. False when the copy needs no GPU sync (MetalFX already finished).
+    bool TakeUploadSync(vk::Semaphore& semaphore, u64& wait_value, u64& signal_value);
+
     /// Marks an in-flight slot discarded (e.g., minimized window) and schedules a history reset.
     void DiscardSlot(u32 slot);
 

@@ -14,7 +14,9 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 
 #include <vulkan/vulkan_metal.h>
@@ -159,7 +161,80 @@ struct MetalFxFrameGen::Impl {
     u32 output_ready_width = 0;
     u32 output_ready_height = 0;
 
+    // Optional GPU-to-GPU handoff (BB_METALFX_GPU_SYNC=1 and VK_EXT_metal_objects): one
+    // MTLSharedEvent imported as a Vulkan timeline semaphore. Metal signals it when an
+    // interpolated frame is in the shared buffer; the generated present's Vulkan submission
+    // waits on that and signals it again once its copy has read the frame, and the next Metal
+    // command buffer waits on that before overwriting the output. The PresentThread no longer
+    // blocks on MetalFX with waitUntilCompleted.
+    id<MTLSharedEvent> event = nil;
+    VkSemaphore event_sema = VK_NULL_HANDLE;
+    u64 event_value = 0;                // last value handed out (PresentThread)
+    u64 last_metal_value = 0;           // last value a Metal command buffer signals
+    u64 last_upload_value = 0;          // Vulkan's signal after the last upload, 0 when none
+    u64 output_ready_metal_value = 0;   // Metal's signal for output_ready_buf, 0 when synced
+    bool upload_sync_pending = false;   // RecordUploadOutput used GPU sync; TakeUploadSync owes
+    u64 upload_sync_wait = 0;
+    u64 upload_sync_signal = 0;
+    // Metal value after which each slot's input planes are no longer read (Liverpool reads).
+    std::array<std::atomic<u64>, kMaxSlots> slot_metal_value{};
+    std::shared_ptr<std::atomic<bool>> gpu_sync_failed =
+        std::make_shared<std::atomic<bool>>(false);
+
+    bool CanGpuSync(const SharedBuffer& sb) const {
+        return event && event_sema && !gpu_sync_failed->load(std::memory_order_acquire) &&
+               (sb.using_metal_heap || sb.using_nocopy_host);
+    }
+
+    void CreateGpuSync(const Instance& instance) {
+        const char* env = std::getenv("BB_METALFX_GPU_SYNC");
+        if (!env || env[0] != '1' || !instance.IsMetalObjectsSupported() || !device) {
+            return;
+        }
+        id<MTLSharedEvent> ev = [device newSharedEvent];
+        if (!ev) {
+            return;
+        }
+        VkSemaphoreTypeCreateInfo type_ci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type_ci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        type_ci.initialValue = 0;
+        VkImportMetalSharedEventInfoEXT import_ci{
+            VK_STRUCTURE_TYPE_IMPORT_METAL_SHARED_EVENT_INFO_EXT};
+        import_ci.pNext = &type_ci;
+        import_ci.mtlSharedEvent = ev;
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        sci.pNext = &import_ci;
+        VkSemaphore sema = VK_NULL_HANDLE;
+        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateSemaphore(instance.GetDevice(), &sci, nullptr,
+                                                            &sema) != VK_SUCCESS) {
+            return;
+        }
+        event = ev;
+        event_sema = sema;
+        std::printf("MetalFX FrameGen: GPU-to-GPU sync enabled (MTLSharedEvent timeline "
+                    "semaphore)\n");
+        std::fflush(stdout);
+    }
+
+    // Blocks until the event reaches `value` (2 s cap: a lost signal must not hang the game).
+    void WaitEvent(u64 value) const {
+        if (event && value && event.signaledValue < value) {
+            if (![event waitUntilSignaledValue:value timeoutMS:2000]) {
+                std::printf("MetalFX FrameGen: timed out waiting for GPU sync value %llu\n",
+                            static_cast<unsigned long long>(value));
+                std::fflush(stdout);
+            }
+        }
+    }
+
     void ReleaseResourcesLocked() {
+        // Metal may still be reading or writing the shared buffer from a GPU-synced frame.
+        // Wait only for Metal's own signal: callers hold Scheduler::submit_mutex, and a value
+        // a Vulkan submission signals could be stuck behind that lock.
+        WaitEvent(last_metal_value);
+        last_upload_value = 0;
+        output_ready_metal_value = 0;
+        upload_sync_pending = false;
         ++generation;
         interpolator = nil;
         for (u32 i = 0; i < kMaxSlots; ++i) {
@@ -540,6 +615,9 @@ MetalFxFrameGen::MetalFxFrameGen(const Instance& instance_)
                 impl->supported =
                     [MTLFXFrameInterpolatorDescriptor supportsDevice:impl->device] != NO;
             }
+            if (impl->supported && impl->queue) {
+                impl->CreateGpuSync(instance);
+            }
         }
     }
 }
@@ -550,6 +628,12 @@ MetalFxFrameGen::~MetalFxFrameGen() {
             std::scoped_lock metal_lock{Scheduler::submit_mutex};
             std::scoped_lock lk{impl->state_mutex};
             impl->ReleaseResourcesLocked();
+            if (impl->event_sema) {
+                VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySemaphore(instance.GetDevice(),
+                                                                 impl->event_sema, nullptr);
+                impl->event_sema = VK_NULL_HANDLE;
+            }
+            impl->event = nil;
         }
     }
 }
@@ -614,6 +698,10 @@ bool MetalFxFrameGen::RecordInputs(Scheduler& draw_scheduler, u32 slot, const Pa
             // so Metal 4's command buffer residency snapshot includes dst_vk_buf.
             draw_scheduler.Flush();
         }
+
+        // With GPU sync, Metal may still be reading this slot's planes from the last time it
+        // was used. With a few slots in rotation it has long finished, so this rarely waits.
+        impl->WaitEvent(impl->slot_metal_value[slot].load(std::memory_order_acquire));
 
         const std::shared_ptr<SharedBuffer> buf = impl->shared;
         const VkBuffer dst_vk_buf = buf->vk_buf;
@@ -752,6 +840,8 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
         std::shared_ptr<SharedBuffer> sb;
         bool will_emit = false;
         id<MTLCommandBuffer> mcb = nil;
+        bool gpu_sync = false;
+        u64 metal_done_value = 0;
 
         {
             std::scoped_lock metal_encode_lock{Scheduler::submit_mutex};
@@ -762,6 +852,7 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
             impl->output_ready_buf.reset();
             impl->output_ready_width = 0;
             impl->output_ready_height = 0;
+            impl->output_ready_metal_value = 0;
 
             if (!impl->configured || !impl->shared || !p.valid ||
                 p.generation != impl->generation) {
@@ -794,12 +885,19 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
             }
 
             will_emit = produce_output && !effective_reset;
+            gpu_sync = impl->CanGpuSync(*sb);
 
             if (@available(macOS 26.0, *)) {
                 mcb = [impl->queue commandBuffer];
                 if (!mcb) {
                     problem = "failed to create Metal command buffer for FrameGen";
                     return false;
+                }
+                if (gpu_sync && impl->last_upload_value) {
+                    // The output slice must not be overwritten before the last generated
+                    // present has copied it out.
+                    [mcb encodeWaitForEvent:impl->event value:impl->last_upload_value];
+                    impl->last_upload_value = 0;
                 }
 
             if (!impl->using_linear_inputs) {
@@ -892,11 +990,35 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
                 [blit endEncoding];
             }
 
+                if (gpu_sync) {
+                    metal_done_value = ++impl->event_value;
+                    impl->last_metal_value = metal_done_value;
+                    [mcb encodeSignalEvent:impl->event value:metal_done_value];
+                    // A failed command buffer may never signal: signal from the CPU so no
+                    // Vulkan submission waits forever, and use CPU waits from then on.
+                    id<MTLSharedEvent> ev = impl->event;
+                    std::shared_ptr<std::atomic<bool>> failed = impl->gpu_sync_failed;
+                    const u64 done = metal_done_value;
+                    [mcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                      if (cb.status != MTLCommandBufferStatusCompleted) {
+                          failed->store(true, std::memory_order_release);
+                          if (ev.signaledValue < done) {
+                              ev.signaledValue = done;
+                          }
+                      }
+                    }];
+                }
                 [mcb commit];
+                if (gpu_sync) {
+                    impl->slot_metal_value[slot].store(metal_done_value,
+                                                       std::memory_order_release);
+                }
             }
         } // Release Scheduler::submit_mutex before waiting on the GPU.
 
-        if (mcb) {
+        // With GPU sync the generated present's Vulkan submission waits for this command
+        // buffer on the GPU, so the PresentThread does not block here.
+        if (mcb && !gpu_sync) {
             [mcb waitUntilCompleted];
             if (mcb.status != MTLCommandBufferStatusCompleted) {
                 problem = mcb.error ? mcb.error.localizedDescription.UTF8String
@@ -918,6 +1040,7 @@ bool MetalFxFrameGen::ExecuteOnPresent(u32 slot, bool produce_output, std::strin
         }
 
         impl->output_ready_buf = sb;
+        impl->output_ready_metal_value = metal_done_value;
         impl->output_ready_offset = impl->output_offset;
         impl->output_ready_row_bytes = impl->row_bytes;
         impl->output_ready_width = p.width;
@@ -940,6 +1063,14 @@ bool MetalFxFrameGen::RecordUploadOutput(Scheduler& present_scheduler, vk::Comma
             impl->output_ready_height != height) {
             return false;
         }
+        if (impl->output_ready_metal_value) {
+            // GPU sync: the caller's submission waits for Metal, then signals the upload done.
+            impl->upload_sync_pending = true;
+            impl->upload_sync_wait = impl->output_ready_metal_value;
+            impl->upload_sync_signal = ++impl->event_value;
+            impl->last_upload_value = impl->upload_sync_signal;
+            impl->output_ready_metal_value = 0;
+        }
         buf = std::move(impl->output_ready_buf);
         offset = impl->output_ready_offset;
         row_bytes = impl->output_ready_row_bytes;
@@ -958,6 +1089,22 @@ bool MetalFxFrameGen::RecordUploadOutput(Scheduler& present_scheduler, vk::Comma
     cmdbuf.copyBufferToImage(vk::Buffer(buf->vk_buf), dst_image,
                              vk::ImageLayout::eTransferDstOptimal, out_copy);
     present_scheduler.DeferOperation([buf] {});
+    return true;
+}
+
+bool MetalFxFrameGen::TakeUploadSync(vk::Semaphore& semaphore, u64& wait_value,
+                                     u64& signal_value) {
+    if (!impl) {
+        return false;
+    }
+    std::scoped_lock lk{impl->state_mutex};
+    if (!impl->upload_sync_pending) {
+        return false;
+    }
+    impl->upload_sync_pending = false;
+    semaphore = vk::Semaphore(impl->event_sema);
+    wait_value = impl->upload_sync_wait;
+    signal_value = impl->upload_sync_signal;
     return true;
 }
 
