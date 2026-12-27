@@ -2980,22 +2980,22 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
                 emit_materialize_rflags_inline(&em, is_add ? 1 : 0, A64_X9, ra, rb, A64_X14, A64_X15, A64_X16);
                 if (!is_cmp) emit_store_op(&em, &ops[0], A64_X9, A64_X10, A64_X11, next_rip);
             } else {
-                /* 8/16-bit exact flags helper */
+                /* LIVE FLAGS (8/16-bit): shift both operands to the top of a 32-bit register so
+                 * one ADDS/SUBS gives the x86 SF/ZF/CF/OF of the narrow operation, then the same
+                 * inline materialization as 32/64-bit (AF and PF only need the low bits). The
+                 * bits above the operand width (immediates are sign-extended) shift out. */
+                const int sh = 32 - (int)ops[0].size;
                 emit_load_op(&em, A64_X12, A64_X10, A64_X11, &ops[0], next_rip);
                 emit_load_op(&em, A64_X13, A64_X10, A64_X11, &ops[1], next_rip);
-                if (is_add) {
-                    a64_add_reg(&em, 0, A64_X9, A64_X12, A64_X13);
-                    emit_store_op(&em, &ops[0], A64_X9, A64_X10, A64_X11, next_rip);
-                } else if (!is_cmp) {
-                    a64_sub_reg(&em, 0, A64_X9, A64_X12, A64_X13);
-                    emit_store_op(&em, &ops[0], A64_X9, A64_X10, A64_X11, next_rip);
-                }
-                a64_mov_reg(&em, 1, A64_X0, A64_X19);
-                a64_mov_reg(&em, 1, A64_X1, A64_X12);
-                a64_mov_reg(&em, 1, A64_X2, A64_X13);
-                a64_movz(&em, 1, A64_X3, ops[0].size, 0);
-                emit_stat_count(&em, JIT_STAT_HELPER, "flags_add_or_sub");
-                a64_call_abs(&em, (uintptr_t)(is_add ? jit_helper_flags_add : jit_helper_flags_sub));
+                if (is_add) a64_add_reg(&em, 0, A64_X9, A64_X12, A64_X13);
+                else        a64_sub_reg(&em, 0, A64_X9, A64_X12, A64_X13);
+                a64_lsl_imm(&em, 0, A64_X14, A64_X12, sh);
+                a64_lsl_imm(&em, 0, A64_X15, A64_X13, sh);
+                if (is_add) a64_adds_reg(&em, 0, A64_XZR, A64_X14, A64_X15);
+                else        a64_subs_reg(&em, 0, A64_XZR, A64_X14, A64_X15);
+                emit_materialize_rflags_inline(&em, is_add ? 1 : 0, A64_X9, A64_X12, A64_X13,
+                                               A64_X14, A64_X15, A64_X16);
+                if (!is_cmp) emit_store_op(&em, &ops[0], A64_X9, A64_X10, A64_X11, next_rip);
             }
             break;
         }
@@ -3116,11 +3116,11 @@ static JitBlock *jit_compile_block_locked(uint64_t start_rip) {
             if (ops[0].size == 32 || ops[0].size == 64) {
                 emit_materialize_rflags_inline(&em, 2, A64_X9, -1, -1, A64_X14, A64_X15, A64_X16);
             } else {
-                a64_mov_reg(&em, 1, A64_X0, A64_X19);
-                a64_mov_reg(&em, 1, A64_X1, A64_X9);
-                a64_movz(&em, 1, A64_X2, ops[0].size, 0);
-                emit_stat_count(&em, JIT_STAT_HELPER, "jit_helper_flags_logic");
-                a64_call_abs(&em, (uintptr_t)jit_helper_flags_logic);
+                /* 8/16-bit: SF/ZF of the narrow result from the result shifted to the top of a
+                 * 32-bit register (CF = OF = 0, as for x86 logic ops); PF from its low byte. */
+                a64_lsl_imm(&em, 0, A64_X14, A64_X9, 32 - (int)ops[0].size);
+                a64_ands_reg(&em, 0, A64_XZR, A64_X14, A64_X14);
+                emit_materialize_rflags_inline(&em, 2, A64_X9, -1, -1, A64_X14, A64_X15, A64_X16);
             }
             break;
         }

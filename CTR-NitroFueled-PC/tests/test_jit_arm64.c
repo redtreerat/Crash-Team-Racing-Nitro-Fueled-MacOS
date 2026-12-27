@@ -1114,6 +1114,148 @@ static int test_ymm_high_zeroing_and_emit_bounds(void) {
     return 0;
 }
 
+/* ---- Test 14: 8/16-bit ALU flags computed inline (shifted ADDS/SUBS/ANDS) ----
+ * Each op runs as: mov rax,rdi ; <op> ; pushfq ; pop rdx ; shl rdx,32 ; or rax,rdx ; ret
+ * and is checked against an independent C model of the x86 result and CF/PF/AF/ZF/SF/OF. */
+enum { NF_ADD, NF_SUB, NF_CMP, NF_AND, NF_OR, NF_XOR, NF_TEST };
+
+static uint64_t narrow_flags_model(int op, unsigned w, uint64_t a, uint64_t b, uint64_t *res_out) {
+    const uint64_t mask = (w == 8) ? 0xFFu : 0xFFFFu;
+    const uint64_t sign = (w == 8) ? 0x80u : 0x8000u;
+    a &= mask;
+    b &= mask;
+    uint64_t r, f = 0;
+    if (op == NF_ADD) {
+        r = (a + b) & mask;
+        if (a + b > mask) f |= 0x1;
+        if (((a ^ r) & (b ^ r) & sign) != 0) f |= 0x800;
+        if (((a ^ b ^ r) & 0x10) != 0) f |= 0x10;
+    } else if (op == NF_SUB || op == NF_CMP) {
+        r = (a - b) & mask;
+        if (a < b) f |= 0x1;
+        if (((a ^ b) & (a ^ r) & sign) != 0) f |= 0x800;
+        if (((a ^ b ^ r) & 0x10) != 0) f |= 0x10;
+    } else if (op == NF_AND || op == NF_TEST) {
+        r = a & b;
+    } else if (op == NF_OR) {
+        r = a | b;
+    } else {
+        r = a ^ b;
+    }
+    if (r == 0) f |= 0x40;
+    if (r & sign) f |= 0x80;
+    unsigned bits = (unsigned)(r & 0xFF), ones = 0;
+    while (bits) { ones += bits & 1u; bits >>= 1; }
+    if ((ones & 1u) == 0) f |= 0x4;
+    *res_out = (op == NF_CMP || op == NF_TEST) ? a : r;
+    return f;
+}
+
+/* Runs `code` for (a, b) and compares its low result bits and flags with the model. For an
+ * immediate form, `b` is the immediate (the code ignores RSI). */
+static int narrow_flags_case(const uint8_t *code, int op, unsigned w, uint64_t a, uint64_t b,
+                             const char *name, int *mismatches) {
+    uint64_t want_res;
+    const uint64_t want_f = narrow_flags_model(op, w, a, b, &want_res);
+    const uint64_t got = guest_cpu_call((uintptr_t)code, a, b, 0, 0, 0);
+    const uint64_t mask = (w == 8) ? 0xFFu : 0xFFFFu;
+    const uint64_t got_res = got & mask;
+    const uint64_t got_f = (got >> 32) & 0x8D5u;
+    if (got_res != want_res || got_f != want_f) {
+        if (*mismatches < 4) {
+            fprintf(stderr, "MISMATCH [%s] a=%#llx b=%#llx: result %#llx flags %#llx, "
+                            "expected %#llx flags %#llx\n", name, (unsigned long long)a,
+                    (unsigned long long)b, (unsigned long long)got_res,
+                    (unsigned long long)got_f, (unsigned long long)want_res,
+                    (unsigned long long)want_f);
+        }
+        ++*mismatches;
+    }
+    return 0;
+}
+
+static int test_narrow_inline_flags(void) {
+#define NF_TAIL 0x9c, 0x5a, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3
+    /* reg, reg forms: <op> al, sil (REX) / <op> ax, si */
+    static const uint8_t add8[]  = {0x48, 0x89, 0xf8, 0x40, 0x00, 0xf0, NF_TAIL};
+    static const uint8_t sub8[]  = {0x48, 0x89, 0xf8, 0x40, 0x28, 0xf0, NF_TAIL};
+    static const uint8_t cmp8[]  = {0x48, 0x89, 0xf8, 0x40, 0x38, 0xf0, NF_TAIL};
+    static const uint8_t and8[]  = {0x48, 0x89, 0xf8, 0x40, 0x20, 0xf0, NF_TAIL};
+    static const uint8_t or8[]   = {0x48, 0x89, 0xf8, 0x40, 0x08, 0xf0, NF_TAIL};
+    static const uint8_t xor8[]  = {0x48, 0x89, 0xf8, 0x40, 0x30, 0xf0, NF_TAIL};
+    static const uint8_t test8[] = {0x48, 0x89, 0xf8, 0x40, 0x84, 0xf0, NF_TAIL};
+    static const uint8_t add16[]  = {0x48, 0x89, 0xf8, 0x66, 0x01, 0xf0, NF_TAIL};
+    static const uint8_t sub16[]  = {0x48, 0x89, 0xf8, 0x66, 0x29, 0xf0, NF_TAIL};
+    static const uint8_t cmp16[]  = {0x48, 0x89, 0xf8, 0x66, 0x39, 0xf0, NF_TAIL};
+    static const uint8_t and16[]  = {0x48, 0x89, 0xf8, 0x66, 0x21, 0xf0, NF_TAIL};
+    static const uint8_t or16[]   = {0x48, 0x89, 0xf8, 0x66, 0x09, 0xf0, NF_TAIL};
+    static const uint8_t xor16[]  = {0x48, 0x89, 0xf8, 0x66, 0x31, 0xf0, NF_TAIL};
+    static const uint8_t test16[] = {0x48, 0x89, 0xf8, 0x66, 0x85, 0xf0, NF_TAIL};
+    /* immediate forms: cmp al,0x80 ; cmp ax,0x8000 ; cmp ax,-1 (imm8 sign-extended) ;
+     * test al,0x81 ; sub al,0x7f */
+    static const uint8_t cmp8_i80[]   = {0x48, 0x89, 0xf8, 0x3c, 0x80, NF_TAIL};
+    static const uint8_t cmp16_i8000[] = {0x48, 0x89, 0xf8, 0x66, 0x3d, 0x00, 0x80, NF_TAIL};
+    static const uint8_t cmp16_im1[]  = {0x48, 0x89, 0xf8, 0x66, 0x83, 0xf8, 0xff, NF_TAIL};
+    static const uint8_t test8_i81[]  = {0x48, 0x89, 0xf8, 0xa8, 0x81, NF_TAIL};
+    static const uint8_t sub8_i7f[]   = {0x48, 0x89, 0xf8, 0x2c, 0x7f, NF_TAIL};
+#undef NF_TAIL
+    static const struct { const uint8_t *code; int op; const char *name; } ops8[] = {
+        {add8, NF_ADD, "add8"}, {sub8, NF_SUB, "sub8"}, {cmp8, NF_CMP, "cmp8"},
+        {and8, NF_AND, "and8"}, {or8, NF_OR, "or8"}, {xor8, NF_XOR, "xor8"},
+        {test8, NF_TEST, "test8"},
+    };
+    static const struct { const uint8_t *code; int op; const char *name; } ops16[] = {
+        {add16, NF_ADD, "add16"}, {sub16, NF_SUB, "sub16"}, {cmp16, NF_CMP, "cmp16"},
+        {and16, NF_AND, "and16"}, {or16, NF_OR, "or16"}, {xor16, NF_XOR, "xor16"},
+        {test16, NF_TEST, "test16"},
+    };
+    char label[64];
+    for (size_t i = 0; i < sizeof(ops8) / sizeof(ops8[0]); ++i) {
+        int bad = 0;
+        for (uint64_t a = 0; a < 256; ++a)
+            for (uint64_t b = 0; b < 256; ++b)
+                narrow_flags_case(ops8[i].code, ops8[i].op, 8, a, b, ops8[i].name, &bad);
+        snprintf(label, sizeof(label), "narrow_flags_%s_exhaustive", ops8[i].name);
+        CHECK_EQ(label, bad, 0);
+    }
+    static const uint64_t edges[] = {0, 1, 2, 0xF, 0x10, 0x7F, 0x80, 0x81, 0xFF, 0x100,
+                                     0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF};
+    uint64_t seed = UINT64_C(0x9E3779B97F4A7C15);
+    for (size_t i = 0; i < sizeof(ops16) / sizeof(ops16[0]); ++i) {
+        int bad = 0;
+        for (size_t x = 0; x < sizeof(edges) / sizeof(edges[0]); ++x)
+            for (size_t y = 0; y < sizeof(edges) / sizeof(edges[0]); ++y)
+                narrow_flags_case(ops16[i].code, ops16[i].op, 16, edges[x], edges[y],
+                                  ops16[i].name, &bad);
+        for (int n = 0; n < 20000; ++n) {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            narrow_flags_case(ops16[i].code, ops16[i].op, 16, seed & 0xFFFF, (seed >> 16) & 0xFFFF,
+                              ops16[i].name, &bad);
+        }
+        snprintf(label, sizeof(label), "narrow_flags_%s_edges_random", ops16[i].name);
+        CHECK_EQ(label, bad, 0);
+    }
+    {
+        int bad = 0;
+        for (uint64_t a = 0; a < 256; ++a) {
+            narrow_flags_case(cmp8_i80, NF_CMP, 8, a, 0x80, "cmp8_imm80", &bad);
+            narrow_flags_case(test8_i81, NF_TEST, 8, a, 0x81, "test8_imm81", &bad);
+            narrow_flags_case(sub8_i7f, NF_SUB, 8, a, 0x7F, "sub8_imm7f", &bad);
+        }
+        for (size_t x = 0; x < sizeof(edges) / sizeof(edges[0]); ++x) {
+            narrow_flags_case(cmp16_i8000, NF_CMP, 16, edges[x], 0x8000, "cmp16_imm8000", &bad);
+            narrow_flags_case(cmp16_im1, NF_CMP, 16, edges[x], 0xFFFF, "cmp16_imm_minus1", &bad);
+        }
+        for (int n = 0; n < 20000; ++n) {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            narrow_flags_case(cmp16_i8000, NF_CMP, 16, seed & 0xFFFF, 0x8000, "cmp16_imm8000", &bad);
+            narrow_flags_case(cmp16_im1, NF_CMP, 16, seed & 0xFFFF, 0xFFFF, "cmp16_imm_minus1", &bad);
+        }
+        CHECK_EQ("narrow_flags_immediate_forms", bad, 0);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (guest_cpu_init(0, 0) != 0) {
         fprintf(stderr, "guest_cpu_init failed\n");
@@ -1132,6 +1274,7 @@ int main(int argc, char **argv) {
     if (test_avx_fmod_neon_inline()) return 1;
     if (test_pre_hooks()) return 1;
     if (test_ymm_high_zeroing_and_emit_bounds()) return 1;
+    if (test_narrow_inline_flags()) return 1;
 
     if (argc > 1 && strcmp(argv[1], "--bench") == 0) {
         run_benchmarks();
