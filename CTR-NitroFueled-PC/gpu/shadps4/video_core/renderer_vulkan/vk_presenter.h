@@ -170,6 +170,10 @@ private:
     VideoCore::UniqueImage fg_hudless_image; ///< the HUD-less frame after post-processing
     vk::ImageView fg_hudless_view{};
     u32 fg_hudless_width = 0, fg_hudless_height = 0;
+    /// SacredFire: size of the game's last display buffer. With frame generation on and
+    /// BB_FRAMEGEN_SIZE=game, frames stay at this size (when smaller than the window) so the
+    /// interpolation runs on fewer pixels; the present blit scales to the window.
+    u32 fg_game_width = 0, fg_game_height = 0;
     vk::Format fg_hudless_format{};
     u64 fg_flips = 0, fg_presented = 0, fg_skipped = 0;
     std::chrono::steady_clock::time_point fg_stats_since{};

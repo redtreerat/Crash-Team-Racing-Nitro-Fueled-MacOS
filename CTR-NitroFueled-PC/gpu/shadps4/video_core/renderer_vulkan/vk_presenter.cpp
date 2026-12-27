@@ -440,6 +440,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         runtime.FlushBarriers();
     }
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
+    fg_game_width = image_size.width;
+    fg_game_height = image_size.height;
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
@@ -978,9 +980,23 @@ Frame* Presenter::GetRenderFrame() {
         }
     }
 
-    if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
+    // SacredFire: BB_FRAMEGEN_SIZE=game keeps frames at the game's size while frame generation
+    // is on and the window is larger, so the interpolation runs on fewer pixels (1080p instead
+    // of e.g. 2560x1440); presenting scales them to the window like a letterboxed frame.
+    static const bool fg_game_size = [] {
+        const char* env = std::getenv("BB_FRAMEGEN_SIZE");
+        return env && std::strcmp(env, "game") == 0;
+    }();
+    u32 want_width = expected_frame_width;
+    u32 want_height = expected_frame_height;
+    if (fg_game_size && framegen.Enabled() && fg_game_width && fg_game_height &&
+        u64(fg_game_width) * fg_game_height < u64(want_width) * want_height) {
+        want_width = fg_game_width;
+        want_height = fg_game_height;
+    }
+    if (frame->width != want_width || frame->height != want_height ||
         frame->is_hdr != swapchain.GetHDR()) {
-        RecreateFrame(frame, expected_frame_width, expected_frame_height);
+        RecreateFrame(frame, want_width, want_height);
     }
 
     return frame;
