@@ -470,6 +470,16 @@ nonisolated enum RecompLauncherCLI {
             gameIni.set("temporal", LauncherDefaults.temporalUpscaler)
             gameIniDirty = true
         }
+        // Graphics mode (Automatic / Performance / Best Looking): the preset's values are written
+        // before they are read below; Custom (or no mode set) leaves bbport.ini as it is.
+        let hardware = MacHardwareProfile.detect()
+        let graphicsMode = GraphicsMode(
+            rawValue: gameIni.string("graphics_mode").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ) ?? .custom
+        let graphicsPreset = graphicsMode.effectivePreset(on: hardware)
+        if let preset = graphicsPreset, GraphicsMode.applyPreset(preset, hardware: hardware, to: &gameIni) {
+            gameIniDirty = true
+        }
         if gameIniDirty {
             _ = gameIni.save(to: gameIniURL, headerComment: "# CTR Nitro-Fueled macOS settings (bbport.ini)")
         }
@@ -595,6 +605,10 @@ nonisolated enum RecompLauncherCLI {
             env["BB_LOW_MEMORY"] = "0"
         case .auto:
             break
+        }
+        for (key, value) in GraphicsMode.engineEnvironment(for: graphicsPreset)
+            where env[key] == nil && ProcessInfo.processInfo.environment[key] == nil {
+            env[key] = value
         }
         let disabledTracks = gameIni.string("disabled_tracks").trimmingCharacters(in: .whitespacesAndNewlines)
         if !disabledTracks.isEmpty {

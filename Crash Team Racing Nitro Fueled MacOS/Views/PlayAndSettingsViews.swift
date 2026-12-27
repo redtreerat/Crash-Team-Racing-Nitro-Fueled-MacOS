@@ -453,6 +453,7 @@ struct PlaySectionView: View {
                     Picker("Upscaling", selection: Binding(
                         get: { store.gameIni.string("temporal", default: "metalfx") },
                         set: {
+                            store.markGraphicsCustom()
                             store.gameIni.set("temporal", $0)
                             store.saveGameIni()
                         }
@@ -569,6 +570,41 @@ struct GraphicsSectionView: View {
 
     var body: some View {
         Form {
+            Section("Graphics Mode") {
+                let hardware = store.hardwareProfile
+                let recommended = hardware.recommendedMode
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("Detected: \(hardware.summary)")
+                            .font(.callout.weight(.semibold))
+                        Text("Recommended: \(recommended.title)")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    if let active = store.effectiveGraphicsPreset, store.graphicsMode == .auto {
+                        Text("Automatic is using \(active.title) on this Mac.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Picker("Mode", selection: Binding(
+                    get: { store.graphicsMode },
+                    set: { store.setGraphicsMode($0) }
+                )) {
+                    ForEach(GraphicsMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+
+                Text(store.graphicsMode.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Apple Silicon Vulkan Backend") {
                 Picker("Graphics Driver", selection: Binding(
                     get: { store.launcherIni.string("graphics_driver", default: "auto") },
@@ -631,6 +667,7 @@ struct GraphicsSectionView: View {
                 Picker("Internal Scene Resolution", selection: Binding(
                     get: { store.gameIni.string("render_res", default: "1080") },
                     set: {
+                        store.markGraphicsCustom()
                         store.gameIni.set("render_res", $0)
                         store.saveGameIni()
                     }
@@ -672,6 +709,7 @@ struct GraphicsSectionView: View {
                 Picker("Upscaler / Anti-Aliasing", selection: Binding(
                     get: { activeUpscaler },
                     set: {
+                        store.markGraphicsCustom()
                         store.gameIni.set("temporal", $0)
                         store.saveGameIni()
                     }

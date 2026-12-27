@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 
 // MARK: - Sidebar Navigation
 
@@ -407,6 +408,157 @@ enum MemoryProfileChoice: String, CaseIterable, Identifiable, Sendable {
         case .auto: return "Automatic (Low-Memory on ≤ 8 GB Macs)"
         case .lowMemory8GB: return "Low Memory (8 GB M1 / M2 / M3 Air)"
         case .standard: return "Standard (16 GB+ Unified Memory)"
+        }
+    }
+}
+
+// MARK: - Graphics Mode (Performance / Best Looking, chosen from the detected hardware)
+
+/// What this Mac has, read once from sysctl and the GPU's IORegistry entry.
+nonisolated struct MacHardwareProfile: Sendable {
+    var chipName: String = ""         ///< e.g. "Apple M5 Pro"
+    var performanceCores: Int = 0     ///< hw.perflevel0.physicalcpu
+    var gpuCores: Int = 0             ///< AGXAccelerator "gpu-core-count" (0 if unknown)
+    var memoryGB: Int = 0
+
+    static func detect() -> MacHardwareProfile {
+        var profile = MacHardwareProfile()
+        profile.chipName = sysctlString("machdep.cpu.brand_string")
+        profile.performanceCores = sysctlInt("hw.perflevel0.physicalcpu")
+        profile.gpuCores = agxGPUCoreCount()
+        let bytes = ProcessInfo.processInfo.physicalMemory
+        profile.memoryGB = Int((Double(bytes) / Double(1024 * 1024 * 1024)).rounded())
+        return profile
+    }
+
+    /// Pro, Max and Ultra chips: by GPU core count when the IORegistry gives it, else by name.
+    var isProClassChip: Bool {
+        if gpuCores > 0 {
+            return gpuCores >= 14
+        }
+        let name = chipName.lowercased()
+        return name.contains(" pro") || name.contains(" max") || name.contains(" ultra")
+    }
+
+    /// Best Looking needs a Pro-class GPU and 16 GB of unified memory; everything else gets
+    /// Performance (base M-series chips, 8 GB Macs).
+    var recommendedMode: GraphicsMode {
+        (isProClassChip && memoryGB >= 16) ? .quality : .performance
+    }
+
+    var summary: String {
+        var parts: [String] = []
+        parts.append(chipName.isEmpty ? "Apple Silicon" : chipName)
+        if gpuCores > 0 { parts.append("\(gpuCores)-core GPU") }
+        if performanceCores > 0 { parts.append("\(performanceCores) performance cores") }
+        if memoryGB > 0 { parts.append("\(memoryGB) GB") }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func sysctlString(_ name: String) -> String {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return "" }
+        return String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func sysctlInt(_ name: String) -> Int {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return 0 }
+        return Int(value)
+    }
+
+    private static func agxGPUCoreCount() -> Int {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"))
+        guard service != 0 else { return 0 }
+        defer { IOObjectRelease(service) }
+        guard let value = IORegistryEntryCreateCFProperty(service, "gpu-core-count" as CFString,
+                                                          kCFAllocatorDefault, 0)?.takeRetainedValue()
+        else { return 0 }
+        return (value as? NSNumber)?.intValue ?? 0
+    }
+}
+
+/// bbport.ini `graphics_mode`. Performance and Best Looking are presets: choosing one (or
+/// Automatic, at every launch) writes their resolution, upscaler and memory settings into
+/// bbport.ini and passes their engine tuning as environment variables. Changing one of those
+/// settings by hand switches to Custom, which leaves everything as set.
+nonisolated enum GraphicsMode: String, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
+    case performance = "performance"
+    case quality = "quality"
+    case custom = "custom"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Automatic (best for this Mac)"
+        case .performance: return "Performance"
+        case .quality: return "Best Looking"
+        case .custom: return "Custom (my own settings)"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .auto:
+            return "Picks Best Looking on Pro, Max and Ultra chips with 16 GB or more, Performance otherwise, and applies it at every launch."
+        case .performance:
+            return "1080p internal (720p with MetalFX upscaling on 8 GB Macs), 4 MB GPU buffer arenas and frame generation at the game's resolution: lower memory use and steadier frame rates."
+        case .quality:
+            return "1440p internal resolution with Apple MetalFX Temporal anti-aliasing, standard memory budgets and frame generation at full window resolution: the sharpest image, at a lower frame rate."
+        case .custom:
+            return "Your own resolution, upscaler and memory settings are used as they are."
+        }
+    }
+
+    /// The preset a mode stands for on `hardware` (nil for Custom).
+    func effectivePreset(on hardware: MacHardwareProfile) -> GraphicsMode? {
+        switch self {
+        case .auto: return hardware.recommendedMode
+        case .performance, .quality: return self
+        case .custom: return nil
+        }
+    }
+
+    /// Writes the preset's settings into bbport.ini. Returns true if anything changed.
+    @discardableResult
+    static func applyPreset(_ preset: GraphicsMode, hardware: MacHardwareProfile,
+                            to ini: inout IniDocument) -> Bool {
+        var values: [(String, String)] = []
+        switch preset {
+        case .performance:
+            if hardware.memoryGB > 0 && hardware.memoryGB <= 10 {
+                values = [("render_res", "720"), ("temporal", "metalfx"), ("memory_profile", "low")]
+            } else {
+                values = [("render_res", "1080"), ("temporal", "off"), ("memory_profile", "auto")]
+            }
+        case .quality:
+            values = [("render_res", "1440"), ("temporal", "metalfx"),
+                      ("memory_profile", hardware.memoryGB >= 16 ? "standard" : "auto")]
+        case .auto, .custom:
+            return false
+        }
+        var changed = false
+        for (key, value) in values where ini.string(key) != value {
+            ini.set(key, value)
+            changed = true
+        }
+        return changed
+    }
+
+    /// Engine tuning for the preset, passed to the game as environment variables.
+    static func engineEnvironment(for preset: GraphicsMode?) -> [String: String] {
+        switch preset {
+        case .performance:
+            return ["BB_ARENA_PAGE_MB": "4", "BB_FRAMEGEN_SIZE": "game"]
+        case .quality:
+            return ["BB_FRAMEGEN_SIZE": "window"]
+        default:
+            return [:]
         }
     }
 }

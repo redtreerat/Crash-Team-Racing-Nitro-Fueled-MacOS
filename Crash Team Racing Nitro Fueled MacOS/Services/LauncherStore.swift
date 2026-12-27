@@ -140,6 +140,37 @@ final class LauncherStore {
         saveGameIni()
     }
 
+    // MARK: - Graphics Mode (Performance / Best Looking from the detected hardware)
+
+    let hardwareProfile = MacHardwareProfile.detect()
+
+    var graphicsMode: GraphicsMode {
+        let raw = gameIni.string("graphics_mode").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return GraphicsMode(rawValue: raw) ?? .custom
+    }
+
+    /// The preset in effect (Automatic resolves to the hardware's recommendation), nil for Custom.
+    var effectiveGraphicsPreset: GraphicsMode? {
+        graphicsMode.effectivePreset(on: hardwareProfile)
+    }
+
+    func setGraphicsMode(_ mode: GraphicsMode) {
+        gameIni.set("graphics_mode", mode.rawValue)
+        if let preset = mode.effectivePreset(on: hardwareProfile) {
+            GraphicsMode.applyPreset(preset, hardware: hardwareProfile, to: &gameIni)
+            postNotice("\(mode == .auto ? "Automatic: " : "")\(preset.title) mode applied for \(hardwareProfile.summary).")
+        }
+        saveGameIni()
+    }
+
+    /// A setting a preset controls was changed by hand: keep it, and stop applying presets.
+    func markGraphicsCustom() {
+        if graphicsMode != .custom {
+            gameIni.set("graphics_mode", GraphicsMode.custom.rawValue)
+            saveGameIni()
+        }
+    }
+
     // MARK: - Unified Memory Profile (8 GB Apple Silicon Optimization)
 
     var memoryProfileChoice: MemoryProfileChoice {
@@ -161,6 +192,7 @@ final class LauncherStore {
     }
 
     func setMemoryProfile(_ choice: MemoryProfileChoice) {
+        markGraphicsCustom()
         if choice == .auto {
             gameIni.erase("memory_profile")
         } else {
@@ -170,6 +202,7 @@ final class LauncherStore {
     }
 
     func applyM1Air8GBPreset() {
+        gameIni.set("graphics_mode", GraphicsMode.custom.rawValue)
         gameIni.set("memory_profile", MemoryProfileChoice.lowMemory8GB.rawValue)
         gameIni.set("render_res", "720")
         gameIni.set("temporal", "metalfx")
@@ -294,13 +327,18 @@ final class LauncherStore {
             engineRootURL = URL(fileURLWithPath: savedEngine)
         }
 
-        if !FileManager.default.fileExists(atPath: gameIniURL.path) {
+        let hadGameIni = FileManager.default.fileExists(atPath: gameIniURL.path)
+        if !hadGameIni {
             let defaultTemplate = engineRootURL.appendingPathComponent("bbport.default.ini")
             if FileManager.default.fileExists(atPath: defaultTemplate.path) {
                 try? FileManager.default.copyItem(at: defaultTemplate, to: gameIniURL)
             }
         }
         gameIni.load(from: gameIniURL)
+        if gameIni.string("graphics_mode").isEmpty {
+            // New installs start in Automatic; an existing bbport.ini keeps its own settings.
+            gameIni.set("graphics_mode", hadGameIni ? GraphicsMode.custom.rawValue : GraphicsMode.auto.rawValue)
+        }
 
         // Apply sensible Apple Silicon defaults on first run
         let physicalGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / Double(1024 * 1024 * 1024)).rounded())
@@ -1114,6 +1152,14 @@ final class LauncherStore {
         isGameRunning = true
         lastStatusLine = "Launching CTR Nitro-Fueled (Native Apple Silicon arm64 JIT)..."
 
+        // Graphics mode: Automatic follows the hardware at every launch; a preset's values are
+        // written before the environment below reads them.
+        let graphicsPreset = effectiveGraphicsPreset
+        if let preset = graphicsPreset,
+           GraphicsMode.applyPreset(preset, hardware: hardwareProfile, to: &gameIni) {
+            saveGameIni()
+        }
+
         let renderRes = gameIni.string("render_res", default: LauncherDefaults.renderResolution)
         let unlockedFPS = isUnlockedFrameRateEnabled
         let effectivePresentMode = launcherIni.string("present_mode", default: LauncherDefaults.presentMode)
@@ -1183,6 +1229,10 @@ final class LauncherStore {
             env["BB_LOW_MEMORY"] = "0"
         case .auto:
             break
+        }
+        for (key, value) in GraphicsMode.engineEnvironment(for: graphicsPreset)
+            where env[key] == nil && ProcessInfo.processInfo.environment[key] == nil {
+            env[key] = value
         }
         let disabledTracks = gameIni.string("disabled_tracks").trimmingCharacters(in: .whitespacesAndNewlines)
         if !disabledTracks.isEmpty {
